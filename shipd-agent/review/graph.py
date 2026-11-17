@@ -1,17 +1,19 @@
 # LangGraph review agent
 from __future__ import annotations
 
+import json
+import re
 import time
-from typing import Annotated, Any, TypedDict
+from typing import Any, TypedDict
 
 from review.llm import llm_config_error, make_chat_model
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
-    BaseMessage,
     HumanMessage,
     SystemMessage,
 )
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
+from pydantic import ValidationError
 
 from review.activity import log_activity, timed_step
 from review.config import ReviewConfig
@@ -41,7 +43,9 @@ from review.review_phases import (
 from review.prompts import (
     FINALIZE_PHASE_INSTRUCTIONS,
     PHASE_CHECKLIST,
+    build_finalize_phase_instructions,
     build_holistic_check_prompt_section,
+    build_phase_checklist,
     build_unified_review_user_prompt,
 )
 from review.result import (
@@ -78,7 +82,6 @@ class ReviewState(TypedDict, total=False):
     phase0_log: str
     phase_results: dict[str, dict]
     findings: list[dict]
-    explore_messages: Annotated[list[BaseMessage], add_messages]
     explore_notes: str
     review_evidence: dict
     evidence_gaps: list[str]
@@ -115,23 +118,65 @@ def _holistic_check_notes(scrape: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
-def _load_rubric_excerpt(rubric_path: str, *, max_chars: int = 16_000) -> str:
-    """Load rubric with decision rules prepended; truncate middle if needed."""
+def _threshold_kwargs(config: ReviewConfig) -> dict[str, Any]:
+    """Prompt thresholds the config can override."""
+    return {
+        "max_prompt_words": config.max_prompt_words,
+        "min_unhinted_runs": config.min_unhinted_runs,
+        "max_solve_rate": config.max_solve_rate,
+        "nova_min_sequence_tokens": config.nova_min_sequence_tokens,
+    }
+
+
+# Rubric sections the finalize call does not need: inputs and execution notes
+# describe the upstream harness, and the output format is enforced by the
+# ReviewResult schema. Phase sections and decision rules are never dropped.
+_RUBRIC_LOW_VALUE_HEADINGS = ("inputs", "required output format", "execution notes")
+
+
+def _rubric_without_low_value_sections(text: str) -> str:
+    chunks = re.split(r"(?m)^(?=## )", text)
+    kept = [
+        chunk for chunk in chunks
+        if not chunk.startswith("## ")
+        or not chunk[3:].strip().lower().startswith(_RUBRIC_LOW_VALUE_HEADINGS)
+    ]
+    return "".join(kept)
+
+
+def _load_rubric_excerpt(
+    rubric_path: str, *, max_chars: int = 16_000, config: ReviewConfig | None = None,
+) -> str:
+    """Load the rubric for finalize with low-value sections dropped.
+
+    Phase 0-6 criteria and the decision rules are always kept whole; when the
+    result is still over ``max_chars`` it is left intact rather than cut.
+    """
+    if config is None:
+        instructions, checklist = FINALIZE_PHASE_INSTRUCTIONS, PHASE_CHECKLIST
+    else:
+        instructions = build_finalize_phase_instructions(
+            mars_min_loc=config.mars_min_loc, mars_max_loc=config.mars_max_loc,
+            **_threshold_kwargs(config),
+        )
+        checklist = build_phase_checklist(**_threshold_kwargs(config))
     preamble = (
-        f"{FINALIZE_PHASE_INSTRUCTIONS.strip()}\n\n"
-        f"{PHASE_CHECKLIST.strip()}\n\n"
+        f"{instructions.strip()}\n\n"
+        f"{checklist.strip()}\n\n"
         "--- shipd-rubric.md ---\n"
     )
     try:
         text = open(rubric_path, encoding="utf-8").read()
     except OSError:
         return preamble + "(shipd-rubric.md not found)"
-    body_budget = max(max_chars - len(preamble), 4000)
-    if len(text) <= body_budget:
-        return preamble + text
-    head = text[: body_budget // 2]
-    tail = text[-body_budget // 2 :]
-    return preamble + head + "\n\n… [middle truncated] …\n\n" + tail
+    body = _rubric_without_low_value_sections(text)
+    if len(preamble) + len(body) > max_chars:
+        log_activity(
+            f"rubric excerpt ~{estimate_tokens(body):,} tokens exceeds "
+            f"REVIEW_RUBRIC_MAX_CHARS={max_chars:,}; keeping phases and decision rules whole",
+            category="review",
+        )
+    return preamble + body
 
 
 def _default_band(score: int = 1, *, confidence: str = "high", reasoning: str) -> BandRating:
@@ -563,7 +608,6 @@ def unified_review_node(state: ReviewState) -> dict:
         quest=state["quest"],
         review_url=state.get("review_url", ""),
         cached_summary=state.get("submission_summary"),
-        page=None,
         cached_scrape=state.get("scrape_context"),
         cached_holistic=state.get("holistic_check"),
         cached_phase0=phase0_result,
@@ -609,6 +653,8 @@ def unified_review_node(state: ReviewState) -> dict:
         max_prompt_words=config.max_prompt_words,
         max_prompt_requirements=config.max_prompt_requirements,
         max_tool_steps=config.review_max_tool_steps,
+        max_cheat_rate=config.max_cheat_rate,
+        **{k: v for k, v in _threshold_kwargs(config).items() if k != "max_prompt_words"},
     )
     log_activity(
         f"explore prompt ~{estimate_tokens(user_prompt):,} tokens (est.)",
@@ -620,6 +666,7 @@ def unified_review_node(state: ReviewState) -> dict:
             model=make_chat_model(config, "explore"), tools=tools,
             prompt=user_prompt, ledger=ledger, config=config, budget=budget,
         )
+        output.pop("explore_messages", None)  # transcript only used by tests/debugging
         return {**phase0_updates, **output, "review_budget": budget}
     except Exception as exc:
         return {
@@ -628,6 +675,63 @@ def unified_review_node(state: ReviewState) -> dict:
             "error": f"Deep Agents review failed: {exc}",
             "explore_notes": f"Deep Agents review error: {exc}",
         }
+
+
+# Substrings of parse errors that mean the reply was cut off at the output
+# token limit; asking again with the same limit would fail the same way.
+_TRUNCATION_MARKERS = ("eof while parsing", "max_tokens", "max tokens", "truncat", "length limit")
+
+
+def _is_retryable_finalize_error(exc: Exception) -> bool:
+    """Only malformed structured output is worth another try.
+
+    Auth, rate-limit and network errors are retried by the SDK client
+    (REVIEW_LLM_MAX_RETRIES); budget errors and truncated replies cannot
+    improve on a second attempt.
+    """
+    if isinstance(exc, ReviewBudgetExceeded):
+        return False
+    if not isinstance(exc, (ValidationError, OutputParserException, json.JSONDecodeError)):
+        return False
+    return not any(marker in str(exc).lower() for marker in _TRUNCATION_MARKERS)
+
+
+def _cacheable_system(system: str, config: ReviewConfig) -> str | list[dict]:
+    """Mark the fixed finalize system prompt (rubric) cacheable on Anthropic.
+
+    Deep Agents already caches the explore harness; the finalize call is a
+    plain model invoke, so the breakpoint is set here.
+    """
+    if config.llm_provider != "anthropic":
+        return system
+    return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
+
+def _invoke_finalize(
+    llm: Any, system: str | list[dict], human_content: str, *, callbacks: list | None, attempts: int = 2,
+) -> tuple[ReviewResult | None, Exception | None]:
+    """Call the structured finalize model; (review, None) or (None, error)."""
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            review = llm.invoke(
+                [SystemMessage(content=system), HumanMessage(content=human_content)],
+                config={"callbacks": callbacks} if callbacks else None,
+            )
+        except Exception as exc:
+            last_error = exc
+            log_activity(f"finalize attempt {attempt + 1} failed: {exc}", category="review")
+            if not _is_retryable_finalize_error(exc):
+                break
+            human_content += f"\n\nPrevious validation error (fix output): {str(exc)[:2000]}"
+            continue
+        if review is None:
+            # The model replied without the structured result (no tool call).
+            last_error = ValueError("model returned no structured ReviewResult")
+            log_activity(f"finalize attempt {attempt + 1} failed: {last_error}", category="review")
+            break
+        return review, None
+    return None, last_error
 
 
 def finalize_node(state: ReviewState) -> dict:
@@ -647,6 +751,7 @@ def finalize_node(state: ReviewState) -> dict:
     rubric = _load_rubric_excerpt(
         config.rubric_path,
         max_chars=config.review_rubric_max_chars,
+        config=config,
     )
     summary = state.get("submission_summary", {})
     quest = state.get("quest", "olympus")
@@ -664,10 +769,8 @@ def finalize_node(state: ReviewState) -> dict:
             config.review_phase0_log_max_chars,
             label="phase0 log",
         ),
-        "phase0_result": phase0_result,
         "phase_results_so_far": state.get("phase_results", {}),
         "findings_so_far": state.get("findings", []),
-        "explore_notes": state.get("explore_notes", ""),
         "review_evidence": state.get("review_evidence", {}),
         "holistic_ai_check": build_holistic_check_prompt_section(scrape),
         "agent_runs": truncate_text(
@@ -681,14 +784,21 @@ def finalize_node(state: ReviewState) -> dict:
             label="related submissions",
         ),
         "force_request_changes": state.get("force_request_changes", False),
-        "loc_analysis": state.get("loc_analysis", ""),
-        "loc_info": state.get("loc_info", {}),
-        "prompt_analysis": state.get("prompt_analysis", ""),
+        "loc_analysis": truncate_text(
+            state.get("loc_analysis", ""), config.review_scrape_panel_max_chars,
+            label="loc analysis",
+        ),
+        "prompt_analysis": truncate_text(
+            state.get("prompt_analysis", ""), config.review_scrape_panel_max_chars,
+            label="prompt analysis",
+        ),
         "max_prompt_words": config.max_prompt_words,
         "max_prompt_requirements": config.max_prompt_requirements,
         "olympus_min_loc": config.olympus_min_loc,
         "mars_min_loc": config.mars_min_loc,
         "mars_max_loc": config.mars_max_loc,
+        # Last: fit_finalize_payload trims it only after all other context.
+        "explore_notes": state.get("explore_notes", ""),
     }
     try:
         human_content = fit_finalize_payload(human_payload, config.review_finalize_payload_max_chars)
@@ -719,27 +829,11 @@ def finalize_node(state: ReviewState) -> dict:
         category="review",
     )
     started = time.monotonic()
-    last_error: Exception | None = None
-    review: ReviewResult | None = None
-    for attempt in range(2):
-        try:
-            review = llm.invoke(
-                [
-                    SystemMessage(content=system),
-                    HumanMessage(content=human_content),
-                ],
-                config={"callbacks": [state["review_budget"].callback(finalize=True)]}
-                if state.get("review_budget") else None,
-            )
-            break
-        except Exception as exc:
-            last_error = exc
-            log_activity(
-                f"finalize attempt {attempt + 1} failed: {exc}", category="review"
-            )
-            if isinstance(exc, ReviewBudgetExceeded):
-                break
-            human_content += f"\n\nPrevious validation error (fix output): {str(exc)[:2000]}"
+    review, last_error = _invoke_finalize(
+        llm, _cacheable_system(system, config), human_content,
+        callbacks=[state["review_budget"].callback(finalize=True)]
+        if state.get("review_budget") else None,
+    )
 
     if review is not None:
         log_activity(

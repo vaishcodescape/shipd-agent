@@ -4,7 +4,9 @@
 # Locker, Secret Service on Linux). When no secure keyring backend is
 # available, they fall back to a JSON file outside the repo:
 #   ${SHIPD_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/shipd-agent}/credentials
-# with the directory at 0700 and the file at 0600.
+# with the file at 0600 and the directory at 0700 (when we create it; an
+# existing group/world-writable directory is refused). Reads refuse symlinks and
+# files owned by another user.
 #
 # Resolution order for a provider's key: its env var(s) (including values the
 # repo .env exported) > stored key. Keys are never written to the repo .env,
@@ -129,29 +131,59 @@ def describe_store() -> str:
 
 def _read_file_store() -> dict[str, str]:
     path = credentials_path()
+    # O_NOFOLLOW: never read through a symlink an attacker planted in place of
+    # the credentials file (ELOOP on a symlink; absent on Windows).
     try:
-        st = path.stat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
         return {}
-    if stat.S_IMODE(st.st_mode) & 0o077:
-        _warn(f"{path} was readable by other users; tightening permissions to 0600.")
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    try:
-        data = json.loads(path.read_text(encoding="utf-8") or "{}")
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         raise CredentialStoreError(f"Could not read {path}: {exc}") from None
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise CredentialStoreError(f"{path} is not a regular file; refusing to read it.")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise CredentialStoreError(
+                f"{path} is owned by another user (uid {st.st_uid}); refusing to read it."
+            )
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            _warn(f"{path} was readable by other users; tightening permissions to 0600.")
+            try:
+                os.fchmod(handle.fileno(), 0o600)
+            except (OSError, AttributeError):
+                pass
+        try:
+            data = json.loads(handle.read() or "{}")
+        except (OSError, ValueError) as exc:
+            raise CredentialStoreError(f"Could not read {path}: {exc}") from None
     keys = data.get("keys", {}) if isinstance(data, dict) else {}
     return {str(k): str(v) for k, v in keys.items() if isinstance(v, str) and v}
+
+
+def _prepare_config_dir(directory: Path) -> None:
+    """Create the config dir at 0700, or vet an existing one without chmod-ing it."""
+    try:
+        st = directory.lstat()
+    except FileNotFoundError:
+        directory.mkdir(parents=True, mode=0o700)
+        os.chmod(directory, 0o700)  # only a directory we just created
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise CredentialStoreError(f"{directory} is not a directory.")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise CredentialStoreError(f"{directory} is owned by another user; refusing to use it.")
+    if stat.S_IMODE(st.st_mode) & 0o022:
+        raise CredentialStoreError(
+            f"{directory} is group- or world-writable; run chmod 700 on it "
+            "(or set SHIPD_CONFIG_DIR) before storing keys there."
+        )
 
 
 def _write_file_store(keys: dict[str, str]) -> None:
     path = credentials_path()
     directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(directory, 0o700)
+    _prepare_config_dir(directory)
     if not keys:
         try:
             path.unlink()

@@ -77,7 +77,6 @@ def _config(**overrides):
         get_review_config(),
         llm_provider="anthropic",
         llm_api_key="test-key",
-        anthropic_api_key="test-key",
         review_dry_run=False,
         review_phase0="fast",
         review_skip_explore_on_phase0_fail=True,

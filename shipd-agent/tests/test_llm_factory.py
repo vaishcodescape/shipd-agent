@@ -23,7 +23,6 @@ KEY = "sk-test-0123456789abcdefFACTORY"
 def make_config(provider: str = "anthropic", **overrides) -> ReviewConfig:
     spec = PROVIDERS[provider]
     values = dict(
-        anthropic_api_key=KEY if provider == "anthropic" else "",
         review_model=spec.default_finalize_model or "vendor/model",
         review_explore_model=spec.default_explore_model or "vendor/model",
         llm_provider=provider,
@@ -56,7 +55,10 @@ def make_config(provider: str = "anthropic", **overrides) -> ReviewConfig:
     )
     # Fill any fields added to ReviewConfig later with neutral values.
     for f in dataclasses.fields(ReviewConfig):
-        values.setdefault(f.name, None)
+        # Prompt thresholds keep their real defaults; the rest get neutral None.
+        if f.name not in {"min_unhinted_runs", "max_solve_rate", "nova_min_sequence_tokens",
+                          "max_cheat_rate", "max_prompt_words", "llm_timeout_s", "llm_max_retries"}:
+            values.setdefault(f.name, None)
     values.update(overrides)
     return ReviewConfig(**values)
 
@@ -101,11 +103,14 @@ class ConstructorSelectionTests(unittest.TestCase):
         with patch("langchain_anthropic.ChatAnthropic") as chat:
             llm.make_chat_model(make_config("anthropic"), "explore")
             chat.assert_called_once_with(
-                model="claude-sonnet-4-6", api_key=KEY, max_tokens=4096
+                model="claude-sonnet-4-6", api_key=KEY, max_tokens=4096,
+                timeout=180.0, max_retries=2,
             )
             chat.reset_mock()
             llm.make_chat_model(make_config("anthropic"), "finalize", structured_output=ReviewResult)
-            chat.assert_called_once_with(model="claude-opus-4-8", api_key=KEY, max_tokens=8192)
+            chat.assert_called_once_with(
+                model="claude-opus-4-8", api_key=KEY, max_tokens=8192, timeout=180.0, max_retries=2
+            )
             # Library-default structured output (no method) = unchanged behaviour.
             chat.return_value.with_structured_output.assert_called_once_with(ReviewResult)
 

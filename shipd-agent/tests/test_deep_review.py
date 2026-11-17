@@ -11,6 +11,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
@@ -272,7 +273,7 @@ def test_primary_node_uses_deep_harness_and_never_hands_workers_a_browser(submis
         result = unified_review_node(state)
     assert "error" not in result
     assert result["evidence_gaps"] == []
-    assert factory.call_args.kwargs["page"] is None
+    assert "page" not in factory.call_args.kwargs
     assert result["review_budget"].snapshot()["model_calls"] == 3
 
 
@@ -672,7 +673,7 @@ def test_two_invalid_scorer_outputs_stop_without_losing_evidence(submission):
     cfg, ledger, _ = setup_review(submission, llm_api_key="offline-key")
     state = {"config": cfg, "review_evidence": ledger.snapshot(), "review_budget": ReviewBudget(15, 6, 10000)}
     with patch("review.graph.make_chat_model") as factory:
-        factory.return_value.invoke.side_effect = ValueError("invalid structured output")
+        factory.return_value.invoke.side_effect = OutputParserException("invalid structured output")
         result = finalize_node(state)["review_result"]
     assert factory.return_value.invoke.call_count == 2
     assert result["review_complete"] is False
