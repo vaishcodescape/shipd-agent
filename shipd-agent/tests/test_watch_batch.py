@@ -113,6 +113,34 @@ class WatchBatchTests(unittest.TestCase):
                 )
             )
 
+    def test_cooldown_runs_once_per_milestone(self) -> None:
+        # 5 completed, cooled down at 5: failed runs keep the count at 5.
+        self.assertTrue(watch_batch.should_cooldown(5, 0, 5, 60))
+        self.assertFalse(watch_batch.should_cooldown(5, 5, 5, 60))
+        self.assertFalse(watch_batch.should_cooldown(6, 5, 5, 60))
+        self.assertTrue(watch_batch.should_cooldown(10, 5, 5, 60))
+        self.assertFalse(watch_batch.should_cooldown(0, 0, 5, 60))
+        self.assertFalse(watch_batch.should_cooldown(5, 0, 0, 60))
+
+    def test_record_cooldown_persists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "watch-batch.json"
+            watch_batch.start_batch(
+                max_runs=9, quest="olympus", interval_sec=0, path=path
+            )
+            watch_batch.record_cooldown(5, path=path)
+            active = watch_batch.get_active_batch(path)
+            assert active is not None
+            self.assertEqual(active["last_cooldown_at"], 5)
+
+    def test_save_batch_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "watch-batch.json"
+            watch_batch.start_batch(
+                max_runs=2, quest="olympus", interval_sec=0, path=path
+            )
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], [path.name])
+
 
 if __name__ == "__main__":
     unittest.main()

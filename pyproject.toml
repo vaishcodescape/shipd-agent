@@ -47,14 +47,7 @@ Changelog = "https://github.com/vaishcodescape/shipd-agent/releases"
 
 [tool.setuptools]
 package-dir = { "" = "shipd-agent" }
-py-modules = [
-    "orchestrator",
-    "review_agent",
-    "browser_session",
-    "session_stats",
-    "shipd_submit",
-    "time_logs",
-]
+py-modules = []
 
 [tool.setuptools.packages.find]
 where = ["shipd-agent"]
