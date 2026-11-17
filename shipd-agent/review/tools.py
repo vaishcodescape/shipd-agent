@@ -52,6 +52,10 @@ class ReadShipdPanelInput(BaseModel):
     )
 
 
+# Vendored/generated trees that only burn tokens in a directory listing.
+_LISTING_SKIP_DIRS = frozenset({".git", "node_modules", "vendor", "dist", "build"})
+
+
 def _safe_path(repo_path: Path, rel_path: str) -> Path:
     repo_path = resolve_repo_path(repo_path)
     candidate = (repo_path / rel_path).resolve()
@@ -123,7 +127,7 @@ def make_review_tools(
         lines: list[str] = []
 
         def walk(directory: Path, depth: int) -> None:
-            if depth > max_depth:
+            if depth > max_depth or sum(map(len, lines)) > read_cap:
                 return
             try:
                 entries = sorted(
@@ -134,7 +138,7 @@ def make_review_tools(
                 lines.append(f"Error listing {directory}: {exc}")
                 return
             for entry in entries:
-                if entry.name == ".git":
+                if entry.name in _LISTING_SKIP_DIRS and entry.is_dir():
                     continue
                 try:
                     _safe_path(repo_path, str(entry.relative_to(repo_path)))
@@ -173,7 +177,10 @@ def make_review_tools(
             if result.returncode in (0, 1):
                 output = result.stdout.strip()
                 return truncate_text(output, read_cap, label="search results") or "(no matches)"
-            return f"rg error: {result.stderr.strip() or result.stdout.strip()}"
+            return truncate_text(
+                f"rg error: {result.stderr.strip() or result.stdout.strip()}",
+                read_cap, label="search error",
+            )
         except FileNotFoundError:
             return truncate_text(_python_search(repo_path, pattern, glob), read_cap, label="search results")
         except subprocess.TimeoutExpired:
@@ -539,7 +546,7 @@ def _python_search(repo_path: Path, pattern: str, glob_pattern: str) -> str:
 
     matches: list[str] = []
     for path in repo_path.rglob(glob_pattern.lstrip("./")):
-        if not path.is_file() or ".git" in path.parts:
+        if not path.is_file() or {".git", "node_modules"}.intersection(path.relative_to(repo_path).parts):
             continue
         try:
             _safe_path(repo_path, str(path.relative_to(repo_path)))

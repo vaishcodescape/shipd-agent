@@ -144,6 +144,47 @@ class FinalizePayloadTests(unittest.TestCase):
         self.assertEqual(list(captured)[-1], "explore_notes")
 
 
+class ToolOutputTests(unittest.TestCase):
+    def _tools(self, repo, **overrides):
+        import dataclasses
+
+        from review.tools import make_review_tools
+
+        cfg = dataclasses.replace(get_review_config(), **overrides)
+        return {t.name: t for t in make_review_tools(repo, quest="olympus", config=cfg)}
+
+    def test_listing_skips_vendored_dirs_and_is_capped(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            for name in ("node_modules", ".git", "vendor", "dist", "build", "src"):
+                (repo / name).mkdir()
+                (repo / name / "f.txt").write_text("x")
+            for i in range(400):
+                (repo / "src" / f"file_{i:04d}_{'x' * 40}.py").write_text("x")
+            tools = self._tools(repo, review_tool_read_max_chars=2000)
+            listing = tools["list_directory"].invoke({"path": ".", "max_depth": 3})
+        for name in ("node_modules", "vendor", "dist", "build", ".git"):
+            self.assertNotIn(f"{name}/", listing)
+        self.assertIn("src/", listing)
+        self.assertLessEqual(len(listing), 2000)
+        self.assertIn("truncated", listing)
+
+    def test_search_output_is_capped(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "a.txt").write_text("needle " + "y" * 190 + "\n" * 1 + "needle\n" * 60)
+            tools = self._tools(repo, review_tool_read_max_chars=500)
+            with patch("review.tools.subprocess.run", side_effect=FileNotFoundError):
+                out = tools["search_repo"].invoke({"pattern": "needle"})
+        self.assertLessEqual(len(out), 500)
+
+
 class ClientLimitTests(unittest.TestCase):
     def _kwargs(self, provider: str, target: str, **overrides) -> dict:
         from tests.test_llm_factory import make_config
