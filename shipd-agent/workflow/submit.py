@@ -2654,6 +2654,12 @@ def _set_downgrade_to_mars(
         if box.is_checked() != enabled:
             box.click()
             log(f"submit: downgrade-to-Mars set to {enabled}")
+        if enabled:
+            # aria-checked controls update on React's next render.
+            for _ in range(CLICK_SETTLE_POLLS):
+                if box.is_checked():
+                    break
+                page.wait_for_timeout(CLICK_SETTLE_POLL_MS)
         if enabled and not box.is_checked():
             raise RuntimeError(
                 "submit: Downgrade to Mars control is not checked after click."

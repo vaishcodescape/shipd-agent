@@ -513,7 +513,7 @@ class RepairFormGapsTests(unittest.TestCase):
 class SetDowngradeToMarsTests(unittest.TestCase):
     def _page(self, *, count: int, checked_after: bool, checked_before: bool = False):
         box = MagicMock()
-        box.is_checked.side_effect = [checked_before, checked_after, checked_after]
+        box.is_checked.side_effect = [checked_before] + [checked_after] * 20
         checkbox = MagicMock()
         checkbox.count.return_value = count
         checkbox.first = box
