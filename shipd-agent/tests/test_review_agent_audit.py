@@ -92,6 +92,19 @@ class FinalizeRetryTests(unittest.TestCase):
         self.assertEqual(llm_mock.invoke.call_count, 1)
 
 
+class FinalizeCachingTests(unittest.TestCase):
+    def test_anthropic_system_prompt_gets_cache_breakpoint(self) -> None:
+        cfg = get_review_config()
+        blocks = g._cacheable_system("rubric", type(cfg)(**{**cfg.__dict__, "llm_provider": "anthropic"}))
+        self.assertEqual(blocks[0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(blocks[0]["text"], "rubric")
+
+    def test_other_providers_unchanged(self) -> None:
+        cfg = get_review_config()
+        other = type(cfg)(**{**cfg.__dict__, "llm_provider": "openai"})
+        self.assertEqual(g._cacheable_system("rubric", other), "rubric")
+
+
 class ClientLimitTests(unittest.TestCase):
     def _kwargs(self, provider: str, target: str, **overrides) -> dict:
         from tests.test_llm_factory import make_config

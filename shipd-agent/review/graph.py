@@ -675,8 +675,19 @@ def _is_retryable_finalize_error(exc: Exception) -> bool:
     return not any(marker in str(exc).lower() for marker in _TRUNCATION_MARKERS)
 
 
+def _cacheable_system(system: str, config: ReviewConfig) -> str | list[dict]:
+    """Mark the fixed finalize system prompt (rubric) cacheable on Anthropic.
+
+    Deep Agents already caches the explore harness; the finalize call is a
+    plain model invoke, so the breakpoint is set here.
+    """
+    if config.llm_provider != "anthropic":
+        return system
+    return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
+
 def _invoke_finalize(
-    llm: Any, system: str, human_content: str, *, callbacks: list | None, attempts: int = 2,
+    llm: Any, system: str | list[dict], human_content: str, *, callbacks: list | None, attempts: int = 2,
 ) -> tuple[ReviewResult | None, Exception | None]:
     """Call the structured finalize model; (review, None) or (None, error)."""
     last_error: Exception | None = None
@@ -792,7 +803,7 @@ def finalize_node(state: ReviewState) -> dict:
     )
     started = time.monotonic()
     review, last_error = _invoke_finalize(
-        llm, system, human_content,
+        llm, _cacheable_system(system, config), human_content,
         callbacks=[state["review_budget"].callback(finalize=True)]
         if state.get("review_budget") else None,
     )
