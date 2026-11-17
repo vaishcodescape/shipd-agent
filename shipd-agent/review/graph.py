@@ -1,11 +1,13 @@
 # LangGraph review agent
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Annotated, Any, TypedDict
 
 from review.llm import llm_config_error, make_chat_model
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
@@ -13,6 +15,7 @@ from langchain_core.messages import (
 )
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
+from pydantic import ValidationError
 
 from review.activity import log_activity, timed_step
 from review.config import ReviewConfig
@@ -653,6 +656,52 @@ def unified_review_node(state: ReviewState) -> dict:
         }
 
 
+# Substrings of parse errors that mean the reply was cut off at the output
+# token limit; asking again with the same limit would fail the same way.
+_TRUNCATION_MARKERS = ("eof while parsing", "max_tokens", "max tokens", "truncat", "length limit")
+
+
+def _is_retryable_finalize_error(exc: Exception) -> bool:
+    """Only malformed structured output is worth another try.
+
+    Auth, rate-limit and network errors are retried by the SDK client
+    (REVIEW_LLM_MAX_RETRIES); budget errors and truncated replies cannot
+    improve on a second attempt.
+    """
+    if isinstance(exc, ReviewBudgetExceeded):
+        return False
+    if not isinstance(exc, (ValidationError, OutputParserException, json.JSONDecodeError)):
+        return False
+    return not any(marker in str(exc).lower() for marker in _TRUNCATION_MARKERS)
+
+
+def _invoke_finalize(
+    llm: Any, system: str, human_content: str, *, callbacks: list | None, attempts: int = 2,
+) -> tuple[ReviewResult | None, Exception | None]:
+    """Call the structured finalize model; (review, None) or (None, error)."""
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            review = llm.invoke(
+                [SystemMessage(content=system), HumanMessage(content=human_content)],
+                config={"callbacks": callbacks} if callbacks else None,
+            )
+        except Exception as exc:
+            last_error = exc
+            log_activity(f"finalize attempt {attempt + 1} failed: {exc}", category="review")
+            if not _is_retryable_finalize_error(exc):
+                break
+            human_content += f"\n\nPrevious validation error (fix output): {str(exc)[:2000]}"
+            continue
+        if review is None:
+            # The model replied without the structured result (no tool call).
+            last_error = ValueError("model returned no structured ReviewResult")
+            log_activity(f"finalize attempt {attempt + 1} failed: {last_error}", category="review")
+            break
+        return review, None
+    return None, last_error
+
+
 def finalize_node(state: ReviewState) -> dict:
     if state.get("config").review_dry_run:
         return {"review_result": _dry_run_result(state)}
@@ -742,27 +791,11 @@ def finalize_node(state: ReviewState) -> dict:
         category="review",
     )
     started = time.monotonic()
-    last_error: Exception | None = None
-    review: ReviewResult | None = None
-    for attempt in range(2):
-        try:
-            review = llm.invoke(
-                [
-                    SystemMessage(content=system),
-                    HumanMessage(content=human_content),
-                ],
-                config={"callbacks": [state["review_budget"].callback(finalize=True)]}
-                if state.get("review_budget") else None,
-            )
-            break
-        except Exception as exc:
-            last_error = exc
-            log_activity(
-                f"finalize attempt {attempt + 1} failed: {exc}", category="review"
-            )
-            if isinstance(exc, ReviewBudgetExceeded):
-                break
-            human_content += f"\n\nPrevious validation error (fix output): {str(exc)[:2000]}"
+    review, last_error = _invoke_finalize(
+        llm, system, human_content,
+        callbacks=[state["review_budget"].callback(finalize=True)]
+        if state.get("review_budget") else None,
+    )
 
     if review is not None:
         log_activity(
