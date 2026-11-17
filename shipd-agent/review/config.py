@@ -66,7 +66,6 @@ DEFAULT_REVIEW_COVERAGE_RECHECK_MAX_STEPS = 6
 
 @dataclass(frozen=True)
 class ReviewConfig:
-    anthropic_api_key: str = field(repr=False)
     review_model: str
     review_explore_model: str
     # LLM provider (review/llm_providers.py); review_model is the finalize
@@ -218,12 +217,8 @@ def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
     explore_model, review_model = resolve_review_models(provider)
     # Provider env var(s) first, then the key saved by ./run.sh --configure-llm.
     resolved_key = resolve_api_key(provider)
-    anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    if provider.name == "anthropic" and resolved_key is not None:
-        anthropic_api_key = resolved_key.value
 
     return ReviewConfig(
-        anthropic_api_key=anthropic_api_key,
         review_model=review_model,
         review_explore_model=explore_model,
         llm_provider=provider.name,

@@ -273,7 +273,7 @@ def test_primary_node_uses_deep_harness_and_never_hands_workers_a_browser(submis
         result = unified_review_node(state)
     assert "error" not in result
     assert result["evidence_gaps"] == []
-    assert factory.call_args.kwargs["page"] is None
+    assert "page" not in factory.call_args.kwargs
     assert result["review_budget"].snapshot()["model_calls"] == 3
 
 

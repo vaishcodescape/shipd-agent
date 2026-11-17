@@ -4,17 +4,15 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Annotated, Any, TypedDict
+from typing import Any, TypedDict
 
 from review.llm import llm_config_error, make_chat_model
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
-    BaseMessage,
     HumanMessage,
     SystemMessage,
 )
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
 from pydantic import ValidationError
 
 from review.activity import log_activity, timed_step
@@ -82,7 +80,6 @@ class ReviewState(TypedDict, total=False):
     phase0_log: str
     phase_results: dict[str, dict]
     findings: list[dict]
-    explore_messages: Annotated[list[BaseMessage], add_messages]
     explore_notes: str
     review_evidence: dict
     evidence_gaps: list[str]
@@ -589,7 +586,6 @@ def unified_review_node(state: ReviewState) -> dict:
         quest=state["quest"],
         review_url=state.get("review_url", ""),
         cached_summary=state.get("submission_summary"),
-        page=None,
         cached_scrape=state.get("scrape_context"),
         cached_holistic=state.get("holistic_check"),
         cached_phase0=phase0_result,
@@ -646,6 +642,7 @@ def unified_review_node(state: ReviewState) -> dict:
             model=make_chat_model(config, "explore"), tools=tools,
             prompt=user_prompt, ledger=ledger, config=config, budget=budget,
         )
+        output.pop("explore_messages", None)  # transcript only used by tests/debugging
         return {**phase0_updates, **output, "review_budget": budget}
     except Exception as exc:
         return {

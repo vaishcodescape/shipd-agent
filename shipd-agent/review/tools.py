@@ -6,8 +6,6 @@ import re
 import subprocess
 from pathlib import Path
 
-from typing import Any
-
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
@@ -72,7 +70,6 @@ def make_review_tools(
     quest: str,
     review_url: str = "",
     cached_summary: dict | None = None,
-    page: Any = None,
     cached_scrape: dict[str, str] | None = None,
     cached_holistic: dict | None = None,
     cached_phase0: Phase0Result | None = None,
@@ -380,21 +377,11 @@ def make_review_tools(
         ),
     ]
 
-    if page is not None or cached_scrape is not None or cached_holistic is not None:
+    if cached_scrape is not None or cached_holistic is not None:
         from review.prompts import build_holistic_check_prompt_section
-        from review.scrape import (
-            parse_agent_runs_from_text,
-            parse_holistic_check_from_text,
-            parse_related_submissions_from_text,
-            scrape_agent_runs,
-            scrape_holistic_check,
-            scrape_related_submissions,
-        )
 
         def _read_holistic_check() -> str:
-            if page is not None:
-                data = scrape_holistic_check(page)
-            elif cached_holistic:
+            if cached_holistic:
                 data = cached_holistic
             elif cached_scrape:
                 return build_holistic_check_prompt_section(cached_scrape)
@@ -414,51 +401,6 @@ def make_review_tools(
             normalized = panel_name.strip().lower()
             if normalized in ("holistic check", "holistic ai check", "holistic"):
                 return _read_holistic_check()
-
-            if page is not None:
-                if "agent" in normalized:
-                    data = scrape_agent_runs(page)
-                    if data.get("available"):
-                        parts = []
-                        if data.get("pass_rate"):
-                            parts.append(f"Pass rate: {data['pass_rate']}")
-                        if data.get("summary"):
-                            parts.append(data["summary"])
-                        if data.get("failure_patterns"):
-                            parts.append(f"Failure patterns:\n{data['failure_patterns']}")
-                        return "\n\n".join(parts) or data.get("raw_text", "")
-                    return data.get("raw_text") or "Agent Runs: section not found on page."
-                if "related" in normalized:
-                    data = scrape_related_submissions(page)
-                    if data.get("available"):
-                        parts = []
-                        if data.get("entries"):
-                            parts.append(data["entries"])
-                        if data.get("tags"):
-                            parts.append(f"Tags: {data['tags']}")
-                        return "\n\n".join(parts) or data.get("raw_text", "")
-                    return data.get("raw_text") or "Related Submissions: section not found on page."
-
-                from review.scrape import _scrape_section_text
-
-                raw = _scrape_section_text(page, panel_name)
-                if raw:
-                    if "holistic" in normalized:
-                        return build_holistic_check_prompt_section(
-                            {
-                                **{
-                                    k.replace("holistic_check_", ""): v
-                                    for k, v in parse_holistic_check_from_text(raw).items()
-                                },
-                                "holistic_check_available": "true",
-                            }
-                        )
-                    if "agent" in normalized:
-                        return parse_agent_runs_from_text(raw).get("raw_text", raw)
-                    if "related" in normalized:
-                        return parse_related_submissions_from_text(raw).get("raw_text", raw)
-                    return raw
-                return f"Panel {panel_name!r}: not found on review page."
 
             if cached_scrape:
                 if "agent" in normalized:

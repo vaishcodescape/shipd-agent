@@ -23,7 +23,6 @@ KEY = "sk-test-0123456789abcdefFACTORY"
 def make_config(provider: str = "anthropic", **overrides) -> ReviewConfig:
     spec = PROVIDERS[provider]
     values = dict(
-        anthropic_api_key=KEY if provider == "anthropic" else "",
         review_model=spec.default_finalize_model or "vendor/model",
         review_explore_model=spec.default_explore_model or "vendor/model",
         llm_provider=provider,

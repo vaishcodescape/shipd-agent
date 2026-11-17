@@ -83,9 +83,6 @@ List BLOCKER/MAJOR/MINOR/QUESTION items with phase, file:line evidence, suggeste
 Brief notes supporting problem, tests, and solution band scores (0–3).
 """
 
-# Backward-compatible alias
-EXPLORE_SYSTEM_PROMPT = UNIFIED_REVIEW_SYSTEM_PROMPT
-
 _HOLISTIC_UNAVAILABLE = (
     "not available — run via orchestrator with browser session"
 )
@@ -195,11 +192,6 @@ Evaluate **every** phase 0–6 and reference phase numbers in every finding.
 If Phase 0 mechanical checks failed, still complete phases 1–6 for contributor feedback —
 a review that skips phases is not submittable.
 """
-
-
-# Backward-compatible alias
-def build_explore_user_prompt(**kwargs) -> str:
-    return build_unified_review_user_prompt(**kwargs)
 
 
 _APPROVE_CHECKLIST_TEXT = "\n".join(f"  {i}. {item}" for i, item in enumerate(APPROVE_CHECKLIST, 1))

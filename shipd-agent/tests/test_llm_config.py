@@ -135,7 +135,6 @@ class BackwardCompatibilityTests(IsolatedEnvTestCase):
         self.assertEqual(cfg.llm_provider, "anthropic")
         self.assertEqual(cfg.review_model, "claude-opus-4-8")
         self.assertEqual(cfg.review_explore_model, "claude-sonnet-4-6")
-        self.assertEqual(cfg.anthropic_api_key, FAKE_KEY)
         self.assertEqual(cfg.llm_api_key, FAKE_KEY)
         self.assertEqual(cfg.llm_api_key_source, "env ANTHROPIC_API_KEY")
         self.assertEqual(cfg.llm_base_url, "")
@@ -147,7 +146,6 @@ class BackwardCompatibilityTests(IsolatedEnvTestCase):
         self.assertEqual(cfg.review_model, DEFAULT_REVIEW_MODEL)
         self.assertEqual(cfg.review_explore_model, DEFAULT_EXPLORE_MODEL)
         self.assertEqual(cfg.llm_api_key, "")
-        self.assertEqual(cfg.anthropic_api_key, "")
 
     def test_retired_anthropic_alias_still_remapped(self) -> None:
         cfg = self.load(REVIEW_MODEL="claude-opus-4-20250514")
@@ -251,7 +249,7 @@ class KeyPrecedenceTests(IsolatedEnvTestCase):
         with patch.dict(os.environ, self.env(), clear=True):
             credentials.store_key("anthropic", "sk-ant-stored-0123456789abcdef")
         cfg = self.load()
-        self.assertEqual(cfg.anthropic_api_key, "sk-ant-stored-0123456789abcdef")
+        self.assertEqual(cfg.llm_api_key, "sk-ant-stored-0123456789abcdef")
 
     def test_google_accepts_either_env_name(self) -> None:
         cfg = self.load(REVIEW_PROVIDER="gemini", GOOGLE_API_KEY=FAKE_KEY)
