@@ -17,6 +17,7 @@ from workflow.submit import (
     _confirm_submit_dialog,
     _dialog_affirmative_button,
     _ensure_all_band_confidences,
+    _set_downgrade_to_mars,
     _finalize_submission,
     _field_near_reason_label,
     _fill_band_sequential,
@@ -200,6 +201,38 @@ class FormValidationTests(unittest.TestCase):
         self.assertTrue(
             any("Problem Description" in issue and "reason" in issue for issue in issues)
         )
+
+    def _complete_state(self, decision: str) -> dict:
+        def band(heading: str, score: int, conf: str) -> dict:
+            return {
+                "heading": heading,
+                "found": True,
+                "score": score,
+                "confidence": conf,
+                "reasonLen": 12,
+            }
+
+        return {
+            "decision": decision,
+            "authorNoteLen": 20,
+            "bands": [
+                band("Problem Description", 2, "medium"),
+                band("Tests", 2, "high"),
+                band("Solution & Code", 3, "medium"),
+            ],
+        }
+
+    def test_detects_wrong_decision_selected(self) -> None:
+        review = self._sample_review()
+        state = self._complete_state(decision="approve")
+        issues = _form_validation_issues(state, review["band_ratings"], review)
+        self.assertTrue(any("decision" in i and "expected" in i for i in issues))
+
+    def test_decision_comparison_normalizes_case_and_whitespace(self) -> None:
+        review = self._sample_review()
+        state = self._complete_state(decision="request  changes")
+        issues = _form_validation_issues(state, review["band_ratings"], review)
+        self.assertFalse(any(i.startswith("decision") for i in issues))
 
     def test_passes_when_form_complete(self) -> None:
         state = {
@@ -445,6 +478,20 @@ class RepairFormGapsTests(unittest.TestCase):
         score.assert_not_called()
         conf.assert_not_called()
 
+    def test_reclicks_decision_when_wrong_one_selected(self) -> None:
+        wrong = self._complete_state()
+        wrong["decision"] = "approve"
+        page = MagicMock()
+        with patch("workflow.submit._read_form_state", side_effect=[wrong, self._complete_state()]):
+            with patch("workflow.submit._click_decision") as click:
+                _repair_form_gaps(
+                    page,
+                    self._sample_review()["band_ratings"],
+                    self._sample_review(),
+                    log=lambda _: None,
+                )
+        click.assert_called_once()
+
     def test_repairs_only_missing_reason(self) -> None:
         state = self._complete_state()
         state["bands"][0]["reasonLen"] = 0
@@ -460,6 +507,84 @@ class RepairFormGapsTests(unittest.TestCase):
                     )
         fill_reason.assert_called_once()
         score.assert_not_called()
+
+
+class SetDowngradeToMarsTests(unittest.TestCase):
+    def _page(self, *, count: int, checked_after: bool, checked_before: bool = False):
+        box = MagicMock()
+        box.is_checked.side_effect = [checked_before, checked_after, checked_after]
+        checkbox = MagicMock()
+        checkbox.count.return_value = count
+        checkbox.first = box
+        page = MagicMock()
+        page.get_by_role.return_value = checkbox
+        page.get_by_label.return_value = checkbox
+        return page, box
+
+    def test_raises_when_not_checked_after_click(self) -> None:
+        page, box = self._page(count=1, checked_after=False)
+        with self.assertRaises(RuntimeError):
+            _set_downgrade_to_mars(page, enabled=True, log=lambda _: None)
+        box.click.assert_called_once()
+
+    def test_checked_control_is_not_clicked(self) -> None:
+        page, box = self._page(count=1, checked_before=True, checked_after=True)
+        _set_downgrade_to_mars(page, enabled=True, log=lambda _: None)
+        box.click.assert_not_called()
+
+    def test_missing_control_raises_via_state_aware_click(self) -> None:
+        page, _ = self._page(count=0, checked_after=False)
+        with patch(
+            "workflow.submit._click_selectable",
+            side_effect=RuntimeError("could not locate"),
+        ) as sel:
+            with self.assertRaises(RuntimeError):
+                _set_downgrade_to_mars(page, enabled=True, log=lambda _: None)
+        sel.assert_called_once()
+
+    def test_missing_control_uses_click_selectable_not_blind_click(self) -> None:
+        page, _ = self._page(count=0, checked_after=False)
+        with patch("workflow.submit._click_selectable") as sel, patch(
+            "workflow.submit._click_target"
+        ) as blind:
+            _set_downgrade_to_mars(page, enabled=True, log=lambda _: None)
+        sel.assert_called_once()
+        blind.assert_not_called()
+
+    def test_disabled_with_missing_control_is_a_no_op(self) -> None:
+        page, _ = self._page(count=0, checked_after=False)
+        with patch("workflow.submit._click_selectable") as sel:
+            _set_downgrade_to_mars(page, enabled=False, log=lambda _: None)
+        sel.assert_not_called()
+
+
+class SubmitReviewDowngradeTests(unittest.TestCase):
+    def _run(self, quest: str) -> dict:
+        review = {
+            "decision": "approve",
+            "downgrade_to_mars": True,
+            "band_ratings": {},
+        }
+        page = MagicMock()
+        page.url = "https://shipd.ai/review/1"
+        with patch("workflow.submit._on_review_page", return_value=True), patch(
+            "workflow.submit._fill_submit_form"
+        ) as fill, patch("workflow.submit._wait_submit_enabled", return_value=True), patch(
+            "workflow.submit._finalize_submission", return_value=True
+        ) as fin:
+            submit_review(page, review, quest=quest, log=lambda _: None)
+        self.assertEqual(
+            fill.call_args.args[1]["downgrade_to_mars"],
+            fin.call_args.kwargs["review"]["downgrade_to_mars"],
+        )
+        self.assertTrue(review["downgrade_to_mars"])  # caller's dict untouched
+        return fin.call_args.kwargs["review"]
+
+    def test_olympus_keeps_downgrade(self) -> None:
+        self.assertTrue(self._run("olympus")["downgrade_to_mars"])
+
+    def test_other_quest_drops_downgrade_everywhere(self) -> None:
+        self.assertFalse(self._run("mars")["downgrade_to_mars"])
 
 
 class SubmitButtonPatternTests(unittest.TestCase):
