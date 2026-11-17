@@ -110,6 +110,47 @@ class FileStoreTests(CredentialTestCase):
         self.assertEqual(_mode(self.cred_file), 0o600)
         self.warn.assert_called()
 
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "needs O_NOFOLLOW")
+    def test_symlinked_credentials_file_is_not_followed(self) -> None:
+        credentials.store_key("openai", KEY)
+        target = self.tmp / "elsewhere"
+        target.write_text(self.cred_file.read_text())
+        self.cred_file.unlink()
+        self.cred_file.symlink_to(target)
+        with self.assertRaises(credentials.CredentialStoreError):
+            credentials.get_stored_key("openai")
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "needs POSIX uids")
+    def test_file_owned_by_another_user_is_refused(self) -> None:
+        credentials.store_key("openai", KEY)
+        with patch("review.credentials.os.getuid", return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(credentials.CredentialStoreError, "owned by another user"):
+                credentials.get_stored_key("openai")
+
+    def test_existing_directory_mode_is_not_changed(self) -> None:
+        self.config_dir.mkdir(parents=True)
+        os.chmod(self.config_dir, 0o750)
+        credentials.store_key("openai", KEY)
+        self.assertEqual(_mode(self.config_dir), 0o750)
+
+    def test_group_or_world_writable_directory_is_refused(self) -> None:
+        self.config_dir.mkdir(parents=True)
+        for mode in (0o770, 0o707):
+            os.chmod(self.config_dir, mode)
+            with self.assertRaisesRegex(credentials.CredentialStoreError, "writable"):
+                credentials.store_key("openai", KEY)
+            self.assertEqual(_mode(self.config_dir), mode)
+            self.assertFalse(self.cred_file.exists())
+
+    def test_created_directory_is_0700(self) -> None:
+        with patch.dict(os.environ, {}):
+            old = os.umask(0o000)
+            try:
+                credentials.store_key("openai", KEY)
+            finally:
+                os.umask(old)
+        self.assertEqual(_mode(self.config_dir), 0o700)
+
     def test_default_location_is_outside_repo_under_home(self) -> None:
         with patch.dict(os.environ, {"SHIPD_CONFIG_DIR": ""}):
             os.environ.pop("XDG_CONFIG_HOME", None)
