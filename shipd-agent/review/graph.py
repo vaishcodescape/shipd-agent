@@ -747,10 +747,8 @@ def finalize_node(state: ReviewState) -> dict:
             config.review_phase0_log_max_chars,
             label="phase0 log",
         ),
-        "phase0_result": phase0_result,
         "phase_results_so_far": state.get("phase_results", {}),
         "findings_so_far": state.get("findings", []),
-        "explore_notes": state.get("explore_notes", ""),
         "review_evidence": state.get("review_evidence", {}),
         "holistic_ai_check": build_holistic_check_prompt_section(scrape),
         "agent_runs": truncate_text(
@@ -764,14 +762,21 @@ def finalize_node(state: ReviewState) -> dict:
             label="related submissions",
         ),
         "force_request_changes": state.get("force_request_changes", False),
-        "loc_analysis": state.get("loc_analysis", ""),
-        "loc_info": state.get("loc_info", {}),
-        "prompt_analysis": state.get("prompt_analysis", ""),
+        "loc_analysis": truncate_text(
+            state.get("loc_analysis", ""), config.review_scrape_panel_max_chars,
+            label="loc analysis",
+        ),
+        "prompt_analysis": truncate_text(
+            state.get("prompt_analysis", ""), config.review_scrape_panel_max_chars,
+            label="prompt analysis",
+        ),
         "max_prompt_words": config.max_prompt_words,
         "max_prompt_requirements": config.max_prompt_requirements,
         "olympus_min_loc": config.olympus_min_loc,
         "mars_min_loc": config.mars_min_loc,
         "mars_max_loc": config.mars_max_loc,
+        # Last: fit_finalize_payload trims it only after all other context.
+        "explore_notes": state.get("explore_notes", ""),
     }
     try:
         human_content = fit_finalize_payload(human_payload, config.review_finalize_payload_max_chars)

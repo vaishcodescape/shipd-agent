@@ -105,6 +105,45 @@ class FinalizeCachingTests(unittest.TestCase):
         self.assertEqual(g._cacheable_system("rubric", other), "rubric")
 
 
+class FinalizePayloadTests(unittest.TestCase):
+    def test_notes_survive_while_other_context_is_trimmed(self) -> None:
+        from review.evidence import fit_finalize_payload
+
+        payload = {
+            "review_evidence": {"phases": {}},
+            "phase0_log": "p" * 5000, "agent_runs": "a" * 5000, "loc_analysis": "l" * 5000,
+            "explore_notes": "FINAL NOTES",
+        }
+        data = json.loads(fit_finalize_payload(payload, 1500))
+        self.assertEqual(data["explore_notes"], "FINAL NOTES")
+        self.assertLess(len(data["phase0_log"]), 5000)
+
+    def test_notes_trimmed_only_as_last_resort(self) -> None:
+        from review.evidence import fit_finalize_payload
+
+        payload = {"review_evidence": {}, "phase0_log": "p" * 100, "explore_notes": "n" * 5000}
+        data = json.loads(fit_finalize_payload(payload, 800))
+        self.assertEqual(data["phase0_log"], "")
+        self.assertTrue(data["explore_notes"])
+
+    def test_finalize_payload_has_no_duplicate_fields_and_notes_last(self) -> None:
+        captured: dict = {}
+
+        def fake_fit(payload: dict, max_chars: int) -> str:
+            captured.update(payload)
+            raise ValueError("stop")
+
+        cfg = get_review_config()
+        state = {"config": cfg, "quest": "olympus", "explore_notes": "N", "loc_info": {"a": 1},
+                 "phase_results": {"0": {"status": "PASS", "summary": "ok"}}}
+        with patch.object(g, "fit_finalize_payload", fake_fit), \
+                patch.object(g, "llm_config_error", return_value=None):
+            g.finalize_node(state)
+        self.assertNotIn("phase0_result", captured)
+        self.assertNotIn("loc_info", captured)
+        self.assertEqual(list(captured)[-1], "explore_notes")
+
+
 class ClientLimitTests(unittest.TestCase):
     def _kwargs(self, provider: str, target: str, **overrides) -> dict:
         from tests.test_llm_factory import make_config
