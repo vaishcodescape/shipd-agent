@@ -185,6 +185,32 @@ class ToolOutputTests(unittest.TestCase):
         self.assertLessEqual(len(out), 500)
 
 
+class ConfigRenderedThresholdTests(unittest.TestCase):
+    def test_finalize_preamble_uses_config_thresholds(self) -> None:
+        import dataclasses
+
+        cfg = dataclasses.replace(
+            get_review_config(), max_prompt_words=777, min_unhinted_runs=6,
+            max_solve_rate=0.4, nova_min_sequence_tokens=123_000, mars_min_loc=55,
+        )
+        text = g._load_rubric_excerpt(cfg.rubric_path, config=cfg)
+        for expected in ("At most 777 words", "at least 6 finished unhinted", "at most 40%",
+                         "above 123,000 tokens", "Mars minimum 55"):
+            self.assertIn(expected, text)
+
+    def test_user_prompt_uses_config_thresholds(self) -> None:
+        from review.prompts import build_unified_review_user_prompt
+
+        text = build_unified_review_user_prompt(
+            quest="mars", repo_path="r", commit=None, phase0_log="", phase0_status="PASS",
+            agent_runs="x", related_submissions="y", max_prompt_words=777,
+            min_unhinted_runs=6, nova_min_sequence_tokens=123_000, max_cheat_rate=0.1,
+        )
+        for expected in ("at most 777 words", "at least 6 finished unhinted",
+                         "123,000 tokens", "below 10%"):
+            self.assertIn(expected, text)
+
+
 class ClientLimitTests(unittest.TestCase):
     def _kwargs(self, provider: str, target: str, **overrides) -> dict:
         from tests.test_llm_factory import make_config

@@ -55,7 +55,10 @@ def make_config(provider: str = "anthropic", **overrides) -> ReviewConfig:
     )
     # Fill any fields added to ReviewConfig later with neutral values.
     for f in dataclasses.fields(ReviewConfig):
-        values.setdefault(f.name, None)
+        # Prompt thresholds keep their real defaults; the rest get neutral None.
+        if f.name not in {"min_unhinted_runs", "max_solve_rate", "nova_min_sequence_tokens",
+                          "max_cheat_rate", "max_prompt_words", "llm_timeout_s", "llm_max_retries"}:
+            values.setdefault(f.name, None)
     values.update(overrides)
     return ReviewConfig(**values)
 

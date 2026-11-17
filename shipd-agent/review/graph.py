@@ -43,7 +43,9 @@ from review.review_phases import (
 from review.prompts import (
     FINALIZE_PHASE_INSTRUCTIONS,
     PHASE_CHECKLIST,
+    build_finalize_phase_instructions,
     build_holistic_check_prompt_section,
+    build_phase_checklist,
     build_unified_review_user_prompt,
 )
 from review.result import (
@@ -116,6 +118,16 @@ def _holistic_check_notes(scrape: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
+def _threshold_kwargs(config: ReviewConfig) -> dict[str, Any]:
+    """Prompt thresholds the config can override."""
+    return {
+        "max_prompt_words": config.max_prompt_words,
+        "min_unhinted_runs": config.min_unhinted_runs,
+        "max_solve_rate": config.max_solve_rate,
+        "nova_min_sequence_tokens": config.nova_min_sequence_tokens,
+    }
+
+
 # Rubric sections the finalize call does not need: inputs and execution notes
 # describe the upstream harness, and the output format is enforced by the
 # ReviewResult schema. Phase sections and decision rules are never dropped.
@@ -132,15 +144,25 @@ def _rubric_without_low_value_sections(text: str) -> str:
     return "".join(kept)
 
 
-def _load_rubric_excerpt(rubric_path: str, *, max_chars: int = 16_000) -> str:
+def _load_rubric_excerpt(
+    rubric_path: str, *, max_chars: int = 16_000, config: ReviewConfig | None = None,
+) -> str:
     """Load the rubric for finalize with low-value sections dropped.
 
     Phase 0-6 criteria and the decision rules are always kept whole; when the
     result is still over ``max_chars`` it is left intact rather than cut.
     """
+    if config is None:
+        instructions, checklist = FINALIZE_PHASE_INSTRUCTIONS, PHASE_CHECKLIST
+    else:
+        instructions = build_finalize_phase_instructions(
+            mars_min_loc=config.mars_min_loc, mars_max_loc=config.mars_max_loc,
+            **_threshold_kwargs(config),
+        )
+        checklist = build_phase_checklist(**_threshold_kwargs(config))
     preamble = (
-        f"{FINALIZE_PHASE_INSTRUCTIONS.strip()}\n\n"
-        f"{PHASE_CHECKLIST.strip()}\n\n"
+        f"{instructions.strip()}\n\n"
+        f"{checklist.strip()}\n\n"
         "--- shipd-rubric.md ---\n"
     )
     try:
@@ -631,6 +653,8 @@ def unified_review_node(state: ReviewState) -> dict:
         max_prompt_words=config.max_prompt_words,
         max_prompt_requirements=config.max_prompt_requirements,
         max_tool_steps=config.review_max_tool_steps,
+        max_cheat_rate=config.max_cheat_rate,
+        **{k: v for k, v in _threshold_kwargs(config).items() if k != "max_prompt_words"},
     )
     log_activity(
         f"explore prompt ~{estimate_tokens(user_prompt):,} tokens (est.)",
@@ -727,6 +751,7 @@ def finalize_node(state: ReviewState) -> dict:
     rubric = _load_rubric_excerpt(
         config.rubric_path,
         max_chars=config.review_rubric_max_chars,
+        config=config,
     )
     summary = state.get("submission_summary", {})
     quest = state.get("quest", "olympus")
