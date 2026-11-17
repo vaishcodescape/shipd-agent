@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,7 +56,14 @@ def normalize_quest(quest: str) -> str:
 
 def _load() -> dict[str, Any]:
     if STATS_PATH.is_file():
-        data = json.loads(STATS_PATH.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(STATS_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return _empty_stats()
+        if not isinstance(data, dict):
+            return _empty_stats()
+        data.setdefault("counts", _empty_stats()["counts"])
+        data.setdefault("reviews", [])
         per_quest = data.setdefault("per_quest", {})
         for quest in VALID_QUESTS:
             per_quest.setdefault(quest, _empty_quest_counts())
@@ -65,7 +73,9 @@ def _load() -> dict[str, Any]:
 
 def _save(data: dict[str, Any]) -> None:
     STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp = STATS_PATH.with_name(STATS_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, STATS_PATH)
 
 
 def reset_session() -> None:

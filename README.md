@@ -189,7 +189,7 @@ See the [integration validation report](docs/deep-agents-validation.md) for test
 **Already have a submission cloned?** Run the review entry point directly, without signing in or reserving through the browser:
 
 ```bash
-.venv/bin/python shipd-agent/review_agent.py /path/to/submission \
+.venv/bin/python -m review.agent /path/to/submission \
   --quest olympus --output reviews/local-review.json
 ```
 

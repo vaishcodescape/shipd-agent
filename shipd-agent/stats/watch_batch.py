@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,9 @@ def load_batch(path: Path = BATCH_PATH) -> dict[str, Any] | None:
 
 def save_batch(state: dict[str, Any], path: Path = BATCH_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def clear_batch(path: Path = BATCH_PATH) -> None:
@@ -96,6 +99,7 @@ def start_batch(
         "options": {**_empty_options(), **(options or {})},
         "last_run_status": None,
         "last_failed_review_url": "",
+        "last_cooldown_at": 0,
         "started_at": now,
         "updated_at": now,
     }
@@ -151,8 +155,33 @@ def next_run_number(batch: dict[str, Any]) -> int:
     return int(batch.get("completed_runs", 0)) + 1
 
 
-def remaining_runs(batch: dict[str, Any]) -> int:
-    return int(batch["max_runs"]) - int(batch.get("completed_runs", 0))
+def record_cooldown(
+    completed_reviews: int,
+    *,
+    path: Path = BATCH_PATH,
+) -> None:
+    """Remember the completed-review count at which the last cooldown ran."""
+    batch = load_batch(path)
+    if batch is None:
+        return
+    batch["last_cooldown_at"] = int(completed_reviews)
+    batch["updated_at"] = _now_iso()
+    save_batch(batch, path)
+
+
+def should_cooldown(
+    completed_reviews: int,
+    last_cooldown_at: int,
+    cooldown_every: int,
+    cooldown_sec: int,
+) -> bool:
+    """True once per cooldown_every milestone, never again on failed runs."""
+    return (
+        cooldown_every > 0
+        and cooldown_sec > 0
+        and completed_reviews > last_cooldown_at
+        and completed_reviews % cooldown_every == 0
+    )
 
 
 def format_resume_message(batch: dict[str, Any]) -> str:

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from stats import session_stats
 from auth import (
     AUTH_STATE_PATH,
     REVIEWS_URL,
@@ -146,7 +147,8 @@ def clock_out(page: Page, message: str = "", *, quest: str = "olympus") -> bool:
     """Stop the active clock and optionally add a session summary note.
 
     Returns True when a running clock was stopped. Returns False when the
-    clock was already stopped or the stop control was not found.
+    clock was already stopped, the stop control was not found, or the "Clock
+    In" button never reappeared after stopping.
     """
     logs_url = time_logs_url(quest)
     if f"/quests/{parse_quest(quest)}/time-logs" not in page.url:
@@ -186,7 +188,8 @@ def clock_out(page: Page, message: str = "", *, quest: str = "olympus") -> bool:
             timeout=15_000,
         )
     except PlaywrightTimeoutError:
-        pass
+        print("WARNING: Clock In button did not reappear; clock may still be running.")
+        return False
 
     print("Clocked out.")
     return True
@@ -237,6 +240,33 @@ def run_clock_in(
         context.storage_state(path=str(auth_state_path))
 
 
+def run_clock_out(
+    *,
+    quest: str,
+    config: AuthConfig | None = None,
+    auth_state_path: Path = AUTH_STATE_PATH,
+) -> bool:
+    """Stop the Shipd clock, posting the session summary as the note."""
+    config = config or AuthConfig()
+    auth_state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with managed_browser(
+        headless=True,
+        auth_state_path=auth_state_path,
+        lightweight=True,
+    ) as session:
+        page = session.page
+        context = session.context
+
+        ensure_signed_in(page, time_logs_url(quest), config)
+        wait_for_time_logs(page)
+        stopped = clock_out(
+            page, session_stats.format_clock_out_message(), quest=quest
+        )
+        context.storage_state(path=str(auth_state_path))
+        return stopped
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -256,6 +286,11 @@ def parse_args() -> argparse.Namespace:
         default=AUTH_STATE_PATH,
         help="Path to save/load Playwright auth state.",
     )
+    parser.add_argument(
+        "--clock-out",
+        action="store_true",
+        help="Stop the Shipd clock (with the session summary) instead of clocking in.",
+    )
     return parser.parse_args()
 
 
@@ -264,13 +299,23 @@ def main() -> int:
 
     args = parse_args()
     try:
-        run_clock_in(
-            quest=args.quest,
-            config=config,
-            auth_state_path=args.auth_state,
-        )
+        if args.clock_out:
+            if not run_clock_out(
+                quest=args.quest,
+                config=config,
+                auth_state_path=args.auth_state,
+            ):
+                print("Clock-out did not stop a running clock.", file=sys.stderr)
+                return 1
+        else:
+            run_clock_in(
+                quest=args.quest,
+                config=config,
+                auth_state_path=args.auth_state,
+            )
     except (PlaywrightTimeoutError, RuntimeError, ValueError) as exc:
-        print(f"Clock-in failed: {exc}", file=sys.stderr)
+        action = "Clock-out" if args.clock_out else "Clock-in"
+        print(f"{action} failed: {exc}", file=sys.stderr)
         return 1
 
     return 0

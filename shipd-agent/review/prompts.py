@@ -16,6 +16,7 @@ from review.rubric_defaults import (
     MAX_PROMPT_REQUIREMENTS,
     MAX_PROMPT_WORDS,
     MAX_CHEAT_RATE,
+    MAX_SOLVE_RATE,
     NOVA_MIN_AVG_SEQUENCE_TOKENS,
     OLYMPUS_MIN_EFFECTIVE_LOC,
     NOVA_PAYOUT_SEQUENCE_CAP,
@@ -30,21 +31,32 @@ _BAND_SCORE_GUIDE = "; ".join(
 _PHASE0_CRITERIA = "; ".join(PHASE0_PASS_CRITERIA)
 _AGENT_TYPES_TEXT = ", ".join(AGENT_TYPES[:-1]) + f", and {AGENT_TYPES[-1]}"
 
-PHASE_CHECKLIST = f"""
+def build_phase_checklist(
+    *,
+    max_prompt_words: int = MAX_PROMPT_WORDS,
+    min_unhinted_runs: int = RUNS_PER_AGENT_TYPE,
+    max_solve_rate: float = MAX_SOLVE_RATE,
+    nova_min_sequence_tokens: int = NOVA_MIN_AVG_SEQUENCE_TOKENS,
+) -> str:
+    """Phase table with the thresholds the config can override."""
+    return f"""
 Work through rubric phases **in order** (0 through 6):
 
 | Phase | Focus |
 |-------|--------|
 | 0 | Artifacts, git HEAD, patch apply --check, **Docker test.sh base/new runs** (`docker build` + `docker run --network none`; deterministic at review start when REVIEW_PHASE0=full; re-run with `run_phase0_checks`); pass criteria: {_PHASE0_CRITERIA} |
-| 1 | Problem description quality (concise, no AI slop, repo fit, duplicates; ≤ {MAX_PROMPT_WORDS:,} words; not Too Many Requirements) |
+| 1 | Problem description quality (concise, no AI slop, repo fit, duplicates; ≤ {max_prompt_words:,} words; not Too Many Requirements) |
 | 2 | Dockerfile & test.sh harness (minimal Dockerfile, base/new split) |
 | 3 | Test quality (coverage, determinism, behaviour not implementation, no network) |
 | 4 | Solution & code quality (requirements, repo patterns, LOC discipline — approve min band {APPROVE_MIN_BAND_SCORE}; Olympus has no LOC floor) |
-| 5 | Agent runs & solvability ({_AGENT_TYPES_TEXT} need at least {RUNS_PER_AGENT_TYPE} finished unhinted runs each; one model only, above 0% and at most 25%; Olympus long horizon is Nova average sequence length above {NOVA_MIN_AVG_SEQUENCE_TOKENS:,} tokens; SKIP if the panel is missing) |
+| 5 | Agent runs & solvability ({_AGENT_TYPES_TEXT} need at least {min_unhinted_runs} finished unhinted runs each; one model only, above 0% and at most {max_solve_rate:.0%}; Olympus long horizon is Nova average sequence length above {nova_min_sequence_tokens:,} tokens; SKIP if the panel is missing) |
 | 6 | Holistic / platform (related submissions, Holistic AI Check fairness notes, Mars vs Olympus fit, eligibility) |
 
 Band scores (0–3): {_BAND_SCORE_GUIDE}
 """
+
+
+PHASE_CHECKLIST = build_phase_checklist()
 
 UNIFIED_REVIEW_SYSTEM_PROMPT = """You are a Shipd submission reviewer evaluating **all rubric phases 0–6** in one coherent pass.
 
@@ -82,9 +94,6 @@ List BLOCKER/MAJOR/MINOR/QUESTION items with phase, file:line evidence, suggeste
 ## Band evidence
 Brief notes supporting problem, tests, and solution band scores (0–3).
 """
-
-# Backward-compatible alias
-EXPLORE_SYSTEM_PROMPT = UNIFIED_REVIEW_SYSTEM_PROMPT
 
 _HOLISTIC_UNAVAILABLE = (
     "not available — run via orchestrator with browser session"
@@ -130,6 +139,10 @@ def build_unified_review_user_prompt(
     max_prompt_words: int = MAX_PROMPT_WORDS,
     max_prompt_requirements: int = MAX_PROMPT_REQUIREMENTS,
     max_tool_steps: int = 20,
+    min_unhinted_runs: int = RUNS_PER_AGENT_TYPE,
+    max_solve_rate: float = MAX_SOLVE_RATE,
+    nova_min_sequence_tokens: int = NOVA_MIN_AVG_SEQUENCE_TOKENS,
+    max_cheat_rate: float = MAX_CHEAT_RATE,
 ) -> str:
     holistic_section = holistic_check or _HOLISTIC_UNAVAILABLE
     loc_section = loc_analysis.strip() or "LOC analysis not yet run."
@@ -140,11 +153,11 @@ def build_unified_review_user_prompt(
     )
     agent_thresholds = AGENT_RUN_THRESHOLDS_PROMPT.format(
         agent_types=_AGENT_TYPES_TEXT,
-        runs_per_agent=RUNS_PER_AGENT_TYPE,
-        nova_min_sequence=f"{NOVA_MIN_AVG_SEQUENCE_TOKENS:,}",
+        runs_per_agent=min_unhinted_runs,
+        nova_min_sequence=f"{nova_min_sequence_tokens:,}",
         nova_payout_cap=f"{NOVA_PAYOUT_SEQUENCE_CAP:,}",
         mars_median_loc=MARS_MIN_MEDIAN_LOC,
-        max_cheat_pct=MAX_CHEAT_RATE * 100,
+        max_cheat_pct=max_cheat_rate * 100,
     )
     prompt_section = prompt_analysis.strip() or "Task prompt checks not yet run."
     prompt_thresholds = PROMPT_THRESHOLDS_PROMPT.format(
@@ -187,7 +200,12 @@ failure patterns, similarity scores, and holistic reviewer notes in findings whe
 Shared model-call allowance: {max_tool_steps} calls across reviewer and workers.
 Inspect key artifacts first, then record phase evidence and summarize.
 
-{PHASE_CHECKLIST}
+{build_phase_checklist(
+    max_prompt_words=max_prompt_words,
+    min_unhinted_runs=min_unhinted_runs,
+    max_solve_rate=max_solve_rate,
+    nova_min_sequence_tokens=nova_min_sequence_tokens,
+)}
 
 Use tools to inspect problem description, test.patch, solution.patch, test.sh, and Dockerfile
 (batch these reads in one turn). Use `compute_effective_loc` to re-check LOC if needed.
@@ -197,17 +215,22 @@ a review that skips phases is not submittable.
 """
 
 
-# Backward-compatible alias
-def build_explore_user_prompt(**kwargs) -> str:
-    return build_unified_review_user_prompt(**kwargs)
-
-
 _APPROVE_CHECKLIST_TEXT = "\n".join(f"  {i}. {item}" for i, item in enumerate(APPROVE_CHECKLIST, 1))
 
-FINALIZE_PHASE_INSTRUCTIONS = f"""
+def build_finalize_phase_instructions(
+    *,
+    mars_min_loc: int = MARS_MIN_EFFECTIVE_LOC,
+    mars_max_loc: int = MARS_MAX_EFFECTIVE_LOC,
+    max_prompt_words: int = MAX_PROMPT_WORDS,
+    min_unhinted_runs: int = RUNS_PER_AGENT_TYPE,
+    max_solve_rate: float = MAX_SOLVE_RATE,
+    nova_min_sequence_tokens: int = NOVA_MIN_AVG_SEQUENCE_TOKENS,
+) -> str:
+    """Finalize instructions with the thresholds the config can override."""
+    return f"""
 **phase_results requirements (mandatory):**
 - Include keys "0" through "6", each with {{status: PASS|FAIL|SKIP, summary: str}}.
-- Phase "0" mechanical status must align with `phase0_result` from deterministic checks
+- Phase "0" mechanical status must align with `phase_results_so_far["0"]` from deterministic checks
   (artifacts, patch apply, and Docker test.sh base/new contract when run);
   incorporate explore notes for Phase 0 context in the summary.
 - Populate phases 1–6 from your rubric evaluation and explore_notes; never omit a key.
@@ -225,25 +248,25 @@ FINALIZE_PHASE_INSTRUCTIONS = f"""
   them consistently rather than relying on the guard.
 
 **Effective LOC (Phase 4 — deterministic):**
-- `loc_analysis` and `loc_info` are precomputed from `solution.patch` at review start.
+- `loc_analysis` is precomputed from `solution.patch` at review start.
 - Olympus has no solution-LOC floor. Do not set `downgrade_to_mars` from LOC.
-- Mars minimum {MARS_MIN_EFFECTIVE_LOC}, maximum {MARS_MAX_EFFECTIVE_LOC}.
+- Mars minimum {mars_min_loc}, maximum {mars_max_loc}.
 - Populate `loc_analysis` with the precomputed summary unless you re-ran `compute_effective_loc`.
 - Phase `"4"` status from the deterministic LOC check is authoritative for Mars size limits.
 
 **Agent runs (Phase 5 — platform bars):**
-- {_AGENT_TYPES_TEXT} need at least {RUNS_PER_AGENT_TYPE} finished unhinted runs each.
-  More than {RUNS_PER_AGENT_TYPE} is allowed. Hinted runs never count.
-- Exactly one model solves the task, at a rate above 0% and at most 25%. The other two stay at 0%.
+- {_AGENT_TYPES_TEXT} need at least {min_unhinted_runs} finished unhinted runs each.
+  More than {min_unhinted_runs} is allowed. Hinted runs never count.
+- Exactly one model solves the task, at a rate above 0% and at most {max_solve_rate:.0%}. The other two stay at 0%.
 - A Nova-only solve is a warning, not a failure, until Shipd settles a docs conflict.
-- Olympus long horizon: Nova average sequence length above {NOVA_MIN_AVG_SEQUENCE_TOKENS:,} tokens.
+- Olympus long horizon: Nova average sequence length above {nova_min_sequence_tokens:,} tokens.
 - Mars: median successful runs ≥ {MARS_MIN_MEDIAN_LOC} LOC.
 - Missing per-agent counts or an unlabeled sequence length are not a pass.
 - Deterministic phase 5 checks run when agent run data is scraped. Do not reverse a FAIL.
   A SKIP means the bar was not on the page; do not turn it into a PASS.
 
 **Task prompt (Phase 1 — platform bars):**
-- At most {MAX_PROMPT_WORDS:,} words.
+- At most {max_prompt_words:,} words.
 - Shipd's "Too Many Requirements" check flags prompts with too many independent requirements;
   a focused scope matters more than ever, and a long prompt near the word limit usually trips it.
 - `prompt_analysis` holds the deterministic word count, requirement estimate, and any Shipd flag.
@@ -272,3 +295,6 @@ Problem (2/3): Scope unclear — specify which Lark versions are in scope.
 Tests (2/3): Missing edge cases for ambiguous grammars.
 Solution (1/3): Implementation doesn't handle nested labels.
 """
+
+
+FINALIZE_PHASE_INSTRUCTIONS = build_finalize_phase_instructions()

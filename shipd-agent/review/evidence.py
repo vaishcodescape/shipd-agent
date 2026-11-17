@@ -182,10 +182,15 @@ class EvidenceLedger:
 
 
 def fit_finalize_payload(payload: dict, max_chars: int) -> str:
-    """Bound optional context without slicing serialized JSON or evidence."""
+    """Bound optional context without slicing serialized JSON or evidence.
+
+    Context is trimmed in order of least value; the agent's final notes
+    (``explore_notes``) come last, so they are only cut once everything else
+    is already empty.
+    """
     data = dict(payload)
-    for key in ("explore_notes", "phase0_log", "holistic_ai_check", "agent_runs",
-                "related_submissions", "loc_analysis", "prompt_analysis"):
+    for key in ("phase0_log", "holistic_ai_check", "agent_runs", "related_submissions",
+                "loc_analysis", "prompt_analysis", "explore_notes"):
         encoded = json.dumps(data, ensure_ascii=False)
         if len(encoded) <= max_chars:
             return encoded
