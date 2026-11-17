@@ -1,6 +1,7 @@
 # LangGraph review agent
 from __future__ import annotations
 
+import re
 import time
 from typing import Annotated, Any, TypedDict
 
@@ -115,8 +116,28 @@ def _holistic_check_notes(scrape: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
+# Rubric sections the finalize call does not need: inputs and execution notes
+# describe the upstream harness, and the output format is enforced by the
+# ReviewResult schema. Phase sections and decision rules are never dropped.
+_RUBRIC_LOW_VALUE_HEADINGS = ("inputs", "required output format", "execution notes")
+
+
+def _rubric_without_low_value_sections(text: str) -> str:
+    chunks = re.split(r"(?m)^(?=## )", text)
+    kept = [
+        chunk for chunk in chunks
+        if not chunk.startswith("## ")
+        or not chunk[3:].strip().lower().startswith(_RUBRIC_LOW_VALUE_HEADINGS)
+    ]
+    return "".join(kept)
+
+
 def _load_rubric_excerpt(rubric_path: str, *, max_chars: int = 16_000) -> str:
-    """Load rubric with decision rules prepended; truncate middle if needed."""
+    """Load the rubric for finalize with low-value sections dropped.
+
+    Phase 0-6 criteria and the decision rules are always kept whole; when the
+    result is still over ``max_chars`` it is left intact rather than cut.
+    """
     preamble = (
         f"{FINALIZE_PHASE_INSTRUCTIONS.strip()}\n\n"
         f"{PHASE_CHECKLIST.strip()}\n\n"
@@ -126,12 +147,14 @@ def _load_rubric_excerpt(rubric_path: str, *, max_chars: int = 16_000) -> str:
         text = open(rubric_path, encoding="utf-8").read()
     except OSError:
         return preamble + "(shipd-rubric.md not found)"
-    body_budget = max(max_chars - len(preamble), 4000)
-    if len(text) <= body_budget:
-        return preamble + text
-    head = text[: body_budget // 2]
-    tail = text[-body_budget // 2 :]
-    return preamble + head + "\n\n… [middle truncated] …\n\n" + tail
+    body = _rubric_without_low_value_sections(text)
+    if len(preamble) + len(body) > max_chars:
+        log_activity(
+            f"rubric excerpt ~{estimate_tokens(body):,} tokens exceeds "
+            f"REVIEW_RUBRIC_MAX_CHARS={max_chars:,}; keeping phases and decision rules whole",
+            category="review",
+        )
+    return preamble + body
 
 
 def _default_band(score: int = 1, *, confidence: str = "high", reasoning: str) -> BandRating:
