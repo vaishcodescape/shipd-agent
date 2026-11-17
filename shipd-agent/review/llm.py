@@ -14,6 +14,7 @@ import importlib.util
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
+from review.config import DEFAULT_LLM_MAX_RETRIES, DEFAULT_LLM_TIMEOUT_S
 from review.llm_providers import (
     CLIENT_ANTHROPIC,
     CLIENT_GOOGLE_GENAI,
@@ -97,6 +98,16 @@ def _max_tokens(config: ReviewConfig, role: Role) -> int:
             or config.review_finalize_max_output_tokens
         )
     return config.review_finalize_max_output_tokens
+
+
+def _client_limits(config: ReviewConfig) -> tuple[float, int]:
+    """(timeout seconds, max SDK retries); defaults when the config predates them."""
+    timeout = getattr(config, "llm_timeout_s", None)
+    retries = getattr(config, "llm_max_retries", None)
+    return (
+        DEFAULT_LLM_TIMEOUT_S if timeout is None else timeout,
+        DEFAULT_LLM_MAX_RETRIES if retries is None else retries,
+    )
 
 
 def _reasoning_effort(config: ReviewConfig, spec: ProviderSpec) -> str | None:
@@ -298,6 +309,7 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
     max_tokens = _max_tokens(config, role)
     base_url = config.llm_base_url or spec.base_url
     effort = _reasoning_effort(config, spec)
+    timeout, max_retries = _client_limits(config)
 
     if spec.client == CLIENT_ANTHROPIC:
         try:
@@ -308,7 +320,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
         if config.llm_base_url:
             kwargs["base_url"] = config.llm_base_url
         return text_content_class(ChatAnthropic)(
-            model=model, api_key=api_key, max_tokens=max_tokens, **kwargs
+            model=model, api_key=api_key, max_tokens=max_tokens,
+            timeout=timeout, max_retries=max_retries, **kwargs
         )
 
     if spec.client == CLIENT_GOOGLE_GENAI:
@@ -326,6 +339,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             max_output_tokens=max_tokens,
             vertexai=False,
+            request_timeout=timeout,
+            retries=max_retries,
             **kwargs,
         )
 
@@ -345,6 +360,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             max_tokens=max_tokens,
             use_responses_api=True,
+            timeout=timeout,
+            max_retries=max_retries,
             **kwargs,
         )
 
@@ -370,6 +387,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             base_url=base_url,
             max_tokens=max_tokens,
+            timeout=timeout,
+            max_retries=max_retries,
             max_tokens_param=spec.max_tokens_param,
             preserve_reasoning_content=spec.preserve_reasoning_content,
             named_tool_choice_as_required=spec.named_tool_choice_as_required,

@@ -59,6 +59,8 @@ DEFAULT_REVIEW_AUTO_REVIEW_MAX_OUTPUT_TOKENS = 4_096
 # gather evidence for any rubric phase it skipped (bounded, conditional, and
 # only fires when a required phase has no evidence).
 DEFAULT_REVIEW_COVERAGE_RECHECK = True
+DEFAULT_LLM_TIMEOUT_S = 180.0
+DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_REVIEW_COVERAGE_RECHECK_MAX_STEPS = 6
 
 
@@ -112,6 +114,10 @@ class ReviewConfig:
     # Empty means the finalize model (review_model).
     review_auto_review_model: str = ""
     review_auto_review_max_output_tokens: int = DEFAULT_REVIEW_AUTO_REVIEW_MAX_OUTPUT_TOKENS
+    # Per-request timeout and SDK-level retries (transport/rate-limit errors)
+    # applied to every provider client.
+    llm_timeout_s: float = DEFAULT_LLM_TIMEOUT_S
+    llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES
 
 
 def _truthy(value: str) -> bool:
@@ -226,6 +232,8 @@ def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
         llm_base_url=os.getenv("REVIEW_LLM_BASE_URL", "").strip(),
         llm_reasoning_effort=os.getenv("REVIEW_REASONING_EFFORT", "").strip().lower(),
         llm_structured_output_method=_structured_output_method_from_env(),
+        llm_timeout_s=float(os.getenv("REVIEW_LLM_TIMEOUT_S", str(DEFAULT_LLM_TIMEOUT_S))),
+        llm_max_retries=int(os.getenv("REVIEW_LLM_MAX_RETRIES", str(DEFAULT_LLM_MAX_RETRIES))),
         review_phase0=os.getenv("REVIEW_PHASE0", "full").strip().lower(),
         review_phase0_test_timeout=int(
             os.getenv("REVIEW_PHASE0_TEST_TIMEOUT", "600")

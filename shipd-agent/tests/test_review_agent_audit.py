@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import unittest
+from unittest.mock import MagicMock, patch
+
+from langchain_core.exceptions import OutputParserException
+from pydantic import ValidationError
 
 from review import graph as g
+from review import llm
 from review.config import get_review_config
+from review.deep import ReviewBudgetExceeded
+from review.schemas import ReviewResult
 
 
 class RubricExcerptTests(unittest.TestCase):
@@ -33,6 +42,88 @@ class RubricExcerptTests(unittest.TestCase):
         tiny = g._load_rubric_excerpt(self.path, max_chars=1_000)
         self.assertIn("## Phase 6", tiny)
         self.assertIn("## Decision rules", tiny)
+
+
+def _validation_error() -> ValidationError:
+    try:
+        ReviewResult.model_validate({})
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("expected validation error")
+
+
+class FinalizeRetryTests(unittest.TestCase):
+    def _run(self, *outcomes):
+        llm_mock = MagicMock()
+        llm_mock.invoke.side_effect = list(outcomes)
+        review, error = g._invoke_finalize(llm_mock, "sys", "human", callbacks=None)
+        return llm_mock, review, error
+
+    def test_none_is_failure_not_success(self) -> None:
+        llm_mock, review, error = self._run(None)
+        self.assertIsNone(review)
+        self.assertIn("no structured", str(error))
+        self.assertEqual(llm_mock.invoke.call_count, 1)
+
+    def test_validation_error_retried_with_hint(self) -> None:
+        ok = MagicMock()
+        llm_mock, review, error = self._run(_validation_error(), ok)
+        self.assertIs(review, ok)
+        self.assertIsNone(error)
+        second_human = llm_mock.invoke.call_args_list[1].args[0][1].content
+        self.assertIn("Previous validation error", second_human)
+
+    def test_parse_error_retried_once_then_fails(self) -> None:
+        llm_mock, review, _ = self._run(OutputParserException("bad"), OutputParserException("bad"))
+        self.assertIsNone(review)
+        self.assertEqual(llm_mock.invoke.call_count, 2)
+
+    def test_transport_and_budget_errors_not_retried(self) -> None:
+        for exc in (RuntimeError("401 auth"), ConnectionError("net"), ReviewBudgetExceeded("cap")):
+            llm_mock, review, error = self._run(exc, MagicMock())
+            self.assertIsNone(review)
+            self.assertIs(error, exc)
+            self.assertEqual(llm_mock.invoke.call_count, 1, exc)
+
+    def test_truncated_output_not_retried(self) -> None:
+        exc = json.JSONDecodeError("EOF while parsing a string", "{", 1)
+        llm_mock, review, _ = self._run(exc, MagicMock())
+        self.assertIsNone(review)
+        self.assertEqual(llm_mock.invoke.call_count, 1)
+
+
+class ClientLimitTests(unittest.TestCase):
+    def _kwargs(self, provider: str, target: str, **overrides) -> dict:
+        from tests.test_llm_factory import make_config
+
+        cfg = make_config(provider, llm_timeout_s=42.0, llm_max_retries=1, **overrides)
+        with patch(target) as chat:
+            llm.make_chat_model(cfg, "explore")
+        return chat.call_args.kwargs
+
+    def test_every_provider_client_gets_timeout_and_retries(self) -> None:
+        kw = self._kwargs("anthropic", "langchain_anthropic.ChatAnthropic")
+        self.assertEqual((kw["timeout"], kw["max_retries"]), (42.0, 1))
+        kw = self._kwargs("openai", "langchain_openai.ChatOpenAI")
+        self.assertEqual((kw["timeout"], kw["max_retries"]), (42.0, 1))
+        kw = self._kwargs("google", "langchain_google_genai.ChatGoogleGenerativeAI")
+        self.assertEqual((kw["request_timeout"], kw["retries"]), (42.0, 1))
+
+    def test_openai_compatible_gets_timeout_and_retries(self) -> None:
+        from tests.test_llm_factory import make_config
+
+        cfg = make_config("deepseek", llm_timeout_s=42.0, llm_max_retries=0)
+        model = llm.make_chat_model(cfg, "explore")
+        self.assertEqual(model.request_timeout, 42.0)
+        self.assertEqual(model.max_retries, 0)
+
+    def test_config_defaults_and_env(self) -> None:
+        cfg = get_review_config()
+        self.assertEqual((cfg.llm_timeout_s, cfg.llm_max_retries), (180.0, 2))
+        env = {"REVIEW_LLM_TIMEOUT_S": "30", "REVIEW_LLM_MAX_RETRIES": "5"}
+        with patch.dict(os.environ, env):
+            cfg = get_review_config()
+        self.assertEqual((cfg.llm_timeout_s, cfg.llm_max_retries), (30.0, 5))
 
 
 if __name__ == "__main__":

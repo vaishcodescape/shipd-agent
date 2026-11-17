@@ -101,11 +101,14 @@ class ConstructorSelectionTests(unittest.TestCase):
         with patch("langchain_anthropic.ChatAnthropic") as chat:
             llm.make_chat_model(make_config("anthropic"), "explore")
             chat.assert_called_once_with(
-                model="claude-sonnet-4-6", api_key=KEY, max_tokens=4096
+                model="claude-sonnet-4-6", api_key=KEY, max_tokens=4096,
+                timeout=180.0, max_retries=2,
             )
             chat.reset_mock()
             llm.make_chat_model(make_config("anthropic"), "finalize", structured_output=ReviewResult)
-            chat.assert_called_once_with(model="claude-opus-4-8", api_key=KEY, max_tokens=8192)
+            chat.assert_called_once_with(
+                model="claude-opus-4-8", api_key=KEY, max_tokens=8192, timeout=180.0, max_retries=2
+            )
             # Library-default structured output (no method) = unchanged behaviour.
             chat.return_value.with_structured_output.assert_called_once_with(ReviewResult)
 
