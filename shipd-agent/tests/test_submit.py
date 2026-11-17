@@ -37,6 +37,7 @@ from workflow.submit import (
     _submit_button_diagnostics,
     _verify_decision_selected,
     _visible_dialog,
+    SUCCESS_TOAST_SELECTOR,
     _wait_submit_confirmation,
     submit_review,
 )
@@ -621,6 +622,17 @@ class FakeTextLocator:
         return self._count
 
 
+class FakeToastLocator:
+    def __init__(self, *, visible: bool) -> None:
+        self._visible = visible
+
+    def filter(self, has_text=None) -> "FakeToastLocator":
+        return self
+
+    def count(self) -> int:
+        return 1 if self._visible else 0
+
+
 class FakeConfirmationPage:
     """Page stub exposing dialog + button structure for confirmation helpers."""
 
@@ -643,6 +655,8 @@ class FakeConfirmationPage:
         self.wait_for_timeout_calls = 0
 
     def locator(self, selector: str):
+        if selector == SUCCESS_TOAST_SELECTOR:
+            return FakeToastLocator(visible=self._success_visible)
         if "dialog" in selector or "alertdialog" in selector:
             return FakeDialogLocator(self._dialogs)
         if selector == SUBMIT_MARK_SELECTOR:
@@ -735,6 +749,41 @@ class ConfirmSubmitDialogTests(unittest.TestCase):
         self.assertIs(found, top)
 
 
+class SubmitRecoveryTests(unittest.TestCase):
+    def test_navigation_error_mid_fill_reopens_review_and_refills(self) -> None:
+        from playwright.sync_api import Error as PlaywrightError
+
+        review_url = "https://shipd.ai/challenges/abc/review"
+        page = MagicMock()
+        page.url = review_url
+        fills: list[int] = []
+
+        def fill(*_args, **_kwargs) -> None:
+            fills.append(1)
+            if len(fills) == 1:
+                page.url = "https://shipd.ai/reviews"
+                raise PlaywrightError("Execution context was destroyed")
+
+        def recover(pg, url, *, log) -> None:
+            pg.url = url
+
+        with patch("workflow.submit._fill_submit_form", side_effect=fill), patch(
+            "workflow.submit._recover_review_page", side_effect=recover
+        ) as recover_mock, patch(
+            "workflow.submit._wait_submit_enabled", return_value=True
+        ):
+            ok = submit_review(
+                page,
+                {"decision": "approve", "band_ratings": {}},
+                quest="olympus",
+                finalize=False,
+                log=lambda _m: None,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(len(fills), 2)
+        recover_mock.assert_called_once()
+
+
 class WaitSubmitConfirmationTests(unittest.TestCase):
     def test_single_step_downgrade_confirms_when_form_closes(self) -> None:
         keep = FakeButton("Keep current tier")
@@ -757,6 +806,23 @@ class WaitSubmitConfirmationTests(unittest.TestCase):
             )
         self.assertEqual(outcome, "confirmed")
         self.assertEqual(downgrade.click_count, 1)
+
+    def test_disabled_submit_with_form_open_is_not_confirmed(self) -> None:
+        page = FakeConfirmationPage(form_open=True, submit_enabled=False)
+        with patch(
+            "workflow.submit._confirm_submit_dialog", return_value=False
+        ), patch(
+            "workflow.submit.time.monotonic",
+            side_effect=[0.0, 0.1, 0.2, 100.0],
+        ):
+            outcome = _wait_submit_confirmation(page, log=lambda _m: None)
+        self.assertEqual(outcome, "unconfirmed")
+
+    def test_success_toast_confirms(self) -> None:
+        page = FakeConfirmationPage(form_open=True, success_visible=True)
+        with patch("workflow.submit.time.monotonic", side_effect=[0.0, 0.1]):
+            outcome = _wait_submit_confirmation(page, log=lambda _m: None)
+        self.assertEqual(outcome, "confirmed")
 
     def test_dumps_tier_modal_once(self) -> None:
         dialog = FakeDialog(

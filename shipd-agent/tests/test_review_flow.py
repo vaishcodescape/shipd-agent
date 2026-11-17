@@ -67,6 +67,23 @@ class ResolveCloneDirectoryTests(unittest.TestCase):
         script = "git clone https://example.com/r.git my-repo"
         self.assertEqual(resolve_clone_directory(script), "my-repo")
 
+    def test_rejects_targets_outside_clone_dir(self) -> None:
+        for script in (
+            "cd ..",
+            "cd /",
+            "cd ~/projects",
+            "cd $HOME",
+            "cd ../other",
+            "git clone https://example.com/r.git a/b",
+        ):
+            with self.subTest(script=script):
+                with self.assertRaises(RuntimeError):
+                    resolve_clone_directory(script)
+
+    def test_strips_trailing_slash_and_quotes(self) -> None:
+        self.assertEqual(resolve_clone_directory("cd my-repo/"), "my-repo")
+        self.assertEqual(resolve_clone_directory("cd 'my-repo'"), "my-repo")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from playwright.sync_api import (
+    Error as PlaywrightError,
     Locator,
     Page,
     TimeoutError as PlaywrightTimeoutError,
@@ -3019,6 +3020,14 @@ def _click_in_form_submit(
         _JS_CLICK_MARKED_SUBMIT,
         {"markAttr": SUBMIT_MARK_ATTR},
     )
+    if js_result.get("ok") and (
+        js_result.get("disabled") or js_result.get("ariaDisabled")
+    ):
+        raise RuntimeError(
+            "Submit button click failed — button is disabled "
+            f"(disabled={js_result.get('disabled')}, "
+            f"ariaDisabled={js_result.get('ariaDisabled')})"
+        )
     if js_result.get("ok"):
         log(
             "submit: click strategy 'js' succeeded "
@@ -3241,6 +3250,25 @@ def _wait_submit_enabled(
     return False
 
 
+# Success toasts only: a page-wide "thanks" match also hits submission READMEs
+# and comments, which would report a submit that never happened.
+SUCCESS_TOAST_SELECTOR = (
+    "[role=status], [role=alert], [data-sonner-toast], [data-sonner-toaster]"
+)
+_SUCCESS_TEXT_RE = re.compile(r"review (submitted|received)|thank(s| you)", re.I)
+
+
+def _success_toast_visible(page: Page) -> bool:
+    try:
+        return bool(
+            page.locator(SUCCESS_TOAST_SELECTOR)
+            .filter(has_text=_SUCCESS_TEXT_RE)
+            .count()
+        )
+    except PlaywrightError:
+        return False
+
+
 def _wait_submit_confirmation(
     page: Page,
     *,
@@ -3250,19 +3278,20 @@ def _wait_submit_confirmation(
 ) -> str:
     """After clicking Submit, wait for evidence the review was accepted.
 
-    Returns "confirmed" when the form is gone (navigation or re-render) or a
-    success message appears; "unconfirmed" when nothing observable changed.
+    Returns "confirmed" when the page navigates, the form unmounts, or a
+    success toast appears; "unconfirmed" when none of that happens in time.
+    A disabled or missing Submit button while the form is still open is not
+    evidence: Shipd disables Submit while the request is in flight.
     """
     start_url = page.url
-    success_text = page.get_by_text(
-        re.compile(r"review (submitted|received)|thank(s| you)", re.I)
-    )
     deadline = time.monotonic() + timeout_sec
     dumped = False
     while time.monotonic() < deadline:
         if page.url != start_url:
+            if not _on_review_page(page):
+                log(f"submit: page left the review after Submit ({page.url})")
             return "confirmed"
-        if success_text.count():
+        if _success_toast_visible(page):
             return "confirmed"
         dialog = _visible_dialog(page)
         if dialog is not None and _is_tier_modal(dialog) and not dumped:
@@ -3275,14 +3304,6 @@ def _wait_submit_confirmation(
         # Form gone (decision cards unmounted) is the strongest signal the
         # submission went through — the opener button may still be visible.
         if not _submit_form_open(page):
-            return "confirmed"
-        button = _submit_button(page)
-        if button is None:
-            return "confirmed"
-        try:
-            if not button.is_enabled():
-                return "confirmed"
-        except PlaywrightTimeoutError:
             return "confirmed"
         page.wait_for_timeout(400)
     return "unconfirmed"
@@ -3610,7 +3631,7 @@ def submit_review(
                 _fill_submit_form(
                     page, review, band_ratings, quest=quest, log=log
                 )
-            except (RuntimeError, PlaywrightTimeoutError) as exc:
+            except (RuntimeError, PlaywrightError) as exc:
                 if attempt == 1 and not _on_review_page(page) and target_url:
                     log(f"submit: fill interrupted by navigation ({exc}); retrying")
                     continue

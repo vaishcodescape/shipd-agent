@@ -1189,11 +1189,12 @@ run_python() {
 run_python_or_log() {
     local script="$1"
     shift
-    if run_python_stream "${script}" "$@"; then
+    local code=0
+    run_python_stream "${script}" "$@" || code=$?
+    if (( code == 0 )); then
         log "Finished: ${script}"
         return 0
     fi
-    local code=$?
     log "WARNING: ${script} exited with status ${code}"
     return "${code}"
 }

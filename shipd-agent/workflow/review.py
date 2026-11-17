@@ -312,18 +312,34 @@ def extract_setup_script(page: Page) -> str:
     return script_block
 
 
+def _safe_clone_name(name: str) -> str:
+    """Reject clone targets that could escape the clone dir (page-controlled)."""
+    cleaned = name.strip().strip("'\"").rstrip("/")
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or cleaned[0] in "~$"
+    ):
+        raise RuntimeError(
+            f"Quick Setup clone target is not a plain directory name: {name!r}"
+        )
+    return cleaned
+
+
 def resolve_clone_directory(setup_script: str) -> str | None:
     match = CLONE_DIR_PATTERN.search(setup_script)
     if match:
-        return match.group(1)
+        return _safe_clone_name(match.group(1))
     match = GIT_CLONE_DIR_PATTERN.search(setup_script)
     if match:
-        return match.group(1)
+        return _safe_clone_name(match.group(1))
     inner = SETUP_SCRIPT_PATTERN.search(setup_script)
     if inner:
         match = GIT_CLONE_DIR_PATTERN.search(inner.group(1))
         if match:
-            return match.group(1)
+            return _safe_clone_name(match.group(1))
     return None
 
 
@@ -333,6 +349,10 @@ def clone_submission_locally(setup_script: str, *, clone_dir: Path) -> Path:
     target_name = resolve_clone_directory(setup_script)
     if target_name:
         target_path = clone_dir / target_name
+        if target_path.resolve().parent != clone_dir.resolve():
+            raise RuntimeError(
+                f"Refusing to remove clone target outside {clone_dir}: {target_path}"
+            )
         if target_path.exists():
             print(f"Removing stale clone target before Quick Setup: {target_path}")
             remove_clone_directory(target_path)
@@ -385,9 +405,14 @@ def run_reserve_and_review(
         docker_snapshot_before = None
         if clone:
             if cleanup_after_review_enabled():
-                docker_snapshot_before = docker_snapshot_to_dict(
-                    snapshot_docker_state()
-                )
+                snapshot = snapshot_docker_state()
+                if snapshot is None:
+                    print(
+                        "WARNING: Docker state unavailable; cleanup will only "
+                        "remove shipd-review-* images."
+                    )
+                else:
+                    docker_snapshot_before = docker_snapshot_to_dict(snapshot)
             setup_script = extract_setup_script(page)
             cloned_path = clone_submission_locally(
                 setup_script,
@@ -404,7 +429,7 @@ def run_reserve_and_review(
         )
         print(f"Session meta saved (review_url={page.url}).")
 
-        if not headless:
+        if not headless and sys.stdin.isatty():
             print("Press Enter to close the browser...")
             input()
 

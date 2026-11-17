@@ -138,6 +138,21 @@ class CleanupArtifactTests(unittest.TestCase):
         self.assertEqual(snapshot.image_ids, frozenset({"img-a"}))
         self.assertEqual(snapshot.container_ids, frozenset({"ctr-a"}))
 
+    def test_snapshot_docker_state_none_when_docker_fails(self) -> None:
+        def fake_run(args: list[str], **kwargs):  # type: ignore[no-untyped-def]
+            if args[:3] == ["docker", "images", "-q"]:
+                return subprocess.CompletedProcess(args, 0, "img-a\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "daemon not running")
+
+        with patch("workflow.cleanup.subprocess.run", side_effect=fake_run):
+            self.assertIsNone(snapshot_docker_state())
+
+        with patch(
+            "workflow.cleanup.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["docker"], 60),
+        ):
+            self.assertIsNone(snapshot_docker_state())
+
     def test_docker_snapshot_roundtrip(self) -> None:
         snapshot = DockerSnapshot(
             image_ids=frozenset({"img-a", "img-b"}),
