@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 jobs:
   ci:
@@ -25,21 +24,27 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check tag matches pyproject version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          tag = os.environ["TAG"].removeprefix("v")
+          if tag != version:
+              raise SystemExit(f"Tag {tag!r} does not match pyproject version {version!r}")
+          print(f"Releasing {version}")
+          PY
+
       - name: Install build tools
         run: python -m pip install --upgrade pip build twine
 
       - name: Build distributions
         run: python -m build
-
-      - name: Publish to GitHub Packages
-        continue-on-error: true
-        env:
-          TWINE_USERNAME: ${{ github.actor }}
-          TWINE_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: >
-          python -m twine upload
-          --repository-url https://upload.pkg.github.com/${{ github.repository_owner }}/
-          dist/*
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
