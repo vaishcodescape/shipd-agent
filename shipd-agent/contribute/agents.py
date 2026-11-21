@@ -402,6 +402,27 @@ above level 3, each under 250 words.
 Never mention Shipd, Olympus, challenge or quest.
 """
 
+REPAIR_SYSTEM = """\
+Repair the existing task against the reported findings. The test and solution
+patches have already been applied to your checkout. Inspect the affected files,
+test.sh, and the saved Dockerfile with the workspace tools before editing.
+You may edit the implementation, tests, test.sh, and Dockerfile.
+
+Keep changes scoped to the task. Test public behavior and every stated edge
+case. Fix a real grading problem without making the tests weaker, coupling
+them to implementation details, or changing behavior the prompt promises.
+Keep test.sh executable with base and new modes, --output_path JUnit output,
+and the test process's exit code. Tests run offline with no fail-fast flags.
+
+If the Dockerfile must change, keep its assigned base image, WORKDIR /app,
+and CMD ["/bin/bash"]. Install dependencies before test execution, and build
+from the clean commit with build_image. Do not copy patches or run tests
+inside Dockerfile layers. Use run_in_container for the narrow failing checks,
+then run both modes of test.sh with the solution in place. Report each fix
+and the observed results. The workflow will regenerate patches and verify
+the tests with and without the solution.
+"""
+
 CRITIC_SYSTEM = """\
 You are Trial QA for an Olympus submission: you decide whether its tests grade
 agent solutions correctly, before any agent runs. Inspect the task prompt, the

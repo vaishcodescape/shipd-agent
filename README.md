@@ -191,6 +191,14 @@ npm install -g @shipd-ai/cli@0.4.0 && shipd login        # once (token lasts 7 d
 ./run.sh --mode contributor batch --auto                  # asks how many submissions today, runs them in parallel
 ```
 
+For an unattended run from another agent or script, provide the count and both
+automation flags. The workflow runs the creation agents, validates their
+patches, and follows Shipd's readiness checks and submission verification.
+
+```bash
+./run.sh --mode contributor batch --count 1 --auto --auto-submit
+```
+
 Only **TypeScript and Python** repos are used (GitHub's primary language): their images build and their tests start in seconds under amd64 emulation. Other languages are rejected by `check-repo`, skipped by discovery, and unfinished contributions in them are not resumed.
 
 `create` writes the content with LLM agents on the review LLM provider. Each agent runs in its own short conversation with a step budget and a share of a **30-minute** wall-clock budget for the whole submission (`CONTRIB_CREATE_MINUTES`); once the time is up an agent keeps what it has and no further fix round starts:
@@ -204,7 +212,9 @@ Only **TypeScript and Python** repos are used (GitHub's primary language): their
 7. The local gates and a Trial-QA-style critic (untested requirements, unfair tests, prescriptive prompts), with fix rounds.
 8. `approach.md` and `environment.md`, so every field of the Shipd editor is filled. `task.json` also gets `category` and `difficulty` (`CONTRIB_CATEGORY`, default `Feature`; `CONTRIB_DIFFICULTY`, default `Hard`; use the labels the Shipd editor lists).
 
-Agent commands only run inside one long-lived dev container per contribution (`docker exec`), with `--network none` and the repo mounted read-only; only the files changed since the clean commit are synced into `/app` before each command. The gate's twelve `test.sh` runs are separate fresh containers, four at a time (`SHIPD_GATE_PARALLEL`). Progress is saved per phase in `notes.json`, so a stopped run resumes where it was. You can also write the seven content files in `artifacts/` yourself and skip `create`.
+Agent commands run inside one long-lived dev container per contribution (`docker exec`), with `--network none` and the repo mounted read-only. Only files changed since the clean commit are synced into `/app`. The gate runs `test.sh` in fresh containers. Docker builds, gate containers, and agent commands share two concurrent Docker slots across the batch by default (`SHIPD_GATE_PARALLEL`). Progress is saved per phase in `notes.json`. You can also write the seven content files in `artifacts/` yourself and skip `create`.
+
+`batch --auto` uses two contribution workers by default (`--parallel`). If a repo fails eligibility, cloning, content creation, or local validation before reaching Shipd, its worker can try up to two replacement repos (`--repo-retries`, set to `0` to disable). Discovery looks for unused repos as needed. Supply spare repos in `--repos` to limit selection to your list. Replacements share the original batch budget and target. Failed work stays on disk for a manual retry with `create <id>`. Existing Shipd drafts stay attached to their contributions and can be resumed by ID.
 
 `discover` finds work on GitHub that can reach the difficulty bar, using GitHub API calls only (no LLM tokens):
 
@@ -218,7 +228,7 @@ To get accepted on the first try, `run` downloads every finished rollout and rev
 
 After submitting, `run` follows the challenge. An accepted challenge is marked accepted. If it was reverted or changes were requested, the reviewer's feedback is turned into fixes, self-checked, pushed (stale runs are expected here) and taken through the pipeline again. `revise <id> --feedback-file notes.txt` does the same with notes you got elsewhere. `batch` checks submitted contributions first and puts returned ones at the front of the queue.
 
-`run` re-reads Shipd's own readiness criteria each round and takes the next step: local gates, push (then `problems pull` to check every field landed, re-pushing once if not), prechecks with the image build started alongside, Scope Gate, quality checks, rollouts, Trial QA, then submit.
+`run` re-reads Shipd's readiness criteria and takes the next step through local gates, draft readback, prechecks, image build, Scope Gate, quality checks, rollouts, Trial QA, and submission. It confirms that Shipd saved the same content before submitting. If Shipd starts asynchronous verification, the contribution remains in `verifying` until Shipd confirms submission. The command can resume that verification by ID. `status <id>` shows the last recorded blocker.
 
 Rollouts follow Shipd's live criteria (2026-11-21): 4 Orion + 4 Vega runs, Orion solving at most 25%, Orion or Vega solving at least once, every Orion solve ≥256K sequence length (or the shortest Orion run, when Orion never solves). Nova runs are no longer required. By default all 8 runs start in one `runs start --mix "Orion:4,Vega:4"`, so the rollouts take one run's time; `--token-saver` launches them one at a time instead, which saves the unlaunched runs on an early stop but takes about 8 times longer.
 

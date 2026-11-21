@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 from contribute.cleanup import free_disk_warning, release_disk
 from contribute.gates import format_gates, gates_passed, prefetch_base_images, run_local_gates
 from review.docker_tests import docker_env
-from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
+from contribute.pipeline import Outcome, Pipeline, SharedBudget, SpendGate, artifacts_hash
 from contribute.run_rules import (
     RolloutRun,
     format_tally,
@@ -24,7 +26,7 @@ from contribute.run_rules import (
     rule_for,
     tokens_spent_on_runs,
 )
-from contribute.scout import ALLOWED_LANGUAGES, check_repo_eligibility, is_blocked
+from contribute.scout import ALLOWED_LANGUAGES, check_repo_eligibility, is_blocked, normalize_repo
 from contribute import tui
 from contribute.shipd_cli import (
     INSTALL_HINT,
@@ -33,6 +35,7 @@ from contribute.shipd_cli import (
     can_submit,
     find_challenge_id,
     readiness_criteria,
+    submit_verification,
 )
 from contribute.state import (
     Contribution,
@@ -44,6 +47,8 @@ from contribute.state import (
 )
 
 STATUS_MARKS = {"pass": "✓", "passed": "✓", "fail": "✗", "failed": "✗", "pending": "○"}
+DEFAULT_BATCH_WORKERS = 2
+DEFAULT_REPO_RETRIES = 2
 
 
 def _print(message: str = "") -> None:
@@ -127,7 +132,10 @@ def start_contribution(repo: str, *, log=_print) -> Contribution | None:
     # nothing in .git can leak a later upstream solution.
     subprocess.run(
         ["git", "clone", "--single-branch", "--no-tags", clone_url, str(c.repo_dir)],
+        capture_output=True,
+        text=True,
         check=True,
+        timeout=300,
     )
     c.base_commit = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -135,6 +143,7 @@ def start_contribution(repo: str, *, log=_print) -> Contribution | None:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     ).stdout.strip()
 
     c.artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +260,9 @@ def cmd_revise(args: argparse.Namespace, cli: ShipdCli) -> int:
     from contribute.shipd_cli import extract_feedback
 
     c = load_contribution(args.id)
+    if c.stage == "verifying":
+        _print("Shipd is verifying this submission. Resume it with run to check the result.")
+        return 1
     if args.feedback_file:
         feedback = open(args.feedback_file, encoding="utf-8").read().strip()
     elif c.challenge_id:
@@ -263,7 +275,7 @@ def cmd_revise(args: argparse.Namespace, cli: ShipdCli) -> int:
         _print("✗ No feedback found on Shipd; pass --feedback-file with the reviewer's notes.")
         return 1
     if c.stage != "revising":
-        c.revisions.append({"status": "manual", "feedback": feedback})
+        c.revisions.append({"status": "manual", "feedback": feedback, "content": c.pushed_hash})
         c.advance("revising", "revision requested")
         c.save()
     result = make_creator(
@@ -284,11 +296,16 @@ def follow_up_submitted(cli: ShipdCli) -> list[Contribution]:
         if c.stage != "submitted" or not c.challenge_id:
             continue
         try:
-            status = challenge_status(cli.problems_view(c.challenge_id))
+            view = cli.problems_view(c.challenge_id)
+            status = challenge_status(view)
         except ShipdCliError as exc:
             _print(f"! Could not check {c.id} on Shipd ({exc}); skipping it today.")
             continue
-        if status == "accepted":
+        if submit_verification(view)[0] == "verifying":
+            c.advance("verifying", "Shipd is still verifying the submission")
+            c.save()
+            returned.append(c)
+        elif status == "accepted":
             c.reach("accepted", "accepted on Shipd")
             c.save()
             _print(f"✓ {c.id} was accepted.")
@@ -315,6 +332,9 @@ def cmd_clean(args: argparse.Namespace, cli: ShipdCli) -> int:
 def cmd_create(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Agents write the content (idea → Dockerfile → prompt → solution → tests)."""
     c = load_contribution(args.id)
+    if c.stage == "verifying":
+        _print("Shipd is verifying this submission. Resume it with run to check the result.")
+        return 1
     if is_blocked(c.repo):
         _print(f"✗ {c.repo} is on Shipd's blocklist.")
         return 1
@@ -354,6 +374,10 @@ def cmd_status(args: argparse.Namespace, cli: ShipdCli) -> int:
     missing = c.missing_artifacts()
     _print(f"  content: {'complete' if not missing else 'missing ' + ', '.join(missing)}")
     _print(f"  Shipd tokens spent: {c.tokens_spent():g}")
+    if c.last_blocker:
+        _print("  Last stop:\n    " + c.last_blocker.replace("\n", "\n    "))
+    if c.batch_failure and c.batch_failure == artifacts_hash(c):
+        _print("  Auto batch skipped this attempt after a local failure. Run create or update its artifacts to retry.")
     if c.rollouts:
         _print("  rollouts:\n    " + format_tally(c.rollout_runs()).replace("\n", "\n    "))
     if not c.challenge_id:
@@ -372,6 +396,9 @@ def cmd_status(args: argparse.Namespace, cli: ShipdCli) -> int:
 def cmd_push(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Create the Shipd draft from artifacts/, or save edits to it (free)."""
     c = load_contribution(args.id)
+    if c.stage == "verifying":
+        _print("Shipd is verifying this submission. Resume it with run to check the result.")
+        return 1
     if is_blocked(c.repo):
         _print(f"✗ {c.repo} is on Shipd's blocklist; new submissions are not accepted.")
         return 1
@@ -425,7 +452,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
         gates=_gate_runner(args),
         run_reviewer=run_reviewer,
         reviser=reviser,
-        cleanup=lambda c: release_disk(c, log=_print),
+        cleanup=lambda c: release_disk(c, log=_print, prune_build_cache=False),
         wait_timeout_min=args.wait_timeout,
         confirm=confirm,
         log=_print,
@@ -453,6 +480,7 @@ def cmd_gates(args: argparse.Namespace, cli: ShipdCli) -> int:
     c.gates = {
         "content": artifacts_hash(c),
         "ok": ok,
+        "infrastructure_error": not ok and any(r.infrastructure_error for r in results),
         "results": {r.name: r.status for r in results},
     }
     if ok:
@@ -488,20 +516,22 @@ def cmd_discover(args: argparse.Namespace, cli: ShipdCli) -> int:
     return 0 if any(not c.rejected for c in candidates) else 1
 
 
-def discovered_repos(need: int, *, used: set[str]) -> list[str]:
-    """The top ``need`` discovered repos not used yet (cached for a day)."""
-    from contribute.discover import cached_repo_ranking, discover, save_discovery
+def discovered_repos(need: int, *, used: set[str], log=_print) -> list[str]:
+    """Return unused candidates in rank order, including any spare repos."""
+    from contribute.discover import cached_repo_ranking, discover_enough, save_discovery
 
-    ranking = cached_repo_ranking()
-    if ranking is None:
-        _print("Discovering repos deep enough for Olympus difficulty…")
-        candidates = discover(ALL_LANGUAGES, per_language=8, exclude=used, log=_print)
+    ranking = [repo for repo in cached_repo_ranking(languages=ALL_LANGUAGES) or [] if repo not in used]
+    if len(ranking) < need:
+        log("Searching GitHub for repos deep enough for Olympus difficulty…")
+        candidates = discover_enough(need, ALL_LANGUAGES, exclude=used, log=log)
         save_discovery(candidates, ALL_LANGUAGES)
         ranking = [c.repo for c in candidates if not c.rejected]
-    return [repo for repo in ranking if repo not in used][:need]
+    return ranking
 
 
 def needs_content(c: Contribution) -> bool:
+    if c.stage in {"verifying", "submitted"}:
+        return False
     return bool(c.missing_artifacts()) or c.stage in CONTENT_STAGES
 
 
@@ -518,6 +548,7 @@ def resumable(c: Contribution) -> bool:
         c.stage not in FINISHED_STAGES
         and not is_blocked(c.repo)
         and contribution_language(c) in ALLOWED_LANGUAGES
+        and (not c.batch_failure or c.batch_failure != artifacts_hash(c))
     )
 
 
@@ -527,7 +558,7 @@ def ask_submission_count() -> int | None:
         answer = ask(
             tui.question("How many submissions would you like to make today?", "a number, q to quit")
         )
-        if answer.isdigit() and int(answer) > 0:
+        if answer.isdecimal() and int(answer) > 0:
             return int(answer)
         if not answer or answer.lower() in {"q", "quit", "exit"}:
             return None
@@ -554,10 +585,16 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         return 1
 
     # Returned submissions first: rework of a near-accepted task beats a new one.
-    chosen = follow_up_submitted(cli)[:count]
-    chosen += [
-        c for c in list_contributions() if resumable(c) and c.id not in {x.id for x in chosen}
-    ][: count - len(chosen)]
+    saved = list_contributions()
+    saved.sort(key=lambda c: c.stage != "verifying")
+    chosen = []
+    attempted_repos: set[str] = set()
+    for c in follow_up_submitted(cli) + [c for c in saved if resumable(c)]:
+        if len(chosen) == count:
+            break
+        if c.repo not in attempted_repos:
+            chosen.append(c)
+            attempted_repos.add(c.repo)
     # New contributions and unfinished content need the LLM: fail before cloning.
     if len(chosen) < count or any(needs_content(c) for c in chosen):
         error = llm_setup_error()
@@ -567,40 +604,31 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         # The first Dockerfile build waits on the base image: pull both while
         # repos are discovered and ideas written.
         threading.Thread(target=prefetch_base_images, name="prefetch-base-images", daemon=True).start()
-    if len(chosen) < count:
-        need = count - len(chosen)
-        repos = args.repos
-        if not repos and not args.auto:
-            repos = ask(
-                f"{need} more needed. Repos to build them from (owner/name, comma separated), "
-                "or Enter to discover deep repos automatically: "
-            )
-        repo_list = [r.strip() for r in repos.split(",") if r.strip()]
-        if not repo_list:
-            used = {c.repo for c in list_contributions()}
-            repo_list = discovered_repos(need, used=used)
-            _print("Using discovered repos: " + (", ".join(repo_list) or "none found"))
-        for repo in repo_list:
-            if len(chosen) >= count:
-                break
+    repos = args.repos
+    if len(chosen) < count and not repos and not args.auto:
+        repos = ask(
+            f"{count - len(chosen)} more needed. Repos to build them from (owner/name, comma separated), "
+            "or Enter to discover deep repos automatically: "
+        )
+    repo_queue: deque[str] = deque()
+    for value in repos.split(","):
+        if value.strip():
             try:
-                c = start_contribution(repo)
-            except (subprocess.CalledProcessError, RuntimeError, OSError) as exc:
-                _print(f"! Skipping {repo}: {exc}")
-                continue
-            if c is not None:
-                chosen.append(c)
-    if not chosen:
-        _print("✗ Nothing to work on.")
-        return 1
+                repo_queue.append(normalize_repo(value))
+            except ValueError as exc:
+                _print(f"! Skipping {value.strip()}: {exc}")
+    used_repos = {c.repo for c in saved}
+    discovery_exhausted = bool(repos.strip())
+    repo_lock = threading.Lock()
 
-    per_contribution = args.token_budget_each or minimum_attempt_cost()
-    total = args.token_budget or per_contribution * len(chosen)
+    per_contribution = minimum_attempt_cost() if args.token_budget_each is None else args.token_budget_each
+    total = per_contribution * count if args.token_budget is None else args.token_budget
     shared = SharedBudget(total)
-    workers = max(1, min(args.parallel or len(chosen), len(chosen)))
+    workers = min(args.parallel or DEFAULT_BATCH_WORKERS, count)
     _print()
     _print(tui.paint("Plan for today", tui.BOLD))
-    _print(f"  submissions   {len(chosen)} ({workers} in parallel)")
+    _print(f"  submissions   {count} ({workers} in parallel)")
+    _print(f"  repo retries  {args.repo_retries} per submission")
     _print(f"  token budget  {total:g} shared (≤ {per_contribution:g} each)")
     _print(f"  paid steps    {'auto, within the budget' if args.auto else 'ask each time'}")
     _print(f"  submit        {'automatic' if args.auto_submit else 'ask before each'}")
@@ -609,8 +637,6 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
     _print()
 
     board = tui.new_board("Today's batch", budget=lambda: (shared.spent, total))
-    for c in chosen:
-        board.add(c.id, c.repo, stage=c.stage, tokens=c.tokens_spent)
 
     # One question on the terminal at a time across workers, with the board
     # hidden while it is asked.
@@ -624,8 +650,28 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         with confirm_lock, board.paused():
             return _interactive_pick(ideas)
 
-    def work(c: Contribution):
-        from contribute.pipeline import Outcome
+    def next_repo() -> str | None:
+        nonlocal discovery_exhausted
+        with repo_lock:
+            while True:
+                while repo_queue:
+                    repo = repo_queue.popleft()
+                    if repo not in attempted_repos:
+                        attempted_repos.add(repo)
+                        return repo
+                if discovery_exhausted:
+                    return None
+                excluded = used_repos | attempted_repos
+                try:
+                    ranked = discovered_repos(workers, used=excluded, log=board.print)
+                except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    board.print(f"! GitHub discovery stopped: {exc}")
+                    ranked = []
+                repo_queue.extend(repo for repo in ranked if repo not in excluded)
+                discovery_exhausted = not repo_queue
+
+    def work(c: Contribution) -> Outcome:
+        board.add(c.id, c.repo, stage=c.stage, tokens=c.tokens_spent)
 
         def log(message: str) -> None:
             board.log(c.id, message)
@@ -644,9 +690,8 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                     progress=progress,
                 ).run()
                 if not created.ok:
-                    outcome = Outcome(done=True, message=f"content not ready: {created.message}")
-                    board.finish(c.id, False, outcome.message)
-                    return c, outcome
+                    return Outcome(done=True, message=f"Content not ready: {created.message}",
+                                   retry_repo=created.retry_repo)
 
             # Caps are on today's spend: a returned submission already spent
             # its first attempt.
@@ -668,34 +713,73 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 gates=_gate_runner(args),
                 run_reviewer=hooks[0],
                 reviser=hooks[1],
-                cleanup=lambda c, log=log: release_disk(c, log=log),
+                cleanup=lambda c: release_disk(c, log=log, prune_build_cache=False),
                 wait_timeout_min=args.wait_timeout,
                 confirm=locked_confirm,
                 log=log,
                 progress=progress,
             )
-            outcome = pipeline.run()
+            return pipeline.run()
         except Exception as exc:  # one failed worker must not take the batch down
-            outcome = Outcome(done=True, message=f"{type(exc).__name__}: {exc}")
-        board.finish(c.id, outcome.ok, outcome.message)
-        return c, outcome
+            return Outcome(done=True, message=f"{type(exc).__name__}: {exc}")
+
+    def run_slot(c: Contribution | None) -> list[tuple[Contribution, Outcome]]:
+        results = []
+        for attempt in range(args.repo_retries + 1):
+            if c is None:
+                error = llm_setup_error()
+                if error:
+                    board.print(f"✗ Cannot start a new repo: {error}")
+                    break
+                repo = next_repo()
+                if repo is None:
+                    break
+                try:
+                    c = start_contribution(repo, log=board.print)
+                except (subprocess.SubprocessError, RuntimeError, OSError, ValueError) as exc:
+                    detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""
+                    board.print(f"! Skipping {repo}: {detail or exc}")
+                    continue
+                if c is None:
+                    continue
+            outcome = work(c)
+            results.append((c, outcome))
+            board.finish(c.id, outcome.ok, outcome.message)
+            if outcome.ok or not args.auto or not outcome.retry_repo or c.challenge_id:
+                break
+            try:
+                c.batch_failure = artifacts_hash(c)
+                c.save()
+            except OSError as exc:
+                board.print(f"! Could not save the failure for {c.id}: {exc}")
+            if attempt < args.repo_retries:
+                board.print(f"↻ {c.repo} did not pass. Looking for a replacement "
+                            f"({attempt + 1}/{args.repo_retries})…")
+            c = None
+        return results
 
     with board, ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(work, chosen))
+        slots = chosen + [None] * (count - len(chosen))
+        results = [result for attempts in pool.map(run_slot, slots) for result in attempts]
 
     _print()
     _print(tui.paint("Today's results", tui.BOLD))
     submitted = 0
     for c, outcome in results:
         submitted += outcome.ok
-        mark = tui.paint("✓", tui.GREEN, tui.BOLD) if outcome.ok else tui.paint("■", tui.RED, tui.BOLD)
+        if outcome.ok:
+            mark = tui.paint("✓", tui.GREEN, tui.BOLD)
+        elif outcome.pending:
+            mark = tui.paint("○", tui.YELLOW)
+        else:
+            mark = tui.paint("■", tui.RED, tui.BOLD)
         _print(f"  {mark} {c.repo}  ({c.id}, {c.tokens_spent():g} tokens)")
         for line in outcome.message.splitlines():
             _print(f"      {line}")
         for option in outcome.options:
             _print(f"      - {option}")
-    _print(f"\n{submitted}/{len(results)} submitted; {shared.spent:g} of {total:g} shared tokens used.")
-    return 0 if submitted == len(results) else 1
+    _print(f"\n{submitted}/{count} submitted; {shared.spent:g} of {total:g} shared tokens used.")
+    return 0 if submitted == count else 1
 
 
 def cmd_rollout_plan(args: argparse.Namespace, cli: ShipdCli) -> int:
@@ -750,6 +834,27 @@ def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
 # --- argument parsing ---------------------------------------------------------
 
 
+def nonnegative_int(raw: str) -> int:
+    value = int(raw)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be zero or greater")
+    return value
+
+
+def positive_int(raw: str) -> int:
+    value = nonnegative_int(raw)
+    if value == 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
+def token_limit(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be a finite, non-negative number")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="./run.sh --mode contributor",
@@ -797,7 +902,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Approve paid steps without asking, within --token-budget "
         "(default: the cost of one clean attempt)",
     )
-    p.add_argument("--token-budget", type=float, default=None,
+    p.add_argument("--token-budget", type=token_limit, default=None,
                    help="Never let this contribution's Shipd spend exceed N tokens")
     p.add_argument("--auto-submit", action="store_true",
                    help="Also submit without asking once Shipd allows it (irreversible)")
@@ -813,15 +918,17 @@ def build_parser() -> argparse.ArgumentParser:
         "batch",
         help="Asks how many submissions to make today, then runs them in parallel",
     )
-    p.add_argument("--count", type=int, default=None, help="Submissions to make (asked if omitted)")
-    p.add_argument("--parallel", type=int, default=None,
-                   help="Workers at once (default: one per submission)")
+    p.add_argument("--count", type=positive_int, default=None, help="Submissions to make (asked if omitted)")
+    p.add_argument("--parallel", type=positive_int, default=None,
+                   help=f"Workers at once (default: {DEFAULT_BATCH_WORKERS})")
+    p.add_argument("--repo-retries", type=nonnegative_int, default=DEFAULT_REPO_RETRIES,
+                   help="Extra repo attempts per submission (default: 2, 0 disables replacement)")
     p.add_argument("--auto", action="store_true",
                    help="Approve paid steps without asking, within the budgets")
-    p.add_argument("--token-budget", type=float, default=None,
+    p.add_argument("--token-budget", type=token_limit, default=None,
                    help="Shared Shipd budget for the whole batch "
                    "(default: one clean attempt per submission)")
-    p.add_argument("--token-budget-each", type=float, default=None,
+    p.add_argument("--token-budget-each", type=token_limit, default=None,
                    help="Cap per submission (default in auto: one clean attempt)")
     p.add_argument("--auto-submit", action="store_true",
                    help="Also submit without asking (irreversible)")
@@ -867,14 +974,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--env-blocked", action="store_true")
     for name in ("create", "batch", "revise"):
         sub.choices[name].add_argument(
-            "--critic-rounds", type=int, default=2,
+            "--critic-rounds", type=nonnegative_int, default=2,
             help="Fix rounds after the Trial-QA-style self-check (default 2)",
         )
     for name in ("run", "batch", "gates", "create", "revise"):
         sp = sub.choices[name]
         sp.add_argument("--skip-docker-gate", action="store_true",
                         help="Allow pushing without the local Docker test run")
-        sp.add_argument("--flaky-repeats", type=int, default=3,
+        sp.add_argument("--flaky-repeats", type=positive_int, default=3,
                         help="Identical runs per test mode in the flakiness check (default 3)")
 
     return parser
@@ -910,6 +1017,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except subprocess.CalledProcessError as exc:
         _print(f"✗ {' '.join(map(str, exc.cmd))} failed (exit {exc.returncode})")
+        return 1
+    except subprocess.TimeoutExpired as exc:
+        _print(f"✗ {' '.join(map(str, exc.cmd))} timed out after {exc.timeout:g}s")
         return 1
 
 

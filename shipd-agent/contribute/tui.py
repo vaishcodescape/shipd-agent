@@ -53,6 +53,7 @@ STAGE_STEPS = {
     "checks_passed": "rollouts",
     "rollouts_done": "trial_qa",
     "revising": "self_check",
+    "verifying": "submit",
     "submitted": "submit",
     "accepted": "submit",
     "abandoned": "submit",

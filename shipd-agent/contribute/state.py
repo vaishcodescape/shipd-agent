@@ -27,6 +27,7 @@ STAGES: tuple[str, ...] = (
     "checks_passed",  # Shipd prechecks, Scope Gate and quality checks passed
     "rollouts_done",  # rollout rules met
     "revising",  # returned after submit (revert / changes requested); being reworked
+    "verifying",  # Shipd is verifying a submit request asynchronously
     "submitted",  # `shipd problems submit` done
     "accepted",
     "abandoned",
@@ -90,6 +91,8 @@ class Contribution:
     challenge_id: str = ""
     # artifacts/ hash at the last create/push, so changed content is re-pushed.
     pushed_hash: str = ""
+    verified_hash: str = ""
+    last_blocker: str = ""
     # {"at", "stage", "message"} entries, oldest first.
     history: list[dict] = field(default_factory=list)
     # {"at", "step", "tokens"} — Shipd tokens actually spent.
@@ -102,6 +105,8 @@ class Contribution:
     run_review: dict = field(default_factory=dict)
     # Reviewer/revert feedback for each time the submission came back.
     revisions: list[dict] = field(default_factory=list)
+    # Artifact hash at a repo-specific failure. An explicit create can retry it.
+    batch_failure: str = ""
 
     @property
     def root(self) -> Path:

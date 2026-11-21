@@ -34,7 +34,10 @@ def _human(n: float) -> str:
     return f"{n:.1f} GB"
 
 
-def release_disk(c: Contribution, *, run_cmd: Callable | None = None, log: Callable[[str], None] = print) -> None:
+def release_disk(
+    c: Contribution, *, run_cmd: Callable | None = None, log: Callable[[str], None] = print,
+    prune_build_cache: bool = True,
+) -> None:
     """Delete the clone, downloads, dev image and cache volumes; keep the artifacts."""
     from review.docker_tests import _default_run_cmd
 
@@ -52,7 +55,8 @@ def release_disk(c: Contribution, *, run_cmd: Callable | None = None, log: Calla
     _code, listed = run_cmd(["docker", "volume", "ls", "-q", "--filter", f"name=^{tag}-"], timeout=60)
     volumes = [v for v in listed.splitlines() if v.startswith(f"{tag}-")]
     run_cmd(["docker", "volume", "rm", "-f", *dict.fromkeys([f"{tag}-target", *volumes])], timeout=120)
-    run_cmd(["docker", "builder", "prune", "-f"], timeout=300)
+    if prune_build_cache:
+        run_cmd(["docker", "builder", "prune", "-f"], timeout=300)
     log(f"Cleaned up {c.id}: removed the clone, downloads ({_human(freed)}), "
         "Docker image and build caches; kept artifacts/.")
 

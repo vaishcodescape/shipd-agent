@@ -112,7 +112,7 @@ class FakeShipd:
         self.calls.append(("runs_start", dict(mix)))
         for agent, count in mix.items():
             for _ in range(count):
-                self.runs.append({"id": f"run{len(self.runs)}", "codename": agent, "status": "running"})
+                self.runs.append({"id": f"run{len(self.runs)}", "taskAgentCodename": agent, "status": "running"})
 
     def run_trial_qa(self, challenge_id, *, confirmed=False):
         assert confirmed
@@ -128,7 +128,8 @@ class FakeShipd:
             self.criteria["dynamicChecks"] = "passed" if self.quality_verdict == "pass" else "failed"
         for run in self.runs:
             if run["status"] == "running":
-                passed = self.run_script.get(run["codename"], []).pop(0) if self.run_script.get(run["codename"]) else False
+                results = self.run_script.get(run["taskAgentCodename"], [])
+                passed = results.pop(0) if results else False
                 run.update(status="completed", verdict="pass" if passed else "fail")
                 if passed:
                     run["sequenceLength"] = LONG
@@ -222,9 +223,86 @@ class PipelineTests(unittest.TestCase):
             def content(self, challenge_id):
                 return {"task": self.saved["task"], "files": {}}
 
-        outcome = self.make(Lossy()).run()
+        shipd = Lossy()
+        outcome = self.make(shipd).run()
         self.assertIn("did not save", outcome.message)
         self.assertIn("approach.md", outcome.message)
+        self.c = load_contribution(self.c.id)
+        outcome = self.make(shipd).run()
+        self.assertIn("approach.md", outcome.message)
+        self.assertEqual(shipd.names(), ["create", "push"])
+
+    def test_submit_waits_for_confirmation_and_resumes_without_resubmitting(self) -> None:
+        class VerifyingShipd(FakeShipd):
+            verification = "verifying"
+
+            def submit(self, challenge_id, *, as_quest=None, confirm_submit=False):
+                assert confirm_submit
+                self.calls.append(("submit",))
+                return {"problemId": challenge_id, "outcome": "verifying", "status": "draft"}
+
+            def problems_view(self, challenge_id):
+                return {"status": "draft" if self.verification == "verifying" else "pending_review",
+                        "submitVerification": {"status": self.verification}}
+
+        shipd = VerifyingShipd(run_script=GOOD_SCRIPT)
+        cleaned = []
+        pipeline = self.make(shipd, auto_submit=True, cleanup=lambda c: cleaned.append(c.stage))
+        pipeline.wait_timeout_min = 0
+        pending = pipeline.run()
+        self.assertTrue(pending.pending, pending.message)
+        self.assertEqual(cleaned, [])
+        self.c = load_contribution(self.c.id)
+        self.assertEqual(self.c.stage, "verifying")
+
+        shipd.verification = "submitted"
+        finished = self.make(shipd, auto_submit=True, cleanup=lambda c: cleaned.append(c.stage)).run()
+        self.assertTrue(finished.ok, finished.message)
+        self.assertEqual(shipd.names().count("submit"), 1)
+        self.assertEqual(cleaned, ["submitted"])
+
+    def test_failed_verification_is_blocked_until_content_is_revised(self) -> None:
+        self.submitted(FakeShipd())
+        self.c.advance("verifying")
+        shipd = FakeShipd()
+        shipd.problems_view = lambda _: {
+            "status": "draft",
+            "submitVerification": {"status": "failed", "failureSummary": "Harbor rebuild did not pass."},
+        }
+        failure = self.make(shipd, auto_submit=True).run()
+        self.assertFalse(failure.ok)
+        self.assertIn("Harbor rebuild", failure.message)
+        self.assertEqual(load_contribution(self.c.id).stage, "revising")
+        self.assertIn("needs a content revision", self.make(shipd, auto_submit=True).run().message)
+        self.assertEqual(shipd.names(), [])
+
+    def test_auto_repairs_one_failed_check_using_shipds_feedback(self) -> None:
+        from contribute.create import CreateResult
+
+        class PrecheckFeedback(FakeShipd):
+            def checks_view(self, challenge_id):
+                view = super().checks_view(challenge_id)
+                for criterion in view["readiness"]["criteria"]:
+                    if criterion["id"] == "prechecks" and criterion["status"] == "failed":
+                        criterion["detail"] = "The prompt contains prohibited list formatting."
+                return view
+
+        shipd = PrecheckFeedback(run_script=GOOD_SCRIPT)
+        shipd.criteria["prechecks"] = "failed"
+        feedback_received = []
+
+        def revise(c, feedback):
+            feedback_received.append(feedback)
+            c.artifact("description.md").write_text("A revised task written in prose.\n")
+            shipd.criteria["prechecks"] = "pending"
+            return CreateResult(True, "revised")
+
+        outcome = self.make(shipd, auto_submit=True, reviser=revise).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(feedback_received, ["The prompt contains prohibited list formatting."])
+        self.assertEqual(shipd.names().count("create"), 1)
+        self.assertEqual(shipd.names().count("push"), 1)
+        self.assertEqual(shipd.names().count("submit"), 1)
 
     def test_auto_still_asks_before_submit(self) -> None:
         shipd = FakeShipd(run_script=GOOD_SCRIPT)
@@ -348,7 +426,7 @@ class PipelineTests(unittest.TestCase):
         self.c.challenge_id = CHALLENGE
         self.c.pushed_hash = "old"
         self.c.gates = {"content": artifacts_hash(self.c), "ok": True}
-        shipd.runs.append({"codename": "Orion", "status": "running"})
+        shipd.runs.append({"taskAgentCodename": "Orion", "status": "running"})
         self.make(shipd).step()
         self.assertNotIn("push", shipd.names())
         self.assertEqual(shipd.runs[0]["status"], "completed")  # waited
