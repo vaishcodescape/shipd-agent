@@ -57,6 +57,18 @@ CONTENT_FILES: tuple[str, ...] = (
     "hint-justification.md",
 )
 
+# Editor field → content file, as `problems pull --json` names them under "files".
+CONTENT_FIELDS: dict[str, str] = {
+    "description": "description.md",
+    "dockerfile": "Dockerfile",
+    "testPatch": "test.patch",
+    "solutionPatch": "solution.patch",
+    "solutionApproach": "approach.md",
+    "environmentDescription": "environment.md",
+    "hintText": "hint.md",
+    "hintJustification": "hint-justification.md",
+}
+
 Runner = Callable[..., subprocess.CompletedProcess]
 
 _CHALLENGE_ID_RE = re.compile(r"^[a-z0-9]{32}$")
@@ -298,6 +310,27 @@ def find_challenge_id(payload: Any) -> str | None:
     return None
 
 
+def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
+    """Fields filled in ``content_dir`` that the draft (`problems pull --json`) lacks."""
+    saved = saved if isinstance(saved, Mapping) else {}
+    task = saved.get("task") or {}
+    files = saved.get("files") or {}
+    missing = []
+    task_path = content_dir / "task.json"
+    try:
+        local = json.loads(task_path.read_text(encoding="utf-8")) if task_path.is_file() else {}
+    except ValueError:
+        local = {}
+    for key, value in local.items():
+        if value not in (None, "") and task.get(key) in (None, ""):
+            missing.append(key)
+    for field_name, filename in CONTENT_FIELDS.items():
+        path = content_dir / filename
+        if path.is_file() and path.read_text(encoding="utf-8").strip() and not str(files.get(field_name) or "").strip():
+            missing.append(filename)
+    return missing
+
+
 def format_mix(mix: Mapping[str, int]) -> str:
     """{"Nova": 1, "Orion": 4} → "Nova:1,Orion:4" (the --mix syntax)."""
     parts = []
@@ -398,7 +431,12 @@ class ShipdCli:
         )
 
     def pull(self, challenge_id: str, dest: Path) -> Any:
-        return self._run(["problems", "pull", challenge_id, "-d", str(dest)])
+        # With --json `pull` prints the content instead of writing it.
+        return self._run(["problems", "pull", challenge_id, "-d", str(dest)], json_output=False)
+
+    def content(self, challenge_id: str) -> Any:
+        """The draft's saved fields: {"task": {...}, "files": {...}}."""
+        return self._run(["problems", "pull", challenge_id])
 
     def wait(self, challenge_id: str, *, timeout_min: int = DEFAULT_WAIT_TIMEOUT_MIN) -> Any:
         return self._run(

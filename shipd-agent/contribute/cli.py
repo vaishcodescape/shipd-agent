@@ -13,7 +13,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from contribute.cleanup import free_disk_warning, release_disk
-from contribute.gates import format_gates, gates_passed, run_local_gates
+from contribute.gates import format_gates, gates_passed, prefetch_base_images, run_local_gates
 from review.docker_tests import docker_env
 from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
 from contribute.run_rules import (
@@ -24,7 +24,7 @@ from contribute.run_rules import (
     rule_for,
     tokens_spent_on_runs,
 )
-from contribute.scout import check_repo_eligibility, is_blocked
+from contribute.scout import ALLOWED_LANGUAGES, check_repo_eligibility, is_blocked
 from contribute import tui
 from contribute.shipd_cli import (
     INSTALL_HINT,
@@ -40,6 +40,7 @@ from contribute.state import (
     list_contributions,
     load_contribution,
     make_contribution_id,
+    task_defaults,
 )
 
 STATUS_MARKS = {"pass": "✓", "passed": "✓", "fail": "✗", "failed": "✗", "pending": "○"}
@@ -142,6 +143,7 @@ def start_contribution(repo: str, *, log=_print) -> Contribution | None:
         "githubRepoUrl": f"https://github.com/{eligibility.repo}",
         "githubCommitHash": c.base_commit,
         "language": eligibility.language,
+        **task_defaults(),
         "testOutputMode": "junit_xml",
     }
     c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
@@ -409,7 +411,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
     if budget is not None:
         _print(f"Token budget: {budget:g} (spent so far {c.tokens_spent():g}).")
     mode = "auto" if args.auto else "confirm each paid step"
-    saver = "one rollout at a time" if not args.fast else "rollouts in groups"
+    saver = "one rollout at a time" if args.token_saver else "all rollouts at once"
     _print(f"Mode: {mode}, {saver}, submit {'automatic' if args.auto_submit else 'asks first'}.")
 
     gate = SpendGate(c, auto=args.auto, budget=budget, confirm=confirm, log=_print)
@@ -419,7 +421,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
         cli,
         gate,
         auto_submit=args.auto_submit,
-        token_saver=not args.fast,
+        token_saver=args.token_saver,
         gates=_gate_runner(args),
         run_reviewer=run_reviewer,
         reviser=reviser,
@@ -463,7 +465,7 @@ def cmd_gates(args: argparse.Namespace, cli: ShipdCli) -> int:
 FINISHED_STAGES = {"submitted", "accepted", "abandoned"}
 # Stages where the content agents still have work to do.
 CONTENT_STAGES = {"created", "task_approved", "building"}
-ALL_LANGUAGES = ["Go", "Rust", "TypeScript", "Python", "Java", "C++", "JavaScript"]
+ALL_LANGUAGES = list(ALLOWED_LANGUAGES)
 
 
 def cmd_discover(args: argparse.Namespace, cli: ShipdCli) -> int:
@@ -503,6 +505,22 @@ def needs_content(c: Contribution) -> bool:
     return bool(c.missing_artifacts()) or c.stage in CONTENT_STAGES
 
 
+def contribution_language(c: Contribution) -> str:
+    try:
+        return str(json.loads(c.artifact("task.json").read_text(encoding="utf-8")).get("language") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def resumable(c: Contribution) -> bool:
+    """Unfinished, not blocklisted, and in a language we still submit."""
+    return (
+        c.stage not in FINISHED_STAGES
+        and not is_blocked(c.repo)
+        and contribution_language(c) in ALLOWED_LANGUAGES
+    )
+
+
 def ask_submission_count() -> int | None:
     """Ask how many submissions to make (None: no answer, or cancelled)."""
     for _ in range(3):
@@ -538,9 +556,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
     # Returned submissions first: rework of a near-accepted task beats a new one.
     chosen = follow_up_submitted(cli)[:count]
     chosen += [
-        c
-        for c in list_contributions()
-        if c.stage not in FINISHED_STAGES and not is_blocked(c.repo) and c.id not in {x.id for x in chosen}
+        c for c in list_contributions() if resumable(c) and c.id not in {x.id for x in chosen}
     ][: count - len(chosen)]
     # New contributions and unfinished content need the LLM: fail before cloning.
     if len(chosen) < count or any(needs_content(c) for c in chosen):
@@ -548,6 +564,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         if error:
             _print(f"✗ The content agents need the LLM: {error}")
             return 1
+        # The first Dockerfile build waits on the base image: pull both while
+        # repos are discovered and ideas written.
+        threading.Thread(target=prefetch_base_images, name="prefetch-base-images", daemon=True).start()
     if len(chosen) < count:
         need = count - len(chosen)
         repos = args.repos
@@ -645,7 +664,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 ShipdCli(quest=args.quest),
                 gate,
                 auto_submit=args.auto_submit,
-                token_saver=not args.fast,
+                token_saver=args.token_saver,
                 gates=_gate_runner(args),
                 run_reviewer=hooks[0],
                 reviser=hooks[1],
@@ -782,9 +801,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Never let this contribution's Shipd spend exceed N tokens")
     p.add_argument("--auto-submit", action="store_true",
                    help="Also submit without asking once Shipd allows it (irreversible)")
-    p.add_argument("--fast", action="store_true",
-                   help="Launch rollouts in groups instead of one run at a time "
-                   "(faster, but early stops save fewer tokens)")
+    p.add_argument("--token-saver", action="store_true",
+                   help="Launch rollouts one run at a time instead of all at once "
+                   "(an early stop saves the unlaunched runs, but it takes ~8x longer)")
+    # Launching every rollout at once is now the default.
+    p.add_argument("--fast", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--wait-timeout", type=int, default=180,
                    help="Minutes to wait for Shipd jobs per step (default 180)")
 
@@ -804,7 +825,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Cap per submission (default in auto: one clean attempt)")
     p.add_argument("--auto-submit", action="store_true",
                    help="Also submit without asking (irreversible)")
-    p.add_argument("--fast", action="store_true", help="Launch rollouts in groups")
+    p.add_argument("--token-saver", action="store_true",
+                   help="Launch rollouts one run at a time (slower, early stops save tokens)")
+    p.add_argument("--fast", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--wait-timeout", type=int, default=180)
     p.add_argument("--repos", default="",
                    help="owner/name,… to start new contributions from when more are needed")

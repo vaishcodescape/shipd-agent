@@ -39,16 +39,13 @@ PERMISSIVE_LICENSES: frozenset[str] = frozenset(
 # CONTRIB_MAX_COMMIT_AGE_DAYS.
 DEFAULT_MAX_COMMIT_AGE_DAYS = 365
 
-# Olympus guide: TypeScript, JavaScript, Python, Go, Rust, C++ or Java, as
-# GitHub names the repo's primary language. Each has an Olympus base image.
+# The Olympus guide allows TypeScript, JavaScript, Python, Go, Rust, C++ and
+# Java, as GitHub names the repo's primary language. We only submit TypeScript
+# and Python: their images build and their tests start in seconds under amd64
+# emulation, where a Rust/C++/Java workspace took hours per contribution.
 ALLOWED_LANGUAGES: dict[str, str] = {
     "TypeScript": "typescript",
-    "JavaScript": "typescript",
     "Python": "python",
-    "Go": "go",
-    "Rust": "rust",
-    "C++": "cpp",
-    "Java": "jvm",
 }
 
 _GITHUB_URL_RE = re.compile(

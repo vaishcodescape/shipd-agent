@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -30,17 +31,17 @@ class ParserTests(unittest.TestCase):
             ["batch", "--count", "3", "--parallel", "2", "--auto", "--auto-submit"],
             ["batch", "--count", "2", "--repos", "a/b,c/d", "--critic-rounds", "1"],
             ["create", "x", "--auto", "--critic-rounds", "3", "--skip-docker-gate"],
-            ["discover", "--language", "Go", "--language", "Rust", "--per-language", "5", "--max-stars", "20000"],
+            ["discover", "--language", "TypeScript", "--language", "Python", "--per-language", "5", "--max-stars", "20000"],
             ["revise", "x", "--feedback-file", "notes.txt", "--critic-rounds", "1"],
             ["rollout-plan", "x"],
             ["record-run", "x", "--agent", "orion", "--result", "pass", "--sequence", "300000"],
         ):
             parser.parse_args(argv)
 
-    def test_run_defaults_are_token_saving(self) -> None:
+    def test_run_defaults_ask_and_launch_rollouts_at_once(self) -> None:
         args = build_parser().parse_args(["run", "x"])
         self.assertFalse(args.auto)
-        self.assertFalse(args.fast)
+        self.assertFalse(args.token_saver)  # all rollouts in one launch
         self.assertFalse(args.auto_submit)
         self.assertFalse(args.skip_docker_gate)
         self.assertIsNone(args.token_budget)
@@ -128,13 +129,16 @@ class OfflineCommandTests(unittest.TestCase):
             pipeline.return_value.run.return_value.options = []
             self.run_cli("run", c.id, "--auto")
         gate = pipeline.call_args.args[2]
-        self.assertEqual(gate.budget, 389.0)
+        self.assertEqual(gate.budget, 194.5 + 162.5)
 
     def test_batch_runs_one_agent_per_contribution(self) -> None:
         from contribute.create import CreateResult
 
-        for i in range(2):
-            Contribution(id=f"acme-widgets-{i}", repo=f"acme/w{i}", stage="created").save()
+        for i, language in enumerate(("Python", "TypeScript", "Rust")):
+            c = Contribution(id=f"acme-widgets-{i}", repo=f"acme/w{i}", stage="created")
+            c.artifacts_dir.mkdir(parents=True)
+            c.artifact("task.json").write_text(json.dumps({"language": language}))
+            c.save()
         seen: list[str] = []
 
         def creator(c, **kwargs):
@@ -147,12 +151,14 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.make_creator", side_effect=creator), \
                 patch("contribute.cli.Pipeline") as pipeline:
             pipeline.return_value.run.return_value = outcome
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--auto-submit")
         self.assertEqual(code, 0, out)
+        # The unfinished Rust contribution is not resumed.
         self.assertEqual(sorted(seen), ["acme-widgets-0", "acme-widgets-1"])
         self.assertEqual(pipeline.call_count, 2)
         repos = {call.args[0].repo for call in pipeline.call_args_list}
@@ -163,6 +169,7 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.start_contribution", side_effect=[clone_error, None]) as start:
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--repos", "a/broken,b/fine")
         self.assertEqual(start.call_count, 2)  # kept going after the failed clone

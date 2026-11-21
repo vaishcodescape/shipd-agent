@@ -3,8 +3,10 @@
 # Every round re-reads Shipd's own state (`checks view --json`) and takes the
 # single next step, so a stopped or crashed run resumes by running it again:
 #
-#   push content → prechecks → Scope Gate → image build → quality checks
-#   → rollouts (one launch group at a time, see run_rules) → Trial QA → submit
+#   push content (every editor field, checked with `problems pull`)
+#   → prechecks + image build → Scope Gate (image still building) → quality
+#   checks → rollouts (all owed runs in one `runs start`, or one at a time
+#   with the token saver) → Trial QA → submit
 #
 # Paid steps go through SpendGate: interactive confirmation by default, or
 # auto mode capped by a token budget. Submitting needs its own opt-in.
@@ -18,6 +20,7 @@ from typing import TYPE_CHECKING, Callable
 
 from contribute.run_rules import (
     CHECK_STAGES,
+    RolloutDecision,
     RolloutRun,
     format_tally,
     plan_next_rollout,
@@ -43,6 +46,7 @@ from contribute.shipd_cli import (
     parse_agent_runs,
     readiness_criteria,
     trial_qa_status,
+    unsaved_fields,
 )
 from contribute.state import Contribution
 
@@ -58,11 +62,10 @@ QUALITY_CHECKS_ESTIMATE = sum(
 
 # Readiness criteria that judge the rollouts; any of them failing on Shipd
 # stops the run even if the local run parser disagrees.
+# agentSolvable and agentCodenameCoverage are left out: more runs fix them.
 ROLLOUT_CRITERIA = (
     "agentFair",
-    "agentNovaPassRate",
-    "agentPassStructure",
-    "agentVegaPassRate",
+    "agentOrionPassRate",
     "agentPassSequenceLength",
     "agentNoCheating",
     "agentNoEnvBlocker",
@@ -200,8 +203,9 @@ class Pipeline:
         self.gate = gate
         self.auto_submit = auto_submit
         # Token saver: launch rollouts one run at a time (each early stop saves
-        # the runs not yet launched) and never pay twice for the same check on
-        # unchanged content.
+        # the runs not yet launched). Without it every owed run starts at once,
+        # which takes one rollout's time instead of eight. Paid checks are
+        # never paid twice on unchanged content either way.
         self.token_saver = token_saver
         self.gates = gates or run_local_gates
         # Pre-Trial-QA rollout review and post-submit revision (both need the
@@ -279,6 +283,47 @@ class Pipeline:
             ],
         )
 
+    def _check_saved(self) -> Outcome:
+        """Read the draft back and re-push once if a field did not land."""
+        c = self.c
+        missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
+        if missing:
+            self.log(f"Draft is missing {', '.join(missing)}; pushing again.")
+            self.cli.push(c.challenge_id, c.artifacts_dir)
+            missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
+        if missing:
+            return Outcome(
+                done=True,
+                message=f"Shipd did not save {', '.join(missing)} on draft {c.challenge_id}.",
+                options=[f"Compare: shipd problems pull {c.challenge_id} --json"],
+            )
+        return CONTINUE
+
+    def _start_image_build(self) -> Outcome | None:
+        """Start Shipd's image build next to the checks, unless built or building.
+
+        Returns an Outcome only when the run must stop. An early build Shipd
+        refuses (exit 1, refunded) is retried before the quality checks. Only
+        in auto mode: asked by hand, it would be one more question per run.
+        """
+        c = self.c
+        if not self.gate.auto:
+            return None
+        if image_status_word(self.cli.image_status(c.challenge_id)) in ("pass", "active"):
+            return None
+        if self.gate.already_paid("image build"):
+            return None  # the quality-check round decides what an unreadable status means
+        try:
+            outcome = self._paid(
+                "image build", IMAGE_BUILD.tokens, lambda: self.cli.image_build(c.challenge_id, confirmed=True)
+            )
+        except ShipdCliError as exc:
+            if exc.exit_code != 1:
+                raise
+            self.log(f"Shipd will not build the image yet ({exc.output.strip()[:120]}); retrying later.")
+            return None
+        return outcome if outcome.done else None
+
     # --- one round ----------------------------------------------------------
 
     def step(self) -> Outcome:
@@ -330,7 +375,7 @@ class Pipeline:
             c.reach("drafted", f"draft {challenge_id} created")
             c.save()
             self.log(f"Created Shipd draft {challenge_id}.")
-            return CONTINUE
+            return self._check_saved()
         if c.pushed_hash != current:
             # Editing any field stales every finished rollout (their tokens are
             # lost) and an edit during a batch stales it all. Results first,
@@ -365,7 +410,7 @@ class Pipeline:
             c.pushed_hash = current
             c.save()
             self.log("Pushed changed content to the Shipd draft.")
-            return CONTINUE
+            return self._check_saved()
 
         self.progress("checks")
         view = self.cli.checks_view(c.challenge_id)
@@ -374,8 +419,14 @@ class Pipeline:
         if status == "fail":
             return self._failed(view, "prechecks", "Prechecks")
         if status != "pass":
-            self.log("Running prechecks (free).")
-            self.cli.run_prechecks(c.challenge_id)
+            if status != "active":
+                self.log("Running prechecks (free).")
+                self.cli.run_prechecks(c.challenge_id)
+            # The image builds while the checks run: 0.5 tokens, and the local
+            # gates have already built this Dockerfile.
+            stop = self._start_image_build()
+            if stop is not None:
+                return stop
             view = self.cli.checks_view(c.challenge_id)
             status = criterion_status(view, "prechecks")
             if status == "fail":
@@ -387,16 +438,19 @@ class Pipeline:
         status = criterion_status(view, "scopeGate")
         if status == "fail":
             return self._failed(view, "scopeGate", "Scope Gate")
-        if status == "active":
-            self._wait()
-            return CONTINUE
-        if status != "pass":
+        if status not in ("pass", "active"):
             outcome = self._paid(
                 "Scope Gate", SCOPE_GATE.tokens, lambda: self.cli.run_scope_gate(c.challenge_id, confirmed=True)
             )
-            if not outcome.done:
-                self._wait()
-            return outcome
+            if outcome.done:
+                return outcome
+            status = "active"
+        if status == "active":
+            stop = self._start_image_build()
+            if stop is not None:
+                return stop
+            self._wait()
+            return CONTINUE
 
         quality = criterion_status(view, "dynamicChecks")
         if quality == "fail":
@@ -459,13 +513,21 @@ class Pipeline:
             )
 
         decision = plan_next_rollout(runs)
+        if (
+            decision.outcome == "needs_sequence_check"
+            and criterion_status(view, "agentPassSequenceLength") == "pass"
+        ):
+            # The run list hid a sequence length that Shipd itself has judged.
+            decision = RolloutDecision(action="trial_qa", outcome="ok", reason="Shipd: long Orion runs.")
         if decision.action == "run":
-            rule = rule_for(decision.agent)  # type: ignore[arg-type]
-            count = 1 if self.token_saver else decision.count
-            mix = {rule.name: count}
+            if self.token_saver:
+                mix = {rule_for(decision.agent).name: 1}  # type: ignore[arg-type]
+            else:
+                mix = dict(decision.mix)
+            label = " + ".join(f"{n} {agent}" for agent, n in mix.items())
             outcome = self._paid(
-                f"{count} {rule.name} run(s)",
-                count * rule.cost,
+                f"{label} run(s)",
+                sum(n * rule_for(agent).cost for agent, n in mix.items()),
                 lambda: self.cli.runs_start(c.challenge_id, mix, confirmed=True),
                 once_per_content=False,
             )

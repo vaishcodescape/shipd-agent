@@ -34,7 +34,7 @@ def fake_gh(repo_info: dict, commit_date: str = "2026-11-01T00:00:00Z"):
 GOOD_REPO = {
     "stargazers_count": 4200,
     "license": {"spdx_id": "MIT"},
-    "language": "Go",
+    "language": "Python",
     "default_branch": "main",
     "visibility": "public",
     "private": False,

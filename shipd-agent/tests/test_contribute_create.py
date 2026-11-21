@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from contribute.agents import Critique, IdeaList, Issue, TaskDescription, TaskIdea
+from contribute.agents import Critique, IdeaList, Issue, SubmissionDocs, TaskDescription, TaskIdea
 from contribute.create import Creator, solution_loc
 from contribute.state import Contribution, load_contribution
 from contribute.workspace import Workspace, github_search, is_test_path
@@ -99,26 +99,85 @@ class WorkspaceTests(Fixture):
     def test_container_runs_offline_with_read_only_repo(self) -> None:
         calls = []
         ws = Workspace(self.c, run_cmd=lambda argv, **kw: (calls.append(argv), (0, "done"))[1])
-        out = ws.run_in_container("go test ./...")
-        argv = calls[0]
-        self.assertEqual(argv[argv.index("--network") + 1], "none")
-        self.assertTrue(any(a.endswith(":/src:ro") for a in argv))
-        self.assertIn("go test ./...", argv[-1])
-        self.assertIn(f"{ws.target_volume}:/app/target", argv)
+        out = ws.run_in_container("pytest tests/test_x.py")
+        self.assertEqual(calls[0], ["docker", "rm", "-f", ws.container_name])  # stale one from a crash
+        start = calls[1]
+        self.assertEqual(start[:3], ["docker", "run", "-d"])
+        self.assertEqual(start[start.index("--network") + 1], "none")
+        self.assertTrue(any(a.endswith(":/src:ro") for a in start))
+        self.assertFalse(any(a.endswith(":/app/target") for a in start))  # would hide a repo's target/
+        self.assertEqual(calls[2][:3], ["docker", "exec", ws.container_name])
+        self.assertIn("pytest tests/test_x.py", calls[2][-1])
         self.assertTrue(out.startswith("exit 0"))
+        ws.run_in_container("pytest")
+        self.assertEqual([a[:2] for a in calls[3:]], [["docker", "exec"]])  # no second container start
+
+    def test_only_changed_files_are_synced(self) -> None:
+        calls = []
+        ws = Workspace(self.c, run_cmd=lambda argv, **kw: (calls.append(argv), (0, ""))[1])
+        ws.run_in_container("true")
+        self.assertNotIn("tar", calls[-1][-1])  # clean tree: the image already has it
+        ws.write_file("src/distinct.go", "package src\n")
+        ws.edit_file("src/agg.go", "func Sum() {}", "func Sum() int { return 0 }")
+        ws.run_in_container("true")
+        script = calls[-1][-1]
+        self.assertIn("tar -C /src -cf - -- src/agg.go src/distinct.go | tar -C /app -xf -", script)
+        # A file deleted on the host is deleted in /app; a reverted one is synced back.
+        ws.reset_clean()
+        ws.run_in_container("true")
+        script = calls[-1][-1]
+        self.assertIn("tar -C /src -cf - -- src/agg.go |", script)
+        self.assertIn("rm -f -- /app/src/distinct.go", script)
 
     def test_container_timeout_removes_the_container(self) -> None:
         calls = []
 
         def runner(argv, **kw):
             calls.append(argv)
-            return (124, "timed out") if argv[1] == "run" else (0, "")
+            return (124, "timed out") if argv[1] == "exec" else (0, "")
 
         ws = Workspace(self.c, run_cmd=runner)
-        ws.run_in_container("cargo test", timeout_sec=10)  # raised to the 60 s floor
-        name = calls[0][calls[0].index("--name") + 1]
-        self.assertIn("timeout -k 10 40 bash -c 'cargo test'", calls[0][-1])
-        self.assertEqual(calls[1], ["docker", "rm", "-f", name])
+        ws.run_in_container("pytest", timeout_sec=10)  # raised to the 60 s floor
+        self.assertIn("timeout -k 10 40 bash -c pytest", calls[2][-1])
+        self.assertEqual(calls[3], ["docker", "rm", "-f", ws.container_name])
+        ws.run_in_container("pytest")
+        self.assertEqual(calls[5][:3], ["docker", "run", "-d"])  # a fresh container next time
+
+    def test_a_dead_container_is_restarted_once(self) -> None:
+        calls = []
+        # rm, run, exec (dead), rm, then a fresh start: rm, run, exec.
+        replies = iter([(0, ""), (0, "id"), (1, "Error: container x is not running"),
+                        (0, ""), (0, ""), (0, "id"), (0, "ok")])
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            return next(replies)
+
+        ws = Workspace(self.c, run_cmd=runner)
+        self.assertEqual(ws.run_in_container("pytest"), "exit 0\nok")
+        self.assertEqual([a[1] for a in calls].count("run"), 2)
+
+    def test_missing_image_is_rebuilt_once(self) -> None:
+        # Later steps have no build_image tool, so a pruned image is rebuilt for them.
+        self.c.artifact("Dockerfile").parent.mkdir(parents=True, exist_ok=True)
+        self.c.artifact("Dockerfile").write_text("FROM scratch\n")
+        image = {"built": False}
+
+        def runner(argv, **kw):
+            if argv[:2] == ["docker", "build"]:
+                image["built"] = True
+                return 0, "built"
+            if argv[:2] == ["docker", "run"]:
+                return (0, "id") if image["built"] else (125, "Unable to find image 'x' locally")
+            if argv[:2] == ["docker", "exec"]:
+                return 0, "ok"
+            return 1, ""
+
+        ws = Workspace(self.c, run_cmd=runner)
+        self.assertEqual(ws.run_in_container("cargo check"), "exit 0\nok")
+        broken = Workspace(self.c, run_cmd=lambda argv, **kw: (125, "Unable to find image 'x' locally")
+                           if argv[:2] == ["docker", "run"] else (1, "build failed"))
+        self.assertIn("rebuilding it failed", broken.run_in_container("cargo check"))
 
     def test_github_search_formats_hits(self) -> None:
         def runner(argv, **kw):
@@ -149,9 +208,11 @@ class FakeLLM:
         self.critiques = list(critiques)
         self.labels: list[str] = []
         self.refusals: list[str] = []
+        self.time_limits: dict[str, float | None] = {}
 
-    def agent(self, label, tools, system, user, *, max_steps):
+    def agent(self, label, tools, system, user, *, max_steps, max_seconds=None):
         self.labels.append(label)
+        self.time_limits[label] = max_seconds
         if label == "ideas":
             return "notes"
         if label == "environment":
@@ -179,6 +240,8 @@ class FakeLLM:
             return TaskDescription(title="Distinct aggregations", description="Add count(distinct x) to grouped queries.")
         if schema is Critique:
             return self.critiques.pop(0)
+        if schema is SubmissionDocs:
+            return SubmissionDocs(approach="Adds CountDistinct.", environment="Go base image; go test.")
         raise AssertionError(schema)
 
 
@@ -213,6 +276,13 @@ class CreatorTests(Fixture):
         task = json.loads(self.c.artifact("task.json").read_text())
         self.assertEqual(task["title"], "Distinct aggregations")
         self.assertEqual(task["estimatedLOC"], 4)
+        # Every editor field is filled, so one `problems create -d` completes the draft.
+        self.assertEqual((task["category"], task["difficulty"]), ("Feature", "Hard"))
+        self.assertEqual(self.c.artifact("approach.md").read_text(), "Adds CountDistinct.\n")
+        self.assertIn("go test", self.c.artifact("environment.md").read_text())
+        self.assertEqual(self.c.missing_artifacts(), [])
+        # 30-minute budget: the solution agent gets the largest share (9 min).
+        self.assertEqual(llm.time_limits["solution"], 540)
         self.assertEqual(self.ws.changed_files(), [])  # clone reset; work lives in patches
         self.assertEqual(load_contribution(self.c.id).stage, "self_reviewed")
 
@@ -263,9 +333,9 @@ class CreatorTests(Fixture):
         prompts = []
         original_agent = llm.agent
 
-        def agent(label, tools, system, user, *, max_steps):
+        def agent(label, tools, system, user, *, max_steps, max_seconds=None):
             prompts.append(user)
-            return original_agent(label, tools, system, user, max_steps=max_steps)
+            return original_agent(label, tools, system, user, max_steps=max_steps, max_seconds=max_seconds)
 
         llm.agent = agent
         good = IDEA.model_copy(update={"issue_url": "https://github.com/acme/db/issues/42"})
@@ -312,6 +382,25 @@ class CreatorTests(Fixture):
         self.assertIn("empty groups count 0", described[0])
         notes = json.loads((self.c.root / "notes.json").read_text())
         self.assertEqual(notes["revisions"][0]["feedback"], "Reviewer: empty groups are unspecified.")
+
+    def test_category_override_from_env(self) -> None:
+        llm = FakeLLM(self.ws, [PASS])
+        with patch.dict(os.environ, {"CONTRIB_CATEGORY": "Bug Fix", "CONTRIB_DIFFICULTY": "Medium"}), \
+                patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            self.assertTrue(self.make(llm).run().ok)
+        task = json.loads(self.c.artifact("task.json").read_text())
+        self.assertEqual((task["category"], task["difficulty"]), ("Bug Fix", "Medium"))
+
+    def test_no_fix_round_once_time_is_up(self) -> None:
+        llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
+        with patch.dict(os.environ, {"CONTRIB_CREATE_MINUTES": "0"}), \
+                patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = self.make(llm).run()
+        self.assertFalse(result.ok)
+        self.assertEqual(llm.labels.count("fix"), 1)  # one fix round always runs
+        self.assertEqual(llm.time_limits["solution"], 120)  # the per-phase floor
 
     def test_solution_loc_counts_added_code_lines(self) -> None:
         patch_text = "+++ b/a.go\n+line\n+\n+  \n-old\n+x\n"

@@ -28,9 +28,10 @@ def _env_int(name: str, default: int) -> int:
 
 
 # Tool-step budgets per agent (each step re-sends the conversation, so these
-# bound LLM spend). Override with the CONTRIB_*_MAX_STEPS env vars.
+# bound LLM spend and time). Sized for a TypeScript/Python submission built in
+# about 30 minutes. Override with the CONTRIB_*_MAX_STEPS env vars.
 def step_budget(phase: str) -> int:
-    defaults = {"ideation": 25, "environment": 25, "solution": 80, "tests": 50, "fix": 35}
+    defaults = {"ideation": 15, "environment": 15, "solution": 45, "tests": 30, "fix": 20}
     return _env_int(f"CONTRIB_{phase.upper()}_MAX_STEPS", defaults[phase])
 
 
@@ -50,21 +51,27 @@ class LLM:
         self.log = log
         self._calls: dict[str, float] = {}  # tool_call_id → when it was asked for
 
-    def agent(self, label: str, tools: list, system: str, user: str, *, max_steps: int) -> str:
+    def agent(
+        self, label: str, tools: list, system: str, user: str, *, max_steps: int,
+        max_seconds: float | None = None,
+    ) -> str:
         """Run this contribution's deep agent; returns its final notes.
 
         The step budget counts model calls. A deep agent's graph has many more
         nodes than a ReAct loop, so the old ``2 * steps + 5`` recursion cap
-        stopped it after a handful of real actions.
+        stopped it after a handful of real actions. ``max_seconds`` stops it
+        from starting another model call once that much time has passed.
         """
         from langgraph.errors import GraphRecursionError
 
         from contribute.harness import ContributionBudgetExceeded, StepBudget, create_contribution_harness
 
-        budget = StepBudget(max_steps)
+        deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+        budget = StepBudget(max_steps, deadline=deadline)
         agent = create_contribution_harness(make_chat_model(self.config, "explore"), tools, system)
         messages: list[BaseMessage] = []
-        self.log(f"[{label}] agent started (≤{max_steps} model calls)")
+        limit = f", ≤{format_duration(max_seconds)}" if max_seconds is not None else ""
+        self.log(f"[{label}] agent started (≤{max_steps} model calls{limit})")
         try:
             for chunk in agent.stream(
                 {"messages": [HumanMessage(content=user)]},
@@ -78,8 +85,9 @@ class LLM:
                 for msg in new[len(messages):]:
                     self._log_message(label, msg)
                 messages = new
-        except (GraphRecursionError, ContributionBudgetExceeded):
-            self.log(f"[{label}] step budget used up; keeping what it did")
+        except (GraphRecursionError, ContributionBudgetExceeded) as exc:
+            what = "time" if "time" in str(exc) else "step"
+            self.log(f"[{label}] {what} budget used up; keeping what it did")
         return final_text(messages)
 
     def structured(self, schema: type[BaseModel], system: str, user: str) -> Any:
@@ -103,7 +111,7 @@ _MAIN_ARGS = ("command", "path", "pattern", "query", "name")
 
 
 def describe_args(args: dict) -> str:
-    """``cargo test -p core`` rather than ``{"command": "cargo test -p core", ...}``."""
+    """``pytest tests/x.py`` rather than ``{"command": "pytest tests/x.py", ...}``."""
     main = next((k for k in _MAIN_ARGS if isinstance(args.get(k), str)), None)
     if main is not None:
         text = " ".join(args[main].split())
@@ -160,6 +168,11 @@ class IdeaList(BaseModel):
 class TaskDescription(BaseModel):
     title: str
     description: str = Field(description="The task prompt: prose only, no headings, lists or code")
+
+
+class SubmissionDocs(BaseModel):
+    approach: str = Field(description="approach.md: how the reference solution works")
+    environment: str = Field(description="environment.md: how the Docker environment is set up and tests run")
 
 
 class Issue(BaseModel):
@@ -260,49 +273,40 @@ Dockerfile rules (all mandatory):
 - FROM public.ecr.aws/d3j8x8q7/olympus-base-{language}:latest
 - WORKDIR /app
 - Install every dependency at build time: containers run with --network none.
-- No test commands in any RUN step (cargo test/nextest, pytest, go test, npm test,
-  jest, …). No references to test.patch/solution.patch.
+- No test commands in any RUN step (pytest, npm test, jest, vitest, …). No
+  references to test.patch/solution.patch.
 - It must build from the clean repo (no patches applied).
 - End with CMD ["/bin/bash"].
-- Install a JUnit XML reporter if the test framework lacks one (e.g. go-junit-report,
-  jest-junit, pytest has --junitxml).
+- Install a JUnit XML reporter if the test framework lacks one (jest-junit for
+  jest; vitest has --reporter=junit; pytest has --junitxml).
 - Never mention Shipd, Olympus, challenge or quest.
 
-Layer order, which is what makes the build finish. The image is linux/amd64,
-usually emulated, in a Docker VM with about 4 GB of memory. Compiling a whole
-workspace there can take hours and is the usual reason creation looks stuck:
-- Install system packages and release-binary tools BEFORE any `COPY`.
-- Never compile tools from source. cargo-nextest:
-  `curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin`
-- COPY only the dependency manifests (go.mod/go.sum, Cargo.toml/Cargo.lock,
-  package.json and the lockfile, pyproject.toml, pom.xml), then download
-  dependencies in their own RUN.
-- Then `COPY . .`. Do not `go build ./...`, `cargo build --workspace`, or
-  `cargo build --tests` without `-p`. Download is what later offline runs need.
-  Compile only the one package the task touches, and only when that package is
-  small. If the build is killed (exit 137), set a lower job count (for example
-  ENV CARGO_BUILD_JOBS=1) rather than compiling more of the repo.
+Speed rules. The image is linux/amd64, emulated on the host, and the whole
+submission has a 30-minute budget:
+- Install system packages BEFORE any `COPY`, in one RUN, only what the tests need.
+- COPY only the dependency manifests first (package.json + the lockfile,
+  pnpm-workspace.yaml, .npmrc; pyproject.toml, setup.py/setup.cfg,
+  requirements*.txt, uv.lock/poetry.lock), install dependencies in their own
+  RUN, then `COPY . .`. Editing source then never reinstalls dependencies.
+- TypeScript: use the repo's package manager and lockfile (`npm ci`,
+  `pnpm install --frozen-lockfile` via corepack, `yarn install --frozen-lockfile`).
+  Skip browser downloads (PUPPETEER_SKIP_DOWNLOAD=1, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1).
+  Run the repo's build step only if the tests import built output.
+- Python: `pip install --no-cache-dir -e '.[test]'` (or the dev/test extra or
+  requirements file the repo's CI uses), or `uv sync --frozen` with a uv.lock.
+  pytest's --junitxml needs no extra package.
+- Match the runtime the repo's CI uses (.nvmrc/engines, python_requires,
+  .github/workflows) when the base image's is too old, by installing that
+  version in the Dockerfile.
 - The image is built from the clean commit, not from files you edit afterwards.
-  Editing source does not require a rebuild: run_in_container copies the
-  working tree over /app.
-- /app/target persists between run_in_container calls, so a compile is paid once
-  and a timed-out one continues on the next call. Changing RUSTFLAGS or the
-  toolchain throws that away; settle them in the Dockerfile before compiling.
-- Before writing the Dockerfile, compare the toolchain the repo's CI uses
-  (.github/workflows, rust-toolchain*, rust-version, go.mod's go line,
-  .nvmrc/engines, python_requires) with the base image's (Rust 1.95.0 in
-  olympus-base-rust). CI on "stable" or "latest" means newer than the image.
-- If the code needs a newer compiler or runtime than the base image has (e.g.
-  "use of unstable library feature", an MSRV error, a newer Go/Node/Python
-  version), install the version the repo's CI uses in the Dockerfile
-  (`rustup toolchain install <ver> --profile minimal && rustup default <ver>`,
-  or the language's equivalent). Never work around it with RUSTC_BOOTSTRAP,
-  nightly -Z flags or similar: test.sh and the reviewer's runs would not have them.
+  Editing source does not require a rebuild: run_in_container syncs the
+  working tree into /app.
 
 Steps: read the build/test config, write the Dockerfile with write_artifact,
 then call build_image once. If its first line is not "docker build exit 0",
 change the Dockerfile and call build_image once more. Then use run_in_container
-to run the existing tests of the subsystems listed below offline.
+to run the existing tests of the subsystems listed below offline, one targeted
+test file or directory, not the whole suite.
 
 Finish with notes: the exact command(s) that run the relevant existing tests with
 JUnit output, which existing tests are flaky/need network/are broken at base (they
@@ -342,9 +346,9 @@ You implement the golden solution for this task in the repository. Requirements:
 - Use run_in_container to compile and to run the existing tests for the areas you
   touch, so nothing regresses. Iterate until it builds and existing tests pass.
 - Iterate with the narrowest command that answers your question: a type check
-  (`cargo check -p <crate> --tests`, `go vet ./<pkg>/...`, `tsc --noEmit`) for
-  compile errors, then only the tests for what you touched (a test-name filter,
-  one package). Run the wider suite once at the end, not after every edit.
+  (`npx tsc --noEmit -p <project>`, `python -m compileall -q <pkg>`) for
+  syntax/type errors, then only the tests for what you touched (one test file,
+  a -k / -t name filter). Run the wider suite once at the end, not after every edit.
 Finish with notes: files changed, the design in a few sentences, and anything a
 test writer must know about observable behaviour (not internals).
 """
@@ -377,12 +381,25 @@ test.sh at the repo root (write it with write_repo):
   when any test fails.
 You may only write test files and test.sh; the solution files are off limits.
 - Iterate with the narrowest command that answers your question: a type check
-  (`cargo check -p <crate> --tests`, `go vet ./<pkg>/...`, `tsc --noEmit`) for
-  compile errors, then only the tests for what you touched (a test-name filter,
-  one package). Run test.sh base and new at the end, not after every edit.
+  (`npx tsc --noEmit -p <project>`, `python -m compileall -q <pkg>`) for
+  syntax/type errors, then only the tests for what you touched (one test file,
+  a -k / -t name filter). Run test.sh base and new at the end, not after every edit.
 Run `./test.sh --output_path /tmp/new.xml new` and `... base` in the container:
 both must pass with the solution in place. Finish with the list of tests and the
 requirement each one checks.
+"""
+
+SUBMISSION_DOCS_SYSTEM = """\
+You fill in two reviewer-facing fields of a finished Olympus submission. They
+are read by reviewers, never by the graded agent. Plain markdown, no headings
+above level 3, each under 250 words.
+- approach: the reference solution's design: which parts of the codebase it
+  changes and why, the key decisions and the edge cases it handles. Describe
+  what the patch does; do not invent anything it does not do.
+- environment: the base image, the system packages and dependency install
+  steps in the Dockerfile, the runtime versions, and how test.sh runs the base
+  and new tests with JUnit output. Mention tests excluded from base and why.
+Never mention Shipd, Olympus, challenge or quest.
 """
 
 CRITIC_SYSTEM = """\

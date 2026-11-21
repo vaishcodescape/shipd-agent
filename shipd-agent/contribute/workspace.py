@@ -1,16 +1,17 @@
 # The contribution's working clone, the tools the builder agents use on it,
 # and turning the agents' edits into test.patch / solution.patch.
 #
-# Agent commands never run on the host: run_in_container executes them in the
-# contribution's dev image with --network none and the repo mounted read-only
-# (copied over /app first, so dependencies installed by the Dockerfile stay).
+# Agent commands never run on the host: run_in_container executes them with
+# `docker exec` in one long-lived dev container per contribution (--network
+# none, repo mounted read-only at /src). Before each command only the files
+# changed since the clean commit are synced into /app, so dependencies the
+# Dockerfile installed stay and no command pays for a container start.
 
 from __future__ import annotations
 
 import re
 import shlex
 import subprocess
-import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -102,6 +103,10 @@ class Workspace:
         self.dev_tag = image_tag(c)
         # Write policy for the current phase: None = any path.
         self.write_policy: Callable[[str], str | None] | None = None
+        # Whether this object started the dev container, and every path synced
+        # into it (a path reverted on the host must be synced back).
+        self._live = False
+        self._synced: set[str] = set()
 
     # --- paths ----------------------------------------------------------------
 
@@ -233,14 +238,13 @@ class Workspace:
     def build_image(self) -> str:
         if not self.c.artifact("Dockerfile").is_file():
             return "Error: write the Dockerfile first (write_artifact)."
-        # Source edits do not need a rebuild: run_in_container copies the tree
-        # over /app. Rebuilding the same Dockerfile re-uploads the context and
-        # can recompile every dependency under amd64 emulation.
+        # Source edits do not need a rebuild: run_in_container syncs the tree
+        # into /app. Rebuilding the same Dockerfile re-uploads the context.
         if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
             return "docker build exit 0\n(reused the existing image for this Dockerfile)"
-        # The /app/target volume survives a rebuild: cargo's fingerprints include
-        # the compiler and RUSTFLAGS, so only what the change affects recompiles.
         code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=3600)
+        if code == 0:
+            self._stop_container()  # it runs the old image
         tail = out[-OUTPUT_MAX_CHARS:]
         return f"docker build exit {code}\n{tail}"
 
@@ -250,43 +254,83 @@ class Workspace:
 
     @property
     def target_volume(self) -> str:
+        # Cache volume of earlier versions (Rust builds); removed with the image.
         return f"{self.dev_tag}-target"
 
-    def run_in_container(self, command: str, timeout_sec: int = 600) -> str:
-        # The image only downloads dependencies, and each call is a fresh container,
-        # so /app/target (cargo, maven) lives in a named volume: the first compile
-        # is paid once and a timed-out compile resumes on the next call. The command
-        # is timed out inside the container so it exits on its own; a host timeout
-        # alone would leave it compiling next to the agent's retry.
-        # Copying the tree in and starting an emulated container alone takes
-        # several seconds; shorter limits only waste a call.
+    @property
+    def container_name(self) -> str:
+        return f"{self.dev_tag}-dev"
+
+    def _stop_container(self) -> None:
+        self.run_cmd(["docker", "rm", "-f", self.container_name], timeout=60)
+        self._live = False
+        self._synced = set()
+
+    def _start_container(self) -> tuple[int, str]:
+        # One left by an earlier process may hold stale files or an old image.
+        self._stop_container()
+        code, out = self.run_cmd([
+            "docker", "run", "-d", "--name", self.container_name, "--platform", PLATFORM,
+            "--network", "none", "-v", f"{self.repo.resolve()}:/src:ro",
+            "--entrypoint", "tail", self.dev_tag, "-f", "/dev/null",
+        ], cwd=self.repo, timeout=300)
+        self._live = code == 0
+        return code, out
+
+    def _sync_script(self) -> str:
+        """Shell that brings /app in line with the host tree's changes."""
+        paths = sorted(set(self.changed_files()) | self._synced)
+        self._synced = set(paths)
+        present = [p for p in paths if (self.repo / p).is_file()]
+        gone = [p for p in paths if not (self.repo / p).exists()]
+        steps = []
+        if present:
+            steps.append("tar -C /src -cf - -- " + " ".join(shlex.quote(p) for p in present) + " | tar -C /app -xf -")
+        if gone:
+            steps.append("rm -f -- " + " ".join(shlex.quote(f"/app/{p}") for p in gone))
+        return " && ".join(steps)
+
+    def run_in_container(self, command: str, timeout_sec: int = 600, *, _rebuilt: bool = False) -> str:
+        # The command is timed out inside the container so it exits on its own;
+        # a host timeout alone would leave it running next to the agent's retry.
         timeout_sec = max(timeout_sec, MIN_RUN_TIMEOUT)
         inner = timeout_sec - 20
-        name = f"{self.dev_tag}-run-{uuid.uuid4().hex[:8]}"
+        if not self._live:
+            code, out = self._start_container()
+            if code != 0:
+                if ("Unable to find image" in out or "No such image" in out or "pull access denied" in out):
+                    # The image can vanish under a later step (a docker prune, a
+                    # Docker Desktop reset), and only the environment agent has build_image.
+                    if self.c.artifact("Dockerfile").is_file() and not _rebuilt:
+                        built = self.build_image()
+                        if built.startswith("docker build exit 0"):
+                            return self.run_in_container(command, timeout_sec, _rebuilt=True)
+                        return f"Error: the dev image was missing and rebuilding it failed.\n{built}"
+                    return "Error: no dev image yet; call build_image first."
+                return f"Error: the dev container did not start.\n{out[-OUTPUT_MAX_CHARS:]}"
+        sync = self._sync_script()
         script = (
-            "tar -C /src --exclude=.git -cf - . | tar -C /app -xf - && cd /app && "
+            (f"{sync} && " if sync else "") + "cd /app && "
             f"timeout -k 10 {inner} bash -c {shlex.quote(command)}; rc=$?; "
-            f'[ "$rc" = 124 ] && echo "timed out after {inner}s; build output in /app/target '
-            'is kept, so rerunning continues the compile"; exit "$rc"'
+            f'[ "$rc" = 124 ] && echo "timed out after {inner}s"; exit "$rc"'
         )
-        argv = [
-            "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--network", "none",
-            "-v", f"{self.repo.resolve()}:/src:ro",
-            "-v", f"{self.target_volume}:/app/target",
-            # The agents rebuild the same crate many times: incremental builds
-            # (off in most of our Dockerfiles, which suit one-shot gate runs) and
-            # Go's build cache, kept in the persisted volume, make that fast.
-            "-e", "CARGO_INCREMENTAL=1", "-e", "GOCACHE=/app/target/.gocache",
-            self.dev_tag, "/bin/bash", "-c", script,
-        ]
-        code, out = self.run_cmd(argv, cwd=self.repo, timeout=timeout_sec)
-        if code == 124:
-            self.run_cmd(["docker", "rm", "-f", name], timeout=60)
-        if "Unable to find image" in out or "No such image" in out:
-            return "Error: no dev image yet; call build_image first."
+        code, out = self.run_cmd(
+            ["docker", "exec", self.container_name, "/bin/bash", "-c", script], cwd=self.repo, timeout=timeout_sec,
+        )
+        if code == 124 or "is not running" in out or "No such container" in out:
+            # Stragglers die with the container; the next call starts a fresh one.
+            self._stop_container()
+            if code != 124 and not _rebuilt:
+                return self.run_in_container(command, timeout_sec, _rebuilt=True)
+        # The runner's first line echoes the whole exec script (sync file list
+        # included); the agent would pay tokens for it on every call.
+        first, _, rest = out.partition("\n")
+        if first.startswith("docker exec ") and "→ exit" in first:
+            out = rest
         return f"exit {code}\n" + (out[-OUTPUT_MAX_CHARS:] if len(out) > OUTPUT_MAX_CHARS else out)
 
     def remove_image(self) -> None:
+        self._stop_container()
         self.run_cmd(["docker", "rmi", "-f", self.dev_tag], timeout=120)
         self.run_cmd(["docker", "volume", "rm", "-f", self.target_volume], timeout=120)
 
@@ -360,9 +404,9 @@ class Workspace:
             StructuredTool.from_function(
                 self.run_in_container, name="run_in_container",
                 description="Run a shell command in /app inside the offline dev container "
-                "(the current repo files are copied in first). Allow at least 60 s; a first "
-                "compile of a large Rust/C++/Java project can take 15–20 min, so give builds "
-                "timeout_sec=1800. Build output in /app/target is kept between calls.",
+                "(your repo edits are synced in first; files the command writes stay for the "
+                "next call). Allow at least 60 s. Prefer one test file or a name filter over "
+                "the whole suite.",
                 args_schema=RunInput,
             )
         ]
