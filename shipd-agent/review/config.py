@@ -40,8 +40,8 @@ DEPRECATED_MODEL_ALIASES: dict[str, str] = {
     "claude-sonnet-4-20250514": "claude-sonnet-4-6",
 }
 
-DEFAULT_REVIEW_MODEL = "claude-opus-4-8"
-DEFAULT_EXPLORE_MODEL = "claude-sonnet-4-6"
+DEFAULT_REVIEW_MODEL = "claude-opus-5-5"
+DEFAULT_EXPLORE_MODEL = "claude-sonnet-5-5"
 
 # Token / context budgets (character caps approximate input size; output in tokens).
 DEFAULT_REVIEW_MAX_TOOL_STEPS = 15

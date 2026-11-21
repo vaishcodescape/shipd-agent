@@ -137,7 +137,7 @@ Examples:
   ./run.sh --setup
   ./run.sh --configure-llm             # Pick provider/models, store API key
   ./run.sh --configure-auto-review     # Auto Review on/off, model, agent names
-  ./run.sh --once --no-submit --auto-review-model claude-sonnet-4-6
+  ./run.sh --once --no-submit --auto-review-model claude-sonnet-5-5
   ./run.sh --check
   ./run.sh --once --no-submit --provider openai   # One run on GPT (provider defaults)
   ./run.sh --once --no-submit          # Live review; feedback is not submitted

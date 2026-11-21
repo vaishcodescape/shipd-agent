@@ -5,7 +5,7 @@
 # default models. review/llm.py builds the client from these fields.
 #
 # Base URLs, key env vars and model IDs were checked against each provider's
-# official API docs (see docs_url) in October 2026.
+# official API docs (see docs_url) in November 2026.
 
 from __future__ import annotations
 
@@ -81,10 +81,8 @@ PROVIDERS: dict[str, ProviderSpec] = {
             label="Anthropic (Claude)",
             api_key_env=("ANTHROPIC_API_KEY",),
             client=CLIENT_ANTHROPIC,
-            # Unchanged historical defaults (review/config.py) so existing .env
-            # files behave exactly as before.
-            default_explore_model="claude-sonnet-4-6",
-            default_finalize_model="claude-opus-4-8",
+            default_explore_model="claude-sonnet-5-5",
+            default_finalize_model="claude-opus-5-5",
             suggested_models=(
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
@@ -93,7 +91,14 @@ PROVIDERS: dict[str, ProviderSpec] = {
                 "claude-opus-4-8",
                 "claude-sonnet-4-6",
             ),
-            structured_output_method=None,
+            # Opus 5.5 / Sonnet 5.5 / Fable 5.1 reject forced tool_choice, so
+            # function calling cannot force the schema tool; native structured
+            # outputs (output_config.format) work on every listed model.
+            structured_output_method="json_schema",
+            # The 5.5 models always think and thinking counts toward
+            # max_tokens; "low" keeps it inside the output budgets.
+            reasoning_effort="low",
+            supports_reasoning_effort=True,
             model_prefixes=("claude-",),
             aliases=("claude",),
             docs_url="https://platform.claude.com/docs/en/about-claude/models/overview",
@@ -104,9 +109,15 @@ PROVIDERS: dict[str, ProviderSpec] = {
             api_key_env=("OPENAI_API_KEY",),
             # GPT-6 models only support tool calling on the Responses API.
             client=CLIENT_OPENAI,
-            default_explore_model="gpt-6.1-sol",
-            default_finalize_model="gpt-6.1-sol",
-            suggested_models=("gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"),
+            default_explore_model="gpt-6.2-sol",
+            default_finalize_model="gpt-6.2-sol",
+            suggested_models=(
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gpt-6.1-sol",
+            ),
             reasoning_effort="low",
             supports_reasoning_effort=True,
             model_prefixes=("gpt-", "o1", "o3", "o4"),
@@ -120,12 +131,14 @@ PROVIDERS: dict[str, ProviderSpec] = {
             # Native API: LangChain round-trips Gemini 3+ thought signatures on
             # tool calls, which the OpenAI-compatible endpoint path drops.
             client=CLIENT_GOOGLE_GENAI,
-            default_explore_model="gemini-3.8-flash",
-            default_finalize_model="gemini-4-argon",
+            default_explore_model="gemini-4-hydrogen",
+            default_finalize_model="gemini-4-carbon",
             suggested_models=(
-                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+                "gemini-4-neon",
                 "gemini-4-argon",
-                "gemini-3.6-flash",
+                "gemini-3.8-flash",
                 "gemini-3.5-flash-lite",
             ),
             structured_output_method="json_schema",
@@ -185,6 +198,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
             default_finalize_model="grok-4.7",
             suggested_models=(
                 "grok-4.7",
+                "grok-4.6",
                 "grok-4.3",
                 "grok-4.20-0309-reasoning",
                 "grok-4.20-0309-non-reasoning",

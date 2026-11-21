@@ -319,6 +319,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
         kwargs: dict[str, Any] = {}
         if config.llm_base_url:
             kwargs["base_url"] = config.llm_base_url
+        if effort:
+            kwargs["reasoning_effort"] = effort
         return text_content_class(ChatAnthropic)(
             model=model, api_key=api_key, max_tokens=max_tokens,
             timeout=timeout, max_retries=max_retries, **kwargs

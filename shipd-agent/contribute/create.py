@@ -143,6 +143,7 @@ class Creator:
         gates: Callable[[Contribution], list[GateResult]] = run_local_gates,
         critic_rounds: int = DEFAULT_CRITIC_ROUNDS,
         log: Callable[[str], None] = print,
+        progress: Callable[[str], None] = lambda step: None,
     ) -> None:
         self.c = c
         self.llm = llm
@@ -151,6 +152,8 @@ class Creator:
         self.gates = gates
         self.critic_rounds = critic_rounds
         self.log = log
+        # Reports the step being worked on (contribute/tui.py STEPS).
+        self.progress = progress
         self.notes_path = c.root / "notes.json"
         self.notes: dict = (
             json.loads(self.notes_path.read_text(encoding="utf-8")) if self.notes_path.is_file() else {}
@@ -323,6 +326,7 @@ class Creator:
     def run(self) -> CreateResult:
         c = self.c
         if "idea" not in self.notes:
+            self.progress("idea")
             self.log("Scouting the repo for task ideas…")
             ideas = self.notes.get("ideas") or self.ideate()
             self.notes["ideas"] = ideas
@@ -338,6 +342,7 @@ class Creator:
             c.reach("task_approved", ideas[choice]["title"])
             c.save()
 
+        self.progress("env")
         if "environment" not in self.notes:
             self.log("Setting up the Docker environment…")
             self.notes["environment"] = self.environment()
@@ -351,10 +356,12 @@ class Creator:
         c.save()
 
         if not self.c.artifact("description.md").is_file():
+            self.progress("prompt")
             self.log("Writing the task prompt…")
             self.write_description()
 
         if "solution_files" not in self.notes:
+            self.progress("solution")
             self.log("Implementing the solution…")
             self.notes["solution"] = self.implement()
             files = [f for f in self.ws.changed_files() if not is_test_path(f)]
@@ -365,6 +372,7 @@ class Creator:
 
         if "packaged" not in self.notes:
             if "tests" not in self.notes:
+                self.progress("tests")
                 self.log("Writing the tests and test.sh…")
                 self.notes["tests"] = self.write_tests(self.notes["solution_files"])
                 self.save_notes()
@@ -380,6 +388,7 @@ class Creator:
         gate_issues: list[str] = []
         prompt_issues: list[str] = []
         code_issues: list[str] = []
+        self.progress("self_check")
         for round_no in range(self.critic_rounds + 1):
             self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
             results = self.gates(c)
@@ -424,6 +433,7 @@ class Creator:
 
     def revise(self, feedback: str) -> CreateResult:
         """Rework the content after a revert / change request, then self-check."""
+        self.progress("self_check")
         build = self.ws.build_image()
         if not build.startswith("docker build exit 0"):
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
