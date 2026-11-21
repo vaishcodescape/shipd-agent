@@ -70,7 +70,10 @@ Mode:
                        Build Olympus submissions and drive them through Shipd
                        with the Shipd CLI. Everything after it goes to the
                        contributor CLI (try: --mode contributor --help).
-                       A bare ./run.sh on a terminal asks which mode to use.
+                       With no command it sets up the LLM if needed, asks how
+                       many submissions to make, then builds and drives them
+                       in auto mode. A bare ./run.sh on a terminal asks which
+                       mode to use.
 
 Setup & diagnostics:
   --setup              Create venv, install deps, install Playwright Chromium
@@ -970,6 +973,9 @@ setup_llm_on_first_run() {
         unset REVIEW_PROVIDER REVIEW_MODEL REVIEW_EXPLORE_MODEL REVIEW_LLM_BASE_URL REVIEW_AUTO_REVIEW_MODEL
         load_env_file "${ENV_FILE}"
     elif [[ "${rc}" -ne 0 ]]; then
+        if [[ "${MODE}" == "contributor" ]]; then
+            die "LLM is not set up (see above): rerun ./run.sh --mode contributor to try again, or set the provider's API key in .env (missing packages: ./run.sh --setup)"
+        fi
         die "Review LLM is not set up (see above): rerun ./run.sh to try again, set the provider's API key in .env, or use --no-review (missing packages: ./run.sh --setup)"
     fi
 }
@@ -1620,6 +1626,8 @@ run_contributor() {
     load_env_file "${ENV_FILE}"
     apply_llm_overrides
     ui_header "Shipd Agent — Contributor"
+    # The content agents run on the review LLM: same first-run setup.
+    setup_llm_on_first_run
     local rc=0
     # bash 3.2 (macOS) treats an empty "${arr[@]}" as unbound under set -u.
     (
