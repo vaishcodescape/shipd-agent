@@ -498,7 +498,12 @@ def ask_submission_count() -> int | None:
 
 
 def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
-    """Run several contributions through Shipd in parallel on one shared budget."""
+    """Create and solve several submissions at once, one agent per contribution.
+
+    Each worker owns a different clone: it writes that submission (idea,
+    Dockerfile, solution, tests) and then drives it through Shipd. Workers
+    share only the token budget and the Docker build slot.
+    """
     count = args.count or ask_submission_count()
     if not count:
         _print("✗ No submission count (pass `./run.sh --mode contributor batch --count N` when there is no terminal).")

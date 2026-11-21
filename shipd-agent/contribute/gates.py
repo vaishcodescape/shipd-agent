@@ -9,7 +9,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +52,15 @@ TEST_COMMAND_RE = re.compile(
 # Compiling a test tool from source adds many minutes to every uncached build
 # under amd64 emulation; the release binaries install in seconds.
 SOURCE_TOOL_INSTALL_RE = re.compile(r"\bcargo\s+(?:\+\S+\s+)?install\b.*\bcargo-nextest\b")
+# `COPY . .` and `COPY . /app` both send the whole context.
+COPY_ALL_RE = re.compile(r"^COPY\s+\.\s+\S+\s*$", re.I)
+SLOW_INSTALL_RE = re.compile(r"\b(apt-get|apk\s+add|dnf\s+install|yum\s+install)\b", re.I)
+# Flags may sit between `cargo build` and `--workspace` (`cargo build --release --workspace`).
+SLOW_COMPILE_RE = re.compile(
+    r"\bgo\s+build\b.*\./\.\.\.|\bcargo\s+build\b.*--(?:workspace|all)\b",
+    re.I,
+)
+_NO_LABEL = {"", "<no value>", "null"}
 PATCH_IN_BUILD_RE = re.compile(r"(test|solution)\.patch|git\s+apply|\bpatch\s+-p", re.I)
 FAIL_FAST_RE = re.compile(
     r"(?<![\w-])(-x|--exitfirst|--bail|-failfast|--fail-fast|--maxfail(?:=|\s+)1)(?![\w-])"
@@ -192,15 +203,33 @@ def dockerfile_gate(c: Contribution) -> GateResult:
         gate.add("BLOCKER", "WORKDIR must be /app", f"WORKDIR {parse_dockerfile_workdir(text, default='(none)')}")
     if not instructions or not re.fullmatch(r'CMD\s*\[\s*"/bin/bash"\s*\]', instructions[-1]):
         gate.add("BLOCKER", 'Must end with CMD ["/bin/bash"]', instructions[-1] if instructions else "")
+    copied_all = False
     for line in instructions:
         if line.upper().startswith("RUN") and TEST_COMMAND_RE.search(line):
             gate.add("BLOCKER", "Tests run during the build", line, "Remove test commands from RUN steps.")
         if line.upper().startswith("RUN") and SOURCE_TOOL_INSTALL_RE.search(line):
             gate.add("MINOR", "cargo-nextest is compiled from source (slow build)", line,
                      "curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin")
+        if line.upper().startswith("RUN") and SLOW_COMPILE_RE.search(line):
+            gate.add(
+                "MAJOR",
+                "The image compiles the whole repo",
+                line,
+                "Download dependencies, then compile only the package under test. "
+                "A workspace-wide build under amd64 emulation takes far longer than the tests.",
+            )
+        if copied_all and line.upper().startswith("RUN") and SLOW_INSTALL_RE.search(line):
+            gate.add(
+                "MAJOR",
+                "System packages are installed after COPY . .",
+                line,
+                "Install packages before COPY . . so a source change does not reinstall them.",
+            )
         if PATCH_IN_BUILD_RE.search(line):
             gate.add("BLOCKER", "Build references the patches", line,
                      "The image must build without test.patch or solution.patch; Shipd applies them later.")
+        if COPY_ALL_RE.match(line):
+            copied_all = True
     # The required base image is itself named olympus-base-*; only the rest of
     # the Dockerfile can leak the quest.
     if QUEST_WORD_RE.search(BASE_IMAGE_RE.sub("", text)):
@@ -326,27 +355,81 @@ def dockerfile_digest(c: Contribution) -> str:
     return hashlib.sha256(c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
 
 
+def _head_tree(repo: Path) -> tuple[Path | None, str]:
+    """A temp checkout of HEAD, or (None, "") when ``repo`` is not a git clone.
+
+    The build context has to be the clean commit. Building the working tree
+    bakes the solution patch into `COPY . .`, and the next gate then skips
+    the build because the Dockerfile label still matches. `.git` is not in
+    the archive, so it cannot bust that cache or land in the image.
+    """
+    if not repo.is_dir() or not (repo / ".git").exists():
+        return None, ""
+    archived = subprocess.run(
+        ["git", "archive", "--format=tar", "HEAD"], cwd=repo, capture_output=True,
+    )
+    if archived.returncode != 0:
+        detail = archived.stderr.decode(errors="replace").strip() or "git archive HEAD failed"
+        return None, detail
+    dest = Path(tempfile.mkdtemp(prefix="shipd-docker-"))
+    extracted = subprocess.run(["tar", "-x", "-C", str(dest)], input=archived.stdout)
+    if extracted.returncode != 0:
+        shutil.rmtree(dest, ignore_errors=True)
+        return None, "could not extract the clean tree"
+    ignore = dest / ".dockerignore"
+    text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
+    if not re.search(r"(?m)^\s*\.git\s*$", text):
+        if text and not text.endswith("\n"):
+            text += "\n"
+        ignore.write_text(text + ".git\n**/.git\n", encoding="utf-8")
+    return dest, ""
+
+
 def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[int, str]:
     argv = [
         "docker", "build", "--platform", PLATFORM,
         "--label", f"{DOCKERFILE_LABEL}={dockerfile_digest(c)}",
-        "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()), str(c.repo_dir),
+        "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()),
     ]
     with BUILD_SLOTS:
-        return run_cmd(argv, cwd=c.repo_dir, timeout=timeout)
+        tree, err = _head_tree(c.repo_dir)
+        if err:
+            return 1, f"docker build exit 1\n{err}"
+        context = tree if tree is not None else c.repo_dir
+        try:
+            return run_cmd(argv + [str(context)], cwd=context, timeout=timeout)
+        finally:
+            if tree is not None:
+                shutil.rmtree(tree, ignore_errors=True)
 
 
-def built_dockerfile(run_cmd, tag: str) -> str | None:
-    """Dockerfile digest the image was built from: None if there is no image."""
+def inspect_built_image(run_cmd, tag: str) -> tuple[bool, str | None]:
+    """(image exists, Dockerfile label).
+
+    The label is the first line after ``_default_run_cmd``'s header. A later
+    stderr warning must not be read as the digest, or every reuse check misses
+    and the image is built again. ``<no value>`` means the image is there and
+    simply has no label.
+    """
     code, out = run_cmd(
         ["docker", "image", "inspect", "--format", f'{{{{ index .Config.Labels "{DOCKERFILE_LABEL}" }}}}', tag],
         timeout=60,
     )
     if code != 0:
-        return None
-    lines = out.strip().splitlines()
-    # _default_run_cmd puts an "argv → exit N" header before the output.
-    return lines[-1].strip() if len(lines) > 1 else ""
+        return False, None
+    lines = [line.strip() for line in out.strip().splitlines() if line.strip()]
+    if lines and "→ exit" in lines[0]:
+        lines = lines[1:]
+    label = lines[0] if lines else ""
+    if label in _NO_LABEL:
+        return True, None
+    return True, label
+
+
+def built_dockerfile(run_cmd, tag: str) -> str | None:
+    """Dockerfile digest the image was built from, or None when it cannot be reused."""
+    _exists, label = inspect_built_image(run_cmd, tag)
+    return label
 
 
 class PatchedImageRunner:
@@ -368,8 +451,18 @@ class PatchedImageRunner:
         self.had_image = False
 
     def build(self) -> tuple[int, str]:
-        self.had_image = built_dockerfile(self.run_cmd, self.tag) is not None
-        return docker_build(self.run_cmd, self.c, self.tag, timeout=self.build_timeout)
+        exists, label = inspect_built_image(self.run_cmd, self.tag)
+        self.had_image = exists
+        # The workspace already built this exact Dockerfile from the clean
+        # commit. Building again re-uploads the context and can recompile.
+        if label == dockerfile_digest(self.c):
+            return 0, "reused the existing image for this Dockerfile"
+        code, out = docker_build(self.run_cmd, self.c, self.tag, timeout=self.build_timeout)
+        # A successful build is the workspace's image too. Removing it here
+        # makes the next fix round compile the repo again.
+        if code == 0:
+            self.had_image = True
+        return code, out
 
     def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:
         output.parent.mkdir(parents=True, exist_ok=True)

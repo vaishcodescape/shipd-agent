@@ -123,6 +123,13 @@ def _excerpt(text: str, limit: int = PATCH_EXCERPT_CHARS) -> str:
     return f"{text[:half]}\n… [{len(text) - limit:,} chars omitted] …\n{text[-half:]}"
 
 
+def build_exit_code(message: str) -> int | None:
+    """The exit code on the first line of a build_image result, if it has one."""
+    first = message.splitlines()[0].strip() if message else ""
+    match = re.fullmatch(r"docker build exit (\d+)", first)
+    return int(match.group(1)) if match else None
+
+
 def solution_loc(patch: str) -> int:
     """Added non-blank lines in a patch (a rough estimatedLOC)."""
     return sum(
@@ -351,9 +358,12 @@ class Creator:
             self.notes["environment"] = self.environment()
             self.save_notes()
         build = self.ws.ensure_image()
-        if not build.startswith("docker build exit 0"):
-            del self.notes["environment"]
-            self.save_notes()
+        if build_exit_code(build) != 0:
+            # A killed or timed-out build can succeed on resume without another
+            # Dockerfile rewrite. A real build error needs the agent again.
+            if build_exit_code(build) not in {124, 137}:
+                self.notes.pop("environment", None)
+                self.save_notes()
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
         c.reach("building", "environment ready")
         c.save()
@@ -438,7 +448,7 @@ class Creator:
         """Rework the content after a revert / change request, then self-check."""
         self.progress("self_check")
         build = self.ws.ensure_image()
-        if not build.startswith("docker build exit 0"):
+        if build_exit_code(build) != 0:
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
         plan: Critique = self.llm.structured(
             Critique,

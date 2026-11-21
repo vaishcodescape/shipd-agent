@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -85,36 +87,53 @@ def _missing_cred_helpers(config: dict, path: str) -> list[str]:
     ]
 
 
+_DOCKER_CONFIG_LOCK = threading.Lock()
+
+
 def _sanitized_docker_config(source: Path, missing: list[str]) -> Path:
     """A DOCKER_CONFIG copy that drops credential helpers that cannot run.
 
     Everything else (contexts, cli-plugins, buildx) is symlinked so the
     current context and plugins still apply; only config.json is rewritten.
     """
-    target = Path.home() / ".cache" / "shipd-agent" / "docker-config"
-    target.mkdir(parents=True, exist_ok=True)
-    for entry in source.iterdir():
-        link = target / entry.name
-        if entry.name == "config.json" or link.is_symlink() or link.exists():
-            continue
-        link.symlink_to(entry)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    config.pop("credsStore", None)
-    config["credHelpers"] = {
-        registry: helper
-        for registry, helper in (config.get("credHelpers") or {}).items()
-        if f"docker-credential-{helper}" not in missing
-    }
-    (target / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    return target
+    # Parallel contributions build at the same time and share this directory.
+    with _DOCKER_CONFIG_LOCK:
+        target = Path.home() / ".cache" / "shipd-agent" / "docker-config"
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in source.iterdir():
+            link = target / entry.name
+            if entry.name == "config.json" or link.is_symlink() or link.exists():
+                continue
+            link.symlink_to(entry)
+        config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+        config.pop("credsStore", None)
+        config["credHelpers"] = {
+            registry: helper
+            for registry, helper in (config.get("credHelpers") or {}).items()
+            if f"docker-credential-{helper}" not in missing
+        }
+        payload = json.dumps(config, indent=2)
+        destination = target / "config.json"
+        temporary = destination.with_suffix(".json.tmp")
+        temporary.write_text(payload, encoding="utf-8")
+        os.replace(temporary, destination)
+        return target
 
 
 def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `docker …` that can always resolve credential helpers."""
     env = dict(os.environ if base is None else base)
-    parts = env.get("PATH", "").split(os.pathsep)
+    # Content-addressed layers, even if the caller left the legacy builder on.
+    # Without BuildKit, COPY is keyed by file metadata, so a later checkout
+    # rebuilds the dependency compile. A Dockerfile outside the context also
+    # requires BuildKit.
+    env["DOCKER_BUILDKIT"] = "1"
+    env.setdefault("BUILDKIT_PROGRESS", "plain")
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    # Prepend, so a broken docker-credential-* earlier on PATH is not the one
+    # `which` finds while Desktop's helper sits unused at the end.
     extra = [str(d) for d in DOCKER_HELPER_DIRS if d.is_dir() and str(d) not in parts]
-    env["PATH"] = os.pathsep.join([p for p in parts if p] + extra)
+    env["PATH"] = os.pathsep.join(extra + parts)
     config_dir = _docker_config_dir(env)
     try:
         config = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
@@ -125,7 +144,11 @@ def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
         try:
             env["DOCKER_CONFIG"] = str(_sanitized_docker_config(config_dir, missing))
         except (OSError, ValueError):
-            pass
+            # A helper that cannot run fails the pull. Dropping the store is
+            # safer than keeping credsStore after the sanitized copy failed.
+            fallback = Path(tempfile.mkdtemp(prefix="shipd-docker-config-"))
+            (fallback / "config.json").write_text("{}\n", encoding="utf-8")
+            env["DOCKER_CONFIG"] = str(fallback)
     return env
 
 

@@ -48,24 +48,34 @@ class LLM:
         self.log = log
 
     def agent(self, label: str, tools: list, system: str, user: str, *, max_steps: int) -> str:
-        """Run a tool-using agent; returns its final message (its notes)."""
-        from langgraph.errors import GraphRecursionError
-        from langgraph.prebuilt import create_react_agent
+        """Run this contribution's deep agent; returns its final notes.
 
-        agent = create_react_agent(make_chat_model(self.config, "explore"), tools)
+        The step budget counts model calls. A deep agent's graph has many more
+        nodes than a ReAct loop, so the old ``2 * steps + 5`` recursion cap
+        stopped it after a handful of real actions.
+        """
+        from langgraph.errors import GraphRecursionError
+
+        from contribute.harness import ContributionBudgetExceeded, StepBudget, create_contribution_harness
+
+        budget = StepBudget(max_steps)
+        agent = create_contribution_harness(make_chat_model(self.config, "explore"), tools, system)
         messages: list[BaseMessage] = []
-        self.log(f"[{label}] agent started (≤{max_steps} tool steps)")
+        self.log(f"[{label}] agent started (≤{max_steps} model calls)")
         try:
             for chunk in agent.stream(
-                {"messages": [SystemMessage(content=system), HumanMessage(content=user)]},
-                config={"recursion_limit": 2 * max_steps + 5},
+                {"messages": [HumanMessage(content=user)]},
+                config={
+                    "recursion_limit": max(50, 8 * max_steps),
+                    "callbacks": [budget.callback()],
+                },
                 stream_mode="values",
             ):
                 new = chunk.get("messages", [])
                 for msg in new[len(messages):]:
                     self._log_message(label, msg)
                 messages = new
-        except GraphRecursionError:
+        except (GraphRecursionError, ContributionBudgetExceeded):
             self.log(f"[{label}] step budget used up; keeping what it did")
         return final_text(messages)
 
@@ -84,10 +94,19 @@ class LLM:
 
 
 def final_text(messages: list[BaseMessage]) -> str:
+    """The agent's notes. A budget stop often ends on a tool call, so the last
+    plain reply wins and, failing that, the last non-empty reply."""
+    fallback = ""
     for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and not msg.tool_calls:
-            return msg.content if isinstance(msg.content, str) else str(msg.content)
-    return ""
+        if not isinstance(msg, AIMessage):
+            continue
+        text = msg.content if isinstance(msg.content, str) else str(msg.content)
+        if not text:
+            continue
+        if not msg.tool_calls:
+            return text
+        fallback = fallback or text
+    return fallback
 
 
 # --- structured outputs ---------------------------------------------------------
@@ -220,7 +239,7 @@ You are setting up the Docker environment for a task in this repository.
 
 Dockerfile rules (all mandatory):
 - FROM public.ecr.aws/d3j8x8q7/olympus-base-{language}:latest
-- WORKDIR /app, then COPY . .
+- WORKDIR /app
 - Install every dependency at build time: containers run with --network none.
 - No test commands in any RUN step (cargo test/nextest, pytest, go test, npm test,
   jest, …). No references to test.patch/solution.patch.
@@ -230,23 +249,28 @@ Dockerfile rules (all mandatory):
   jest-junit, pytest has --junitxml).
 - Never mention Shipd, Olympus, challenge or quest.
 
-Build speed (the image is built for linux/amd64, usually emulated on a laptop
-whose Docker VM has ~4 GB of memory, and every command you run starts from it):
-- Install system packages and tools BEFORE `COPY . .` so they stay cached when the
-  source changes.
-- Never compile tools from source; use release binaries. cargo-nextest:
+Layer order, which is what makes the build finish. The image is linux/amd64,
+usually emulated, in a Docker VM with about 4 GB of memory. Compiling a whole
+workspace there can take hours and is the usual reason creation looks stuck:
+- Install system packages and release-binary tools BEFORE any `COPY`.
+- Never compile tools from source. cargo-nextest:
   `curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin`
-- After `COPY . .`, fetch dependencies and pre-compile what the task's tests need,
-  so later test runs only compile changed code: Rust `cargo build --tests -p <the
-  crates under test>` (never a whole large workspace); Go `go mod download && go
-  build ./...`; JS `npm ci` (or the repo's lockfile manager); Python install the
-  package and its test extras; JVM resolve dependencies and compile.
-- If the build is killed (exit 137) or runs out of memory, lower parallelism (e.g.
-  ENV CARGO_BUILD_JOBS=2) instead of dropping the pre-compile.
+- COPY only the dependency manifests (go.mod/go.sum, Cargo.toml/Cargo.lock,
+  package.json and the lockfile, pyproject.toml, pom.xml), then download
+  dependencies in their own RUN.
+- Then `COPY . .`. Do not `go build ./...`, `cargo build --workspace`, or
+  `cargo build --tests` without `-p`. Download is what later offline runs need.
+  Compile only the one package the task touches, and only when that package is
+  small. If the build is killed (exit 137), set a lower job count (for example
+  ENV CARGO_BUILD_JOBS=1) rather than compiling more of the repo.
+- The image is built from the clean commit, not from files you edit afterwards.
+  Editing source does not require a rebuild: run_in_container copies the
+  working tree over /app.
 
-Steps: read the build/test config, write the Dockerfile with write_artifact, call
-build_image and fix it until it builds, then use run_in_container to run the
-existing tests of the subsystems listed below offline.
+Steps: read the build/test config, write the Dockerfile with write_artifact,
+then call build_image once. If its first line is not "docker build exit 0",
+change the Dockerfile and call build_image once more. Then use run_in_container
+to run the existing tests of the subsystems listed below offline.
 
 Finish with notes: the exact command(s) that run the relevant existing tests with
 JUnit output, which existing tests are flaky/need network/are broken at base (they
@@ -307,7 +331,7 @@ only the repo and the task prompt, so the tests are its exam. Requirements:
 - Follow the repo's test conventions and locations. No file or directory names with
   challenge, quest or olympus; no mention of Shipd/Olympus anywhere.
 
-test.sh at the repo root (write it with write_file):
+test.sh at the repo root (write it with write_repo):
 - usage: ./test.sh [--output_path <junit.xml>] <base|new>; cd /app first.
 - base: the repo's existing tests for the area the change touches (a real
   regression check, not a smoke test); exclude only flaky/network/already-broken

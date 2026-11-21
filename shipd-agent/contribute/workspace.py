@@ -230,21 +230,17 @@ class Workspace:
     def build_image(self) -> str:
         if not self.c.artifact("Dockerfile").is_file():
             return "Error: write the Dockerfile first (write_artifact)."
+        # Source edits do not need a rebuild: run_in_container copies the tree
+        # over /app. Rebuilding the same Dockerfile re-uploads the context and
+        # can recompile every dependency under amd64 emulation.
+        if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
+            return "docker build exit 0\n(reused the existing image for this Dockerfile)"
         code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=3600)
         tail = out[-OUTPUT_MAX_CHARS:]
         return f"docker build exit {code}\n{tail}"
 
     def ensure_image(self) -> str:
-        """build_image, unless an image from this exact Dockerfile already exists.
-
-        Commands copy the working tree over /app, so the image only has to match
-        the Dockerfile; rebuilding for source changes would redo the dependency
-        pre-compile for nothing.
-        """
-        if not self.c.artifact("Dockerfile").is_file():
-            return self.build_image()
-        if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
-            return "docker build exit 0\n(reused the existing image for this Dockerfile)"
+        """build_image, reusing an image built from this exact Dockerfile."""
         return self.build_image()
 
     def run_in_container(self, command: str, timeout_sec: int = 600) -> str:
@@ -307,8 +303,9 @@ class Workspace:
 
     def read_tools(self) -> list[StructuredTool]:
         return [
-            StructuredTool.from_function(self.read_file, name="read_file",
-                                         description="Read a repo file.", args_schema=ReadFileInput),
+            StructuredTool.from_function(self.read_file, name="read_repo",
+                                         description="Read a file in this contribution's repository.",
+                                         args_schema=ReadFileInput),
             StructuredTool.from_function(self.list_directory, name="list_directory",
                                          description="List a repo directory tree.", args_schema=ListDirectoryInput),
             StructuredTool.from_function(self.search, name="search_repo",
@@ -317,12 +314,15 @@ class Workspace:
 
     def write_tools(self) -> list[StructuredTool]:
         return [
-            StructuredTool.from_function(self.write_file, name="write_file",
-                                         description="Create or overwrite a repo file.", args_schema=WriteFileInput),
-            StructuredTool.from_function(self.edit_file, name="edit_file",
-                                         description="Replace one exact snippet in a repo file.", args_schema=EditFileInput),
-            StructuredTool.from_function(self.delete_file, name="delete_file",
-                                         description="Delete a repo file.", args_schema=DeleteFileInput),
+            StructuredTool.from_function(self.write_file, name="write_repo",
+                                         description="Create or overwrite a file in this contribution's repository.",
+                                         args_schema=WriteFileInput),
+            StructuredTool.from_function(self.edit_file, name="edit_repo",
+                                         description="Replace one exact snippet in a repository file.",
+                                         args_schema=EditFileInput),
+            StructuredTool.from_function(self.delete_file, name="delete_repo",
+                                         description="Delete a file in this contribution's repository.",
+                                         args_schema=DeleteFileInput),
         ]
 
     def container_tools(self, *, with_build: bool = False) -> list[StructuredTool]:
