@@ -42,7 +42,8 @@ EXTRA_ARGS=()
 SHUTDOWN=0
 FRESH=0
 RESUME_BATCH=0
-# Review LLM overrides from --provider / --model / --explore-model.
+# Review LLM overrides from --provider / --model / --explore-model /
+# --auto-review-model / --no-auto-review.
 CLI_PROVIDER=""
 CLI_MODEL=""
 CLI_EXPLORE_MODEL=""
@@ -86,6 +87,13 @@ Review LLM (any provider):
   --model ID           Finalize model (overrides REVIEW_MODEL)
   --explore-model ID   Explore model (overrides REVIEW_EXPLORE_MODEL)
 
+Auto Review prediction (last stage; a concrete MAJOR blocks approve):
+  --configure-auto-review  Turn it on/off, pick its model, and edit the
+                       expected Vega/Orion/Nova model names; saves to .env
+  --auto-review-model ID   Model for this run (default: the finalize model)
+  --no-auto-review     Skip the stage for this run
+  --auto-review        Run the stage for this run even if .env turns it off
+
 Run modes:
   --once               Run exactly one review (no count prompt)
   --reviews N          Run N reviews in batch mode
@@ -123,9 +131,11 @@ Environment:
 Examples:
   ./run.sh --setup
   ./run.sh --configure-llm             # Pick provider/models, store API key
+  ./run.sh --configure-auto-review     # Auto Review on/off, model, agent names
+  ./run.sh --once --no-submit --auto-review-model claude-sonnet-4-6
   ./run.sh --check
   ./run.sh --once --no-submit --provider openai   # One run on GPT (provider defaults)
-  ./run.sh --once --no-submit          # Safe first run: review locally only
+  ./run.sh --once --no-submit          # Live review; feedback is not submitted
   ./run.sh --once --submit             # Full cycle including Shipd submit
   ./run.sh --reviews 10 --submit       # Batch with auto-submit each review
   ./run.sh --fresh --reviews 5         # New batch, ignore saved resume state
@@ -472,7 +482,7 @@ ui_process_stream_line() {
 ui_session_panel() {
     local panel
     panel="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "
-from session_stats import get_summary
+from stats.session_stats import get_summary
 s = get_summary()
 lines = [
     ('Approved', s['approved']),
@@ -501,7 +511,7 @@ for label, val in lines:
 
 log_session_summary_plain() {
     local summary
-    summary="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from session_stats import format_summary_log; print(format_summary_log())")"
+    summary="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from stats.session_stats import format_summary_log; print(format_summary_log())")"
     log "${summary}"
 }
 
@@ -756,8 +766,24 @@ while [[ $# -gt 0 ]]; do
             CLI_EXPLORE_MODEL="${2:?--explore-model requires a value}"
             shift 2
             ;;
+        --auto-review-model)
+            CLI_AUTO_REVIEW_MODEL="${2:?--auto-review-model requires a value}"
+            shift 2
+            ;;
+        --auto-review)
+            CLI_AUTO_REVIEW=1
+            shift
+            ;;
+        --no-auto-review)
+            CLI_AUTO_REVIEW=0
+            shift
+            ;;
         --configure-llm)
             EXTRA_ARGS=(configure_llm)
+            shift
+            ;;
+        --configure-auto-review)
+            EXTRA_ARGS=(configure_auto_review)
             shift
             ;;
         --forget-llm-key)
@@ -894,11 +920,14 @@ apply_llm_overrides() {
         if [[ "${wanted}" != "${current}" ]]; then
             [[ -z "${CLI_MODEL}" ]] && export REVIEW_MODEL=""
             [[ -z "${CLI_EXPLORE_MODEL}" ]] && export REVIEW_EXPLORE_MODEL=""
+            [[ -z "${CLI_AUTO_REVIEW_MODEL}" ]] && export REVIEW_AUTO_REVIEW_MODEL=""
         fi
         export REVIEW_PROVIDER="${CLI_PROVIDER}"
     fi
     [[ -n "${CLI_MODEL}" ]] && export REVIEW_MODEL="${CLI_MODEL}"
     [[ -n "${CLI_EXPLORE_MODEL}" ]] && export REVIEW_EXPLORE_MODEL="${CLI_EXPLORE_MODEL}"
+    [[ -n "${CLI_AUTO_REVIEW_MODEL}" ]] && export REVIEW_AUTO_REVIEW_MODEL="${CLI_AUTO_REVIEW_MODEL}"
+    [[ -n "${CLI_AUTO_REVIEW}" ]] && export REVIEW_AUTO_REVIEW="${CLI_AUTO_REVIEW}"
     return 0
 }
 
@@ -1111,7 +1140,7 @@ run_status() {
     log "Log file: ${LOG_FILE}"
 
     local summary batch_msg
-    summary="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from session_stats import format_summary_log; print(format_summary_log())" 2>/dev/null || true)"
+    summary="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from stats.session_stats import format_summary_log; print(format_summary_log())" 2>/dev/null || true)"
     if [[ -n "${summary}" ]]; then
         log "${summary}"
     fi
@@ -1140,11 +1169,12 @@ build_orchestrator_args() {
     [[ "${SUBMIT}" -eq 1 ]] && ORCH_ARGS+=(--submit)
     [[ "${FOREGROUND}" -eq 1 ]] && ORCH_ARGS+=(--foreground-priority)
     [[ -n "${CLONE_DIR}" ]] && ORCH_ARGS+=(--clone-dir "${CLONE_DIR}")
-    [[ "${FRESH}" -eq 1 ]] && ORCH_ARGS+=(--fresh)
     # No --log-file: shipd.sh tees every streamed line into LOG_FILE itself;
     # passing it would write each orchestrator/activity line twice.
 
-    if [[ -n "${MAX_RUNS}" ]]; then
+    # Single runs (run_once) pass "single" and skip the watch/batch flags.
+    if [[ -n "${MAX_RUNS}" ]] && [[ "${1:-}" != "single" ]]; then
+        [[ "${FRESH}" -eq 1 ]] && ORCH_ARGS+=(--fresh)
         ORCH_ARGS+=(
             --watch
             --max-runs "${MAX_RUNS}"
@@ -1179,17 +1209,18 @@ run_python() {
 run_python_or_log() {
     local script="$1"
     shift
-    if run_python_stream "${script}" "$@"; then
+    local code=0
+    run_python_stream "${script}" "$@" || code=$?
+    if (( code == 0 )); then
         log "Finished: ${script}"
         return 0
     fi
-    local code=$?
     log "WARNING: ${script} exited with status ${code}"
     return "${code}"
 }
 
 reset_session_stats() {
-    (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from session_stats import reset_session; reset_session()")
+    (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from stats.session_stats import reset_session; reset_session()")
     log "Session stats reset"
 }
 
@@ -1305,9 +1336,21 @@ raise SystemExit(0 if watch_batch.get_active_batch() else 1)
 
 completed_review_count() {
     batch_python "
-from session_stats import get_summary
+from stats.session_stats import get_summary
 print(int(get_summary().get('total_completed', 0)))
 "
+}
+
+get_last_cooldown_at() {
+    batch_python "
+from stats import watch_batch
+batch = watch_batch.get_active_batch()
+print(int(batch.get('last_cooldown_at', 0)) if batch else 0)
+"
+}
+
+record_cooldown_at() {
+    batch_python "from stats.watch_batch import record_cooldown; record_cooldown(${1})"
 }
 
 init_batch_session() {
@@ -1327,13 +1370,13 @@ init_batch_session() {
 }
 
 record_workflow_failure() {
-    (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from session_stats import record_failure; record_failure()")
+    (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "from stats.session_stats import record_failure; record_failure()")
 }
 
 log_session_summary() {
     local clock_message
     clock_message="$(cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -c "
-from session_stats import format_clock_out_message
+from stats.session_stats import format_clock_out_message
 print(format_clock_out_message())
 " 2>/dev/null || true)"
     if [[ -n "${clock_message}" ]]; then
@@ -1346,11 +1389,14 @@ print(format_clock_out_message())
 }
 
 find_latest_submission() {
+    local base="${CLONE_DIR:-${SUBMISSIONS_DIR:-${ROOT_DIR}/submissions}}"
+    # Python children run from AGENT_DIR, so relative paths resolve there.
+    [[ "${base}" == /* ]] || base="${AGENT_DIR}/${base}"
     local dir
-    dir="$(ls -td "${ROOT_DIR}"/submissions/*/ 2>/dev/null | head -1 || true)"
+    dir="$(ls -td "${base}"/*/ 2>/dev/null | head -1 || true)"
     dir="${dir%/}"
     if [[ -z "${dir}" ]] || [[ ! -d "${dir}" ]]; then
-        log "WARNING: No cloned submission found under ${ROOT_DIR}/submissions"
+        log "WARNING: No cloned submission found under ${base}"
         return 1
     fi
     printf '%s' "${dir}"
@@ -1373,9 +1419,15 @@ run_separate_phase() {
     return 1
 }
 
+separate_steps_clock_out() {
+    # The orchestrator clocks out on its own; separate steps must do it explicitly.
+    run_python_or_log workflow/time_logs.py --quest "${QUEST}" --clock-out \
+        || log "WARNING: Clock out failed; stop the clock manually on Shipd"
+}
+
 run_separate_steps_cycle() {
     log "Cycle mode: separate steps"
-    local cycle_ok=0
+    local cycle_ok=0 review_failed=0
 
     run_separate_phase auth "Sign in (auth/auth.py)" auth/auth.py || return 1
     run_separate_phase clock_in "Clock in for quest ${QUEST} (workflow/time_logs.py)" workflow/time_logs.py --quest "${QUEST}" || return 1
@@ -1396,23 +1448,26 @@ run_separate_steps_cycle() {
         if run_separate_phase review "Autonomous review (review/agent.py)" review/agent.py "${repo_path}" --quest "${QUEST}" --review-url "${review_url}"; then
             :
         else
+            # The caller records the failure once for the whole cycle.
             cycle_ok=1
-            record_workflow_failure
-            log "WARNING: Review agent failed; continuing without submit"
+            review_failed=1
+            log "WARNING: Review agent failed; skipping submit"
         fi
     else
         ui_phase_update review "skip"
     fi
 
-    if [[ "${SUBMIT}" -eq 1 ]]; then
+    if [[ "${SUBMIT}" -eq 1 ]] && [[ "${review_failed}" -eq 1 ]]; then
+        ui_phase_update submit "skip:review-failed"
+    elif [[ "${SUBMIT}" -eq 1 ]]; then
         local submit_args=()
         [[ "${HEADED}" -eq 1 ]] && submit_args+=(--headed)
         submit_args+=(--quest "${QUEST}")
         if run_separate_phase submit "Submit on Shipd (workflow/submit_from_json.py)" workflow/submit_from_json.py "${submit_args[@]}"; then
-            :
+            # Never resubmit a stale review on a later cycle.
+            rm -f "${ROOT_DIR}/reviews/pending-submit.json"
         else
             cycle_ok=1
-            record_workflow_failure
         fi
     else
         ui_phase_update submit "skip"
@@ -1480,9 +1535,12 @@ run_separate_steps_batch() {
             break
         fi
 
-        local completed_reviews=0
+        local completed_reviews=0 last_cooldown_at=0
         completed_reviews="$(completed_review_count)"
-        if [[ "${COOLDOWN_EVERY}" -gt 0 ]] && [[ "${COOLDOWN_SEC}" -gt 0 ]] && [[ "${completed_reviews}" -gt 0 ]] && (( completed_reviews % COOLDOWN_EVERY == 0 )); then
+        last_cooldown_at="$(get_last_cooldown_at)"
+        # Failed runs leave the completed count unchanged; cool down once per milestone.
+        if [[ "${COOLDOWN_EVERY}" -gt 0 ]] && [[ "${COOLDOWN_SEC}" -gt 0 ]] && [[ "${completed_reviews}" -gt "${last_cooldown_at}" ]] && (( completed_reviews % COOLDOWN_EVERY == 0 )); then
+            record_cooldown_at "${completed_reviews}"
             log "Cooldown triggered after ${completed_reviews} completed reviews. Waiting ${COOLDOWN_SEC}s."
             cooldown_interruptible "${COOLDOWN_SEC}"
         else
@@ -1496,6 +1554,7 @@ run_separate_steps_batch() {
         log "Batch paused; rerun ./run.sh to continue"
     else
         log "Batch finished: ${MAX_RUNS} review(s) completed"
+        separate_steps_clock_out
     fi
 }
 
@@ -1505,7 +1564,7 @@ run_orchestrator_batch() {
     build_orchestrator_args
 
     log "Batch started: ${MAX_RUNS} review(s) via orchestrator"
-    run_python_stream orchestrator.py "${ORCH_ARGS[@]}" || true
+    run_python_stream -m workflow.orchestrator "${ORCH_ARGS[@]}" || true
     trap - INT TERM
     log "Batch finished: scheduled ${MAX_RUNS} review(s)"
 }
@@ -1521,21 +1580,13 @@ run_once() {
             fi
         else
             record_workflow_failure
+            separate_steps_clock_out
             die "Pipeline cycle failed"
         fi
-        log_session_summary
+        separate_steps_clock_out
     else
-        build_orchestrator_args
-        ORCH_ARGS=(--quest "${QUEST}")
-        [[ "${HEADED}" -eq 1 ]] && ORCH_ARGS+=(--headed)
-        [[ "${NO_CLONE}" -eq 1 ]] && ORCH_ARGS+=(--no-clone)
-        [[ "${NO_CLEANUP}" -eq 1 ]] && ORCH_ARGS+=(--no-cleanup)
-        [[ "${REVIEW}" -eq 1 ]] && ORCH_ARGS+=(--review)
-        [[ "${SUBMIT}" -eq 1 ]] && ORCH_ARGS+=(--submit)
-        [[ "${FOREGROUND}" -eq 1 ]] && ORCH_ARGS+=(--foreground-priority)
-        [[ -n "${CLONE_DIR}" ]] && ORCH_ARGS+=(--clone-dir "${CLONE_DIR}")
-        run_python_stream orchestrator.py "${ORCH_ARGS[@]}" || die "Pipeline cycle failed"
-        log_session_summary
+        build_orchestrator_args single
+        run_python_stream -m workflow.orchestrator "${ORCH_ARGS[@]}" || die "Pipeline cycle failed"
     fi
 }
 
@@ -1607,7 +1658,7 @@ main() {
                 print_version
                 exit 0
                 ;;
-            configure_llm|forget_llm_key)
+            configure_llm|configure_auto_review|forget_llm_key)
                 resolve_python
                 activate_venv
                 load_env_file "${ENV_FILE}"
@@ -1615,6 +1666,8 @@ main() {
                 if [[ "${EXTRA_ARGS[0]}" == "configure_llm" ]]; then
                     # Runs on the terminal directly: interactive prompts, hidden key input.
                     llm_tool configure --env-file "${ENV_FILE}"
+                elif [[ "${EXTRA_ARGS[0]}" == "configure_auto_review" ]]; then
+                    llm_tool configure-auto-review --env-file "${ENV_FILE}"
                 else
                     llm_tool forget
                 fi

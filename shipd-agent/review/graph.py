@@ -4,20 +4,16 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Annotated, Any, TypedDict
+from typing import Any, TypedDict
 
 from review.llm import llm_config_error, make_chat_model
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
     HumanMessage,
     SystemMessage,
-    ToolMessage,
 )
-from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
-from langgraph.prebuilt import create_react_agent
+from pydantic import ValidationError
 
 from review.activity import log_activity, timed_step
 from review.config import ReviewConfig
@@ -47,8 +43,9 @@ from review.review_phases import (
 from review.prompts import (
     FINALIZE_PHASE_INSTRUCTIONS,
     PHASE_CHECKLIST,
-    UNIFIED_REVIEW_SYSTEM_PROMPT,
+    build_finalize_phase_instructions,
     build_holistic_check_prompt_section,
+    build_phase_checklist,
     build_unified_review_user_prompt,
 )
 from review.result import (
@@ -70,6 +67,8 @@ from review.scrape import (
 )
 from review.tools import make_review_tools
 from review.token_budget import estimate_tokens, truncate_text
+from review.deep import ReviewBudget, ReviewBudgetExceeded, run_deep_review
+from review.evidence import EvidenceLedger, fit_finalize_payload, panel_text_available
 
 
 class ReviewState(TypedDict, total=False):
@@ -83,8 +82,10 @@ class ReviewState(TypedDict, total=False):
     phase0_log: str
     phase_results: dict[str, dict]
     findings: list[dict]
-    explore_messages: Annotated[list[BaseMessage], add_messages]
     explore_notes: str
+    review_evidence: dict
+    evidence_gaps: list[str]
+    review_budget: Any
     force_request_changes: bool
     holistic_check: dict[str, Any]
     agent_runs_data: dict[str, Any]
@@ -92,6 +93,8 @@ class ReviewState(TypedDict, total=False):
     loc_info: dict
     loc_analysis: str
     prompt_analysis: str
+    prompt_body: str
+    repo_check_notes: str
     review_result: dict
     error: str
 
@@ -115,23 +118,65 @@ def _holistic_check_notes(scrape: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
-def _load_rubric_excerpt(rubric_path: str, *, max_chars: int = 16_000) -> str:
-    """Load rubric with decision rules prepended; truncate middle if needed."""
+def _threshold_kwargs(config: ReviewConfig) -> dict[str, Any]:
+    """Prompt thresholds the config can override."""
+    return {
+        "max_prompt_words": config.max_prompt_words,
+        "min_unhinted_runs": config.min_unhinted_runs,
+        "max_solve_rate": config.max_solve_rate,
+        "nova_min_sequence_tokens": config.nova_min_sequence_tokens,
+    }
+
+
+# Rubric sections the finalize call does not need: inputs and execution notes
+# describe the upstream harness, and the output format is enforced by the
+# ReviewResult schema. Phase sections and decision rules are never dropped.
+_RUBRIC_LOW_VALUE_HEADINGS = ("inputs", "required output format", "execution notes")
+
+
+def _rubric_without_low_value_sections(text: str) -> str:
+    chunks = re.split(r"(?m)^(?=## )", text)
+    kept = [
+        chunk for chunk in chunks
+        if not chunk.startswith("## ")
+        or not chunk[3:].strip().lower().startswith(_RUBRIC_LOW_VALUE_HEADINGS)
+    ]
+    return "".join(kept)
+
+
+def _load_rubric_excerpt(
+    rubric_path: str, *, max_chars: int = 16_000, config: ReviewConfig | None = None,
+) -> str:
+    """Load the rubric for finalize with low-value sections dropped.
+
+    Phase 0-6 criteria and the decision rules are always kept whole; when the
+    result is still over ``max_chars`` it is left intact rather than cut.
+    """
+    if config is None:
+        instructions, checklist = FINALIZE_PHASE_INSTRUCTIONS, PHASE_CHECKLIST
+    else:
+        instructions = build_finalize_phase_instructions(
+            mars_min_loc=config.mars_min_loc, mars_max_loc=config.mars_max_loc,
+            **_threshold_kwargs(config),
+        )
+        checklist = build_phase_checklist(**_threshold_kwargs(config))
     preamble = (
-        f"{FINALIZE_PHASE_INSTRUCTIONS.strip()}\n\n"
-        f"{PHASE_CHECKLIST.strip()}\n\n"
+        f"{instructions.strip()}\n\n"
+        f"{checklist.strip()}\n\n"
         "--- shipd-rubric.md ---\n"
     )
     try:
         text = open(rubric_path, encoding="utf-8").read()
     except OSError:
         return preamble + "(shipd-rubric.md not found)"
-    body_budget = max(max_chars - len(preamble), 4000)
-    if len(text) <= body_budget:
-        return preamble + text
-    head = text[: body_budget // 2]
-    tail = text[-body_budget // 2 :]
-    return preamble + head + "\n\n… [middle truncated] …\n\n" + tail
+    body = _rubric_without_low_value_sections(text)
+    if len(preamble) + len(body) > max_chars:
+        log_activity(
+            f"rubric excerpt ~{estimate_tokens(body):,} tokens exceeds "
+            f"REVIEW_RUBRIC_MAX_CHARS={max_chars:,}; keeping phases and decision rules whole",
+            category="review",
+        )
+    return preamble + body
 
 
 def _default_band(score: int = 1, *, confidence: str = "high", reasoning: str) -> BandRating:
@@ -148,20 +193,16 @@ _PHASE_LABELS: dict[str, str] = {
     "4": "solution / LOC",
     "5": "agent runs",
     "6": "platform / related",
+    "auto_review": "Auto Review (prediction)",
 }
 
 # Phases always evaluable from the cloned repo (their artifacts are local).
 _ARTIFACT_PHASES: tuple[str, ...] = ("1", "2", "3")
 
-_PHASE_STATUS_RE = re.compile(
-    r"(?:phase\s*)?([0-6])\b[^\n]*?\b(PASS|FAIL|SKIP)\b", re.IGNORECASE
-)
-
 
 def _scrape_value_present(value: Any) -> bool:
     """True when a scraped panel string carries real data (not a placeholder)."""
-    text = str(value or "").strip().lower()
-    return bool(text) and text not in {"not available", "none", "n/a", ""}
+    return panel_text_available(value)
 
 
 def _agent_runs_available(scrape: dict[str, str]) -> bool:
@@ -172,106 +213,6 @@ def _platform_data_available(scrape: dict[str, str]) -> bool:
     return (
         _scrape_value_present(scrape.get("related_submissions"))
         or scrape.get("holistic_check_available") == "true"
-    )
-
-
-def _required_coverage_phases(scrape: dict[str, str]) -> set[str]:
-    """Phases the agent must have evidence for, given what data is available."""
-    required = set(_ARTIFACT_PHASES)
-    if _agent_runs_available(scrape):
-        required.add("5")
-    if _platform_data_available(scrape):
-        required.add("6")
-    return required
-
-
-def _final_assistant_text(messages: list[BaseMessage]) -> str:
-    """Text of the last assistant message without tool calls (the summary)."""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and not msg.tool_calls:
-            text = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if text.strip():
-                return text.strip()
-    return ""
-
-
-def _parse_phase_verdicts(summary: str) -> dict[str, str]:
-    """Map phase number -> PASS/FAIL/SKIP from the agent's coverage block."""
-    verdicts: dict[str, str] = {}
-    for line in summary.splitlines():
-        match = _PHASE_STATUS_RE.search(line)
-        if match:
-            verdicts.setdefault(match.group(1), match.group(2).upper())
-    return verdicts
-
-
-def _explore_tool_phase_evidence(messages: list[BaseMessage]) -> set[str]:
-    """Phases the agent gathered tool evidence for (independent of its summary)."""
-    evidence: set[str] = set()
-    for msg in messages:
-        if not (isinstance(msg, AIMessage) and msg.tool_calls):
-            continue
-        for call in msg.tool_calls:
-            name = call.get("name", "")
-            args = call.get("args", {}) or {}
-            path = str(args.get("path", "")).lower()
-            if name == "get_submission_summary":
-                evidence.add("1")
-            elif name == "compute_effective_loc":
-                evidence.add("4")
-            elif name in ("read_holistic_check", "read_shipd_review_panel"):
-                evidence.update({"5", "6"})
-            elif name in ("run_phase0_checks", "check_patch_apply", "get_git_info"):
-                evidence.add("0")
-            elif name == "read_file":
-                if any(k in path for k in ("problem", "prompt", "statement", "readme")):
-                    evidence.add("1")
-                if "dockerfile" in path or "test.sh" in path:
-                    evidence.add("2")
-                if "test" in path and "patch" in path:
-                    evidence.update({"2", "3"})
-                elif "test" in path:
-                    evidence.add("3")
-                if "solution" in path:
-                    evidence.add("4")
-    return evidence
-
-
-def _explore_coverage_gaps(
-    messages: list[BaseMessage], scrape: dict[str, str]
-) -> list[str]:
-    """Required phases with neither a PASS/FAIL verdict nor tool evidence."""
-    required = _required_coverage_phases(scrape)
-    verdicts = _parse_phase_verdicts(_final_assistant_text(messages))
-    evidence = _explore_tool_phase_evidence(messages)
-    gaps = []
-    for phase in sorted(required):
-        covered = verdicts.get(phase) in ("PASS", "FAIL") or phase in evidence
-        if not covered:
-            gaps.append(phase)
-    return gaps
-
-
-_COVERAGE_PHASE_INSTRUCTIONS: dict[str, str] = {
-    "1": "Phase 1 (problem description): read the problem statement and judge clarity, repo fit, AI-slop, the word limit, and Too Many Requirements.",
-    "2": "Phase 2 (harness): read the Dockerfile and test.sh; check minimal image and the base/new split.",
-    "3": "Phase 3 (tests): read test.patch; check coverage, determinism, no network, and behaviour-not-implementation.",
-    "5": "Phase 5 (agent runs): call read_holistic_check and read_shipd_review_panel('Agent Runs'); cite Nova/Vega/Orion pass counts and medians.",
-    "6": "Phase 6 (platform): call read_shipd_review_panel('Related Submissions') and read_holistic_check; note duplicate/overlap and Mars-vs-Olympus fit.",
-}
-
-
-def _build_coverage_followup_prompt(gaps: list[str]) -> str:
-    steps = "\n".join(
-        f"- {_COVERAGE_PHASE_INSTRUCTIONS.get(p, f'Phase {p}: inspect the relevant artifacts.')}"
-        for p in gaps
-    )
-    return (
-        "Coverage check: you have not gathered evidence for rubric phase(s) "
-        f"{', '.join(gaps)}. Do not skip a phase whose data exists. Inspect them now:\n"
-        f"{steps}\n\n"
-        "Use tools to read the artifacts, then re-emit the '## Phase coverage' block "
-        "with a `Phase N: PASS|FAIL|SKIP` line for every phase 0–6."
     )
 
 
@@ -294,6 +235,9 @@ def scrape_node(state: ReviewState) -> dict:
                     "holistic_check_reviewer_notes", ""
                 ),
                 "holistic_check_raw": ctx.get("holistic_check_raw", ""),
+                "submission_criteria": ctx.get("submission_criteria", ""),
+                "auto_review_panel": ctx.get("auto_review_panel", ""),
+                "fp_check_panel": ctx.get("fp_check_panel", ""),
             },
         }
         out.update(
@@ -319,18 +263,58 @@ def scrape_node(state: ReviewState) -> dict:
     }
 
 
+def _agent_run_kwargs(state: ReviewState) -> dict[str, Any]:
+    config = state.get("config")
+    if config is None:
+        return {}
+    kwargs: dict[str, Any] = {}
+    for name in (
+        "min_unhinted_runs",
+        "max_solve_rate",
+        "nova_min_sequence_tokens",
+        "nova_payout_sequence_cap",
+        "max_cheat_rate",
+    ):
+        value = getattr(config, name, None)
+        if value is not None:
+            kwargs[name] = value
+    return kwargs
+
+
 def _run_agent_runs_analysis(state: ReviewState) -> dict:
-    """Run deterministic Phase 5 agent run platform checks when scraped."""
+    """Run deterministic Phase 5 checks, including the local false-positive pass."""
+    from review.fp_check import evaluate_false_positives
+
     quest = state.get("quest", "olympus")
     agent_runs_data = state.get("agent_runs_data") or {}
     phase5_result, phase5_findings = evaluate_agent_runs_phase5(
         agent_runs_data,
         quest=quest,
+        **_agent_run_kwargs(state),
     )
-    if phase5_result.status == "SKIP":
+    if phase5_result.status == "SKIP" and "manual phase 5" in phase5_result.summary:
         # Nothing measurable — leave phase 5 to the reviewer instead of
         # stamping a deterministic verdict over it.
         return {}
+
+    fp_result, fp_findings = evaluate_false_positives(agent_runs_data)
+    phase5_findings = [*phase5_findings, *fp_findings]
+    if fp_result.status == "FAIL":
+        phase5_result = PhaseResult(
+            status="FAIL",
+            summary=f"{phase5_result.summary} {fp_result.summary}".strip(),
+        )
+    elif fp_result.status == "SKIP" and phase5_result.status == "PASS":
+        phase5_result = PhaseResult(
+            status="PASS",
+            summary=f"{phase5_result.summary} {fp_result.summary}".strip(),
+        )
+    elif fp_result.status == "PASS" and phase5_result.status == "PASS":
+        phase5_result = PhaseResult(
+            status="PASS",
+            summary=f"{phase5_result.summary} {fp_result.summary}".strip(),
+        )
+
     phase_results = dict(state.get("phase_results", {}))
     phase_results["5"] = phase5_result.model_dump()
     findings = list(state.get("findings", []))
@@ -352,7 +336,10 @@ def _run_prompt_analysis(state: ReviewState) -> dict:
         "max_words": config.max_prompt_words,
         "max_requirements": config.max_prompt_requirements,
     }
-    out: dict[str, Any] = {"prompt_analysis": format_prompt_analysis(analysis, **limits)}
+    out: dict[str, Any] = {
+        "prompt_analysis": format_prompt_analysis(analysis, **limits),
+        "prompt_body": analysis.body,
+    }
     phase1_result, phase1_findings = evaluate_prompt_phase1(analysis, **limits)
     if phase1_result is not None:
         phase_results = dict(state.get("phase_results", {}))
@@ -361,6 +348,44 @@ def _run_prompt_analysis(state: ReviewState) -> dict:
         findings.extend(f.model_dump() for f in phase1_findings)
         out.update({"phase_results": phase_results, "findings": findings})
     return out
+
+
+def _run_static_checks(state: ReviewState) -> dict:
+    """Dockerfile, test-patch, and repo checks that do not need the model."""
+    from pathlib import Path
+
+    from review.harness_checks import evaluate_harness
+    from review.repo_checks import evaluate_repo
+
+    repo_path = Path(state["repo_path"])
+    prompt = str(state.get("prompt_body") or "")
+    harness = evaluate_harness(repo_path, prompt=prompt)
+    repo_phase, repo_findings = evaluate_repo(repo_path)
+    findings = list(state.get("findings", []))
+    phase_results = dict(state.get("phase_results", {}))
+    for finding in harness:
+        findings.append(finding.model_dump())
+    for phase in ("2", "3"):
+        phase_findings = [item for item in harness if item.phase == phase and item.severity in {"BLOCKER", "MAJOR"}]
+        if phase_findings:
+            phase_results[phase] = {
+                "status": "FAIL",
+                "summary": "Harness prechecks failed: "
+                + "; ".join(item.finding for item in phase_findings),
+            }
+    if repo_phase.status == "FAIL":
+        phase_results["6"] = repo_phase.model_dump()
+        findings.extend(item.model_dump() for item in repo_findings)
+    elif repo_phase.status == "SKIP":
+        notes = str(state.get("repo_check_notes") or "")
+        state_note = repo_phase.summary
+        if state_note not in notes:
+            return {
+                "phase_results": phase_results,
+                "findings": findings,
+                "repo_check_notes": state_note,
+            }
+    return {"phase_results": phase_results, "findings": findings}
 
 
 def _run_loc_analysis(state: ReviewState) -> dict:
@@ -415,6 +440,9 @@ def _run_phase0_into_state(state: ReviewState) -> dict:
             run_tests=config.review_phase0 != "fast",
             test_timeout=config.review_phase0_test_timeout,
             build_timeout=config.review_phase0_docker_build_timeout,
+            flakiness_repeats=config.flakiness_repeats
+            if config.flakiness_repeats is not None
+            else 6,
         )
     log_activity(
         f"Phase 0 result: {phase0.status} — {phase0.summary}", category="phase0"
@@ -435,6 +463,7 @@ def _run_phase0_into_state(state: ReviewState) -> dict:
     }
     out.update(_run_loc_analysis({**state, **out}))
     out.update(_run_prompt_analysis({**state, **out}))
+    out.update(_run_static_checks({**state, **out}))
     return out
 
 
@@ -518,7 +547,7 @@ def _dry_run_result(state: ReviewState) -> dict:
 
 
 def unified_review_node(state: ReviewState) -> dict:
-    """Run Phase 0 checks, then a single LLM explore pass for phases 0–6."""
+    """Run mechanical checks, then the primary Deep Agents evidence reviewer."""
     phase0_updates = _run_phase0_into_state(state)
     config: ReviewConfig = state["config"]
 
@@ -557,19 +586,34 @@ def unified_review_node(state: ReviewState) -> dict:
     # runs parallel tool calls on worker threads — never hand the live page to
     # explore tools ("cannot switch to a different thread"). scrape_node already
     # captured every panel on the main thread; tools serve that cache.
+    scrape = state.get("scrape_context", {})
+    panels = {
+        "agent_runs": scrape.get("agent_runs", ""),
+        "related_submissions": scrape.get("related_submissions", ""),
+        "holistic_check": build_holistic_check_prompt_section(scrape)
+        if scrape.get("holistic_check_available") == "true" else "",
+    }
+    ledger = EvidenceLedger(
+        repo_path, state.get("submission_summary", {}).get("artifacts", {}),
+        panels, phase0_updates.get("phase0_log", ""),
+        max_phase_chars=max(1000, min(4000, (config.review_finalize_payload_max_chars - 8000) // 6)),
+    )
+    budget = ReviewBudget(
+        config.review_max_tool_steps,
+        config.review_coverage_recheck_max_steps if config.review_coverage_recheck else 0,
+        config.review_max_total_tokens,
+    )
     tools = make_review_tools(
         repo_path,
         quest=state["quest"],
         review_url=state.get("review_url", ""),
         cached_summary=state.get("submission_summary"),
-        page=None,
         cached_scrape=state.get("scrape_context"),
         cached_holistic=state.get("holistic_check"),
         cached_phase0=phase0_result,
         config=config,
+        evidence=ledger,
     )
-    llm = make_chat_model(config, "explore")
-    agent = create_react_agent(llm, tools)
 
     summary = state.get("submission_summary", {})
     scrape = state.get("scrape_context", {})
@@ -609,143 +653,85 @@ def unified_review_node(state: ReviewState) -> dict:
         max_prompt_words=config.max_prompt_words,
         max_prompt_requirements=config.max_prompt_requirements,
         max_tool_steps=config.review_max_tool_steps,
+        max_cheat_rate=config.max_cheat_rate,
+        **{k: v for k, v in _threshold_kwargs(config).items() if k != "max_prompt_words"},
     )
     log_activity(
         f"explore prompt ~{estimate_tokens(user_prompt):,} tokens (est.)",
         category="review",
     )
 
-    log_activity(
-        f"explore agent starting (model {config.review_explore_model}, "
-        f"budget ~{config.review_max_tool_steps} tool steps, "
-        "phases 0–6)",
-        category="review",
-    )
-    started = time.monotonic()
-    messages: list[BaseMessage] = []
-    budget_exhausted = False
-    # Each ReAct tool step spends two graph super-steps (agent node + tools
-    # node), plus one final agent turn with no tool calls: 2N + 1 to finish
-    # a full budget. Headroom covers the prebuilt remaining_steps fallback.
-    recursion_limit = 2 * config.review_max_tool_steps + 5
     try:
-        for chunk in agent.stream(
-            {
-                "messages": [
-                    SystemMessage(content=UNIFIED_REVIEW_SYSTEM_PROMPT),
-                    HumanMessage(content=user_prompt),
-                ]
-            },
-            config={"recursion_limit": recursion_limit},
-            stream_mode="values",
-        ):
-            new_messages = chunk.get("messages", [])
-            for msg in new_messages[len(messages):]:
-                _log_agent_message(msg)
-            messages = new_messages
-    except GraphRecursionError:
-        # Budget exhausted mid-loop: keep the partial transcript and let
-        # finalize score from what was gathered instead of failing the run.
-        budget_exhausted = True
-        log_activity(
-            "explore budget exhausted (recursion limit "
-            f"{recursion_limit}) — salvaging partial transcript",
-            category="review",
+        output = run_deep_review(
+            model=make_chat_model(config, "explore"), tools=tools,
+            prompt=user_prompt, ledger=ledger, config=config, budget=budget,
         )
+        output.pop("explore_messages", None)  # transcript only used by tests/debugging
+        return {**phase0_updates, **output, "review_budget": budget}
     except Exception as exc:
         return {
-            **phase0_updates,
-            "error": f"Explore phase failed: {exc}",
-            "explore_notes": f"Unified review agent error: {exc}",
+            **phase0_updates, "review_budget": budget,
+            "review_evidence": ledger.snapshot(), "evidence_gaps": ledger.gaps(),
+            "error": f"Deep Agents review failed: {exc}",
+            "explore_notes": f"Deep Agents review error: {exc}",
         }
 
-    if budget_exhausted and not any(
-        isinstance(m, AIMessage) for m in messages
-    ):
-        return {
-            **phase0_updates,
-            "error": "Explore phase hit the recursion limit before any agent output.",
-            "explore_notes": "Unified review agent produced no messages.",
-        }
 
-    # Coverage recheck: if the agent skipped a phase whose data exists, re-prompt
-    # the SAME conversation to gather that evidence before finalize scores it.
-    # Only runs when budget remained (a fresh exhaustion would just re-trip) and
-    # is bounded by its own small step budget.
-    if (
-        config.review_coverage_recheck
-        and not budget_exhausted
-        and any(isinstance(m, AIMessage) for m in messages)
-    ):
-        gaps = _explore_coverage_gaps(messages, scrape)
-        if gaps:
-            log_activity(
-                "coverage recheck: no evidence for phase(s) "
-                f"{', '.join(gaps)} — re-exploring "
-                f"(≤{config.review_coverage_recheck_max_steps} steps)",
-                category="review",
-            )
-            recheck_limit = 2 * config.review_coverage_recheck_max_steps + 3
-            try:
-                for chunk in agent.stream(
-                    {"messages": messages + [HumanMessage(content=_build_coverage_followup_prompt(gaps))]},
-                    config={"recursion_limit": recheck_limit},
-                    stream_mode="values",
-                ):
-                    new_messages = chunk.get("messages", [])
-                    for msg in new_messages[len(messages):]:
-                        _log_agent_message(msg)
-                    messages = new_messages
-                remaining = _explore_coverage_gaps(messages, scrape)
-                if remaining:
-                    log_activity(
-                        "coverage recheck: phase(s) "
-                        f"{', '.join(remaining)} still uncovered — validate will flag",
-                        category="review",
-                    )
-            except GraphRecursionError:
-                log_activity(
-                    "coverage recheck hit its step limit — using best-effort evidence",
-                    category="review",
-                )
-            except Exception as exc:
-                log_activity(f"coverage recheck failed: {exc}", category="review")
-        else:
-            log_activity(
-                "coverage recheck: all required phases have evidence",
-                category="review",
-            )
+# Substrings of parse errors that mean the reply was cut off at the output
+# token limit; asking again with the same limit would fail the same way.
+_TRUNCATION_MARKERS = ("eof while parsing", "max_tokens", "max tokens", "truncat", "length limit")
 
-    elapsed = time.monotonic() - started
-    tool_calls = sum(
-        len(m.tool_calls) for m in messages
-        if isinstance(m, AIMessage) and m.tool_calls
-    )
-    log_activity(
-        f"explore agent finished in {elapsed:.1f}s ({tool_calls} tool calls)",
-        category="review",
-    )
-    notes = _summarize_explore_messages(
-        messages,
-        max_chars=config.review_explore_transcript_max_chars,
-        tool_output_max_chars=config.review_tool_output_max_chars,
-    )
-    if budget_exhausted:
-        notes = (
-            "WARNING: the explore agent ran out of its tool-step budget before "
-            "writing final notes; below is a partial transcript. Score phases "
-            "from the evidence present and use lower confidence where coverage "
-            "is missing.\n\n" + notes
-        )
-    log_activity(
-        f"explore transcript ~{estimate_tokens(notes):,} tokens (est.)",
-        category="review",
-    )
-    return {
-        **phase0_updates,
-        "explore_messages": messages,
-        "explore_notes": notes,
-    }
+
+def _is_retryable_finalize_error(exc: Exception) -> bool:
+    """Only malformed structured output is worth another try.
+
+    Auth, rate-limit and network errors are retried by the SDK client
+    (REVIEW_LLM_MAX_RETRIES); budget errors and truncated replies cannot
+    improve on a second attempt.
+    """
+    if isinstance(exc, ReviewBudgetExceeded):
+        return False
+    if not isinstance(exc, (ValidationError, OutputParserException, json.JSONDecodeError)):
+        return False
+    return not any(marker in str(exc).lower() for marker in _TRUNCATION_MARKERS)
+
+
+def _cacheable_system(system: str, config: ReviewConfig) -> str | list[dict]:
+    """Mark the fixed finalize system prompt (rubric) cacheable on Anthropic.
+
+    Deep Agents already caches the explore harness; the finalize call is a
+    plain model invoke, so the breakpoint is set here.
+    """
+    if config.llm_provider != "anthropic":
+        return system
+    return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
+
+def _invoke_finalize(
+    llm: Any, system: str | list[dict], human_content: str, *, callbacks: list | None, attempts: int = 2,
+) -> tuple[ReviewResult | None, Exception | None]:
+    """Call the structured finalize model; (review, None) or (None, error)."""
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            review = llm.invoke(
+                [SystemMessage(content=system), HumanMessage(content=human_content)],
+                config={"callbacks": callbacks} if callbacks else None,
+            )
+        except Exception as exc:
+            last_error = exc
+            log_activity(f"finalize attempt {attempt + 1} failed: {exc}", category="review")
+            if not _is_retryable_finalize_error(exc):
+                break
+            human_content += f"\n\nPrevious validation error (fix output): {str(exc)[:2000]}"
+            continue
+        if review is None:
+            # The model replied without the structured result (no tool call).
+            last_error = ValueError("model returned no structured ReviewResult")
+            log_activity(f"finalize attempt {attempt + 1} failed: {last_error}", category="review")
+            break
+        return review, None
+    return None, last_error
 
 
 def finalize_node(state: ReviewState) -> dict:
@@ -765,6 +751,7 @@ def finalize_node(state: ReviewState) -> dict:
     rubric = _load_rubric_excerpt(
         config.rubric_path,
         max_chars=config.review_rubric_max_chars,
+        config=config,
     )
     summary = state.get("submission_summary", {})
     quest = state.get("quest", "olympus")
@@ -782,10 +769,9 @@ def finalize_node(state: ReviewState) -> dict:
             config.review_phase0_log_max_chars,
             label="phase0 log",
         ),
-        "phase0_result": phase0_result,
         "phase_results_so_far": state.get("phase_results", {}),
         "findings_so_far": state.get("findings", []),
-        "explore_notes": state.get("explore_notes", ""),
+        "review_evidence": state.get("review_evidence", {}),
         "holistic_ai_check": build_holistic_check_prompt_section(scrape),
         "agent_runs": truncate_text(
             scrape.get("agent_runs", "not available"),
@@ -798,24 +784,33 @@ def finalize_node(state: ReviewState) -> dict:
             label="related submissions",
         ),
         "force_request_changes": state.get("force_request_changes", False),
-        "loc_analysis": state.get("loc_analysis", ""),
-        "loc_info": state.get("loc_info", {}),
-        "prompt_analysis": state.get("prompt_analysis", ""),
+        "loc_analysis": truncate_text(
+            state.get("loc_analysis", ""), config.review_scrape_panel_max_chars,
+            label="loc analysis",
+        ),
+        "prompt_analysis": truncate_text(
+            state.get("prompt_analysis", ""), config.review_scrape_panel_max_chars,
+            label="prompt analysis",
+        ),
         "max_prompt_words": config.max_prompt_words,
         "max_prompt_requirements": config.max_prompt_requirements,
         "olympus_min_loc": config.olympus_min_loc,
         "mars_min_loc": config.mars_min_loc,
         "mars_max_loc": config.mars_max_loc,
+        # Last: fit_finalize_payload trims it only after all other context.
+        "explore_notes": state.get("explore_notes", ""),
     }
-    human_content = truncate_text(
-        json.dumps(human_payload, indent=2),
-        config.review_finalize_payload_max_chars,
-        label="finalize payload",
-    )
+    try:
+        human_content = fit_finalize_payload(human_payload, config.review_finalize_payload_max_chars)
+    except ValueError as exc:
+        return {"review_result": _fallback_result(state, str(exc))}
 
     system = (
         "You are the Shipd autonomous review agent. Follow shipd-rubric.md exactly.\n"
         "Evaluate all rubric phases 0–6 and output structured ReviewResult fields.\n"
+        "Structured review_evidence contains validated source citations and phase reports. "
+        "Use these reports for scoring; do not invent findings or treat prose as coverage.\n"
+        "Do not emit an auto_review phase; a later stage fills it in.\n"
         f"--- rubric excerpt ---\n{rubric}"
     )
     log_activity(
@@ -823,7 +818,10 @@ def finalize_node(state: ReviewState) -> dict:
         category="review",
     )
 
-    llm = make_chat_model(config, "finalize", structured_output=ReviewResult)
+    try:
+        llm = make_chat_model(config, "finalize", structured_output=ReviewResult)
+    except Exception as exc:
+        return {"review_result": _fallback_result(state, f"Cannot initialize final scorer: {exc}")}
 
     log_activity(
         f"finalize: structuring review with {config.review_model} "
@@ -831,23 +829,11 @@ def finalize_node(state: ReviewState) -> dict:
         category="review",
     )
     started = time.monotonic()
-    last_error: Exception | None = None
-    review: ReviewResult | None = None
-    for attempt in range(2):
-        try:
-            review = llm.invoke(
-                [
-                    SystemMessage(content=system),
-                    HumanMessage(content=human_content),
-                ]
-            )
-            break
-        except Exception as exc:
-            last_error = exc
-            log_activity(
-                f"finalize attempt {attempt + 1} failed: {exc}", category="review"
-            )
-            human_content += f"\n\nPrevious validation error (fix output): {exc}"
+    review, last_error = _invoke_finalize(
+        llm, _cacheable_system(system, config), human_content,
+        callbacks=[state["review_budget"].callback(finalize=True)]
+        if state.get("review_budget") else None,
+    )
 
     if review is not None:
         log_activity(
@@ -980,6 +966,26 @@ def finalize_node(state: ReviewState) -> dict:
             *[Finding(**f) for f in phase1_findings],
         ]
 
+    for phase_key in ("2", "3", "6"):
+        deterministic = state.get("phase_results", {}).get(phase_key)
+        if not deterministic or deterministic.get("status") != "FAIL":
+            continue
+        merged_phases = dict(loc_updates.get("phase_results", review.phase_results))
+        merged_phases[phase_key] = PhaseResult(**deterministic)
+        loc_updates["phase_results"] = merged_phases
+        extra = [
+            f for f in state.get("findings", [])
+            if isinstance(f, dict)
+            and f.get("phase") == phase_key
+            and (phase_key, f.get("finding", "")) not in existing_finding_keys
+        ]
+        if extra:
+            base_findings = loc_updates.get("findings", review.findings)
+            loc_updates["findings"] = [
+                *base_findings,
+                *[Finding(**f) for f in extra],
+            ]
+
     if loc_updates:
         review = review.model_copy(update=loc_updates)
 
@@ -1033,6 +1039,7 @@ def validate_node(state: ReviewState) -> dict:
     except Exception as exc:
         return {"review_result": _fallback_result(state, f"Invalid review result: {exc}")}
 
+    review = _apply_evidence_reports(review, state)
     review = _apply_rubric_guards(review, state)
 
     config: ReviewConfig = state["config"]
@@ -1062,9 +1069,9 @@ def validate_node(state: ReviewState) -> dict:
     result_dict = review.to_submit_dict()
     if raw.get("review_complete") is False:
         error = str(raw.get("review_error", "")).strip() or review_failure_reason(raw)
-        return {
-            "review_result": mark_review_incomplete(result_dict, error=error),
-        }
+        return {"review_result": _with_review_audit(
+            mark_review_incomplete(result_dict, error=error), state,
+        )}
 
     # Coverage gaps: a phase whose data exists must not come back SKIP. Phases
     # 1-3 (problem, harness, tests) and 4 (solution/LOC) are always evaluable
@@ -1077,11 +1084,11 @@ def validate_node(state: ReviewState) -> dict:
     if _platform_data_available(scrape):
         evaluable.add("6")
     phase_status = result_dict.get("phase_results", {})
-    gap_phases = [
+    gap_phases = sorted(set(state.get("evidence_gaps", [])) | {
         key
         for key in sorted(evaluable)
         if phase_status.get(key, {}).get("status") == "SKIP"
-    ]
+    })
     if gap_phases:
         review = _flag_coverage_gaps(review, gap_phases)
         result_dict = review.to_submit_dict()
@@ -1091,7 +1098,65 @@ def validate_node(state: ReviewState) -> dict:
             category="review",
         )
 
-    return {"review_result": mark_review_complete(result_dict)}
+    return {"review_result": _with_review_audit(mark_review_complete(result_dict), state)}
+
+
+def _with_review_audit(result: dict, state: ReviewState) -> dict:
+    if "review_evidence" in state:
+        result["review_evidence"] = state["review_evidence"]
+    if state.get("review_budget") is not None:
+        result["review_usage"] = state["review_budget"].snapshot()
+    repo = state.get("repo_path")
+    if repo:
+        from pathlib import Path
+
+        from review.staleness import content_fingerprint, staleness_note
+
+        config = state.get("config")
+        lineup = getattr(config, "expected_agent_models", None)
+        fingerprint = content_fingerprint(Path(repo), agent_lineup=lineup)
+        result["submission_fingerprint"] = fingerprint
+        note = staleness_note(Path(repo), fingerprint)
+        if note:
+            internal = str(result.get("internal_notes") or "").strip()
+            result["internal_notes"] = f"{internal}\n{note}".strip() if internal else note
+    return result
+
+
+def _apply_evidence_reports(review: ReviewResult, state: ReviewState) -> ReviewResult:
+    """Scorer assigns bands; recorded evidence and mechanical checks own facts."""
+    if "review_evidence" not in state:
+        return review
+    reports = state["review_evidence"].get("phases", {})
+    phases = dict(review.phase_results)
+    findings = [Finding.model_validate(f) for f in state.get("findings", [])]
+    for phase in map(str, range(1, 7)):
+        report = reports.get(phase)
+        phases[phase] = PhaseResult(
+            status=report["status"] if report else "SKIP",
+            summary=report["summary"] if report else "No verified phase evidence report recorded.",
+        )
+        for finding in report.get("findings", []) if report else []:
+            evidence = "\n".join(
+                f"{c['path']}" + (f":{c['start_line']}-{c['end_line']}" if c['start_line'] else "")
+                + f" [{c['source_id']}]: {c['excerpt']}" for c in finding["citations"]
+            )
+            findings.append(Finding(
+                phase=phase, severity=finding["severity"], finding=finding["finding"],
+                evidence=evidence, suggested_fix=finding.get("suggested_fix", ""),
+            ))
+    for phase, deterministic in state.get("phase_results", {}).items():
+        status = deterministic.get("status") if isinstance(deterministic, dict) else None
+        if phase in {"0", "auto_review"} or status == "FAIL" or (phase == "5" and status == "SKIP"):
+            phases[phase] = PhaseResult.model_validate(deterministic)
+    unique: dict[tuple[str, str], Finding] = {}
+    severity_rank = {"BLOCKER": 4, "MAJOR": 3, "MINOR": 2, "QUESTION": 1}
+    for finding in findings:
+        key = (finding.phase, finding.finding)
+        previous = unique.get(key)
+        if previous is None or severity_rank[finding.severity] > severity_rank[previous.severity]:
+            unique[key] = finding
+    return review.model_copy(update={"phase_results": phases, "findings": list(unique.values())})
 
 
 # Band ← governing rubric phase(s): a FAIL there caps the band score.
@@ -1246,106 +1311,73 @@ def _fallback_result(state: ReviewState, reason: str) -> dict:
     )
     if quest == "olympus":
         result = result.model_copy(update={"repo_eligible": None, "solvability_ok": None})
-    return mark_review_incomplete(result.to_submit_dict(), error=reason)
+    return _with_review_audit(mark_review_incomplete(result.to_submit_dict(), error=reason), state)
 
 
-def _log_agent_message(msg: BaseMessage) -> None:
-    """Live-log a single explore agent message (tool call, result, or note)."""
-    if isinstance(msg, AIMessage):
-        for tc in msg.tool_calls or []:
-            try:
-                args = json.dumps(tc.get("args", {}), default=str)
-            except (TypeError, ValueError):
-                args = str(tc.get("args", ""))
-            if len(args) > 200:
-                args = args[:200] + "…"
-            log_activity(f"→ {tc['name']}({args})", category="review")
-        if not msg.tool_calls:
-            text = msg.content if isinstance(msg.content, str) else str(msg.content)
-            preview = " ".join(text.split())[:180]
-            log_activity(
-                f"agent notes ({len(text)} chars): {preview}…"
-                if len(text) > 180
-                else f"agent notes: {preview}",
-                category="review",
-            )
-    elif isinstance(msg, ToolMessage):
-        content = msg.content if isinstance(msg.content, str) else str(msg.content)
-        preview = " ".join(content.split())[:160]
-        suffix = "…" if len(content) > 160 else ""
-        log_activity(
-            f"← {msg.name or 'tool'} ({len(content)} chars): {preview}{suffix}",
-            category="review",
+def auto_review_node(state: ReviewState) -> dict:
+    """Last stage: predict Auto Review from the submission as a whole."""
+    from pathlib import Path
+
+    from review.auto_review import PHASE_KEY, run_auto_review
+    from review.llm import role_model
+
+    raw = state.get("review_result")
+    config = state.get("config")
+    if not raw or config is None or config.review_dry_run:
+        return {}
+    if not getattr(config, "review_auto_review", True):
+        return {}
+    # A provider failure leaves the review incomplete. Do not replace that
+    # result with a prediction. Phase failures still reach this node, because
+    # finalize marks those reviews complete.
+    if raw.get("review_complete") is False:
+        return {}
+
+    scrape = state.get("scrape_context") or {}
+    log_activity(
+        f"auto review: predicting with {role_model(config, 'auto_review')}",
+        category="review",
+    )
+    phase, findings = run_auto_review(
+        config=config,
+        repo_path=Path(state["repo_path"]),
+        draft=raw,
+        quest=state.get("quest", "olympus"),
+        prompt_analysis=str(state.get("prompt_analysis") or ""),
+        agent_runs=str(scrape.get("agent_runs") or ""),
+        platform_panel=str(scrape.get("auto_review_panel") or ""),
+        budget=state.get("review_budget"),
+    )
+    log_activity(f"auto review: {phase.status}", category="review")
+
+    review = ReviewResult.model_validate(raw)
+    phases = dict(review.phase_results)
+    phases[PHASE_KEY] = phase
+    merged = list(review.findings)
+    seen = {(item.phase, item.finding) for item in merged}
+    for finding in findings:
+        if (finding.phase, finding.finding) not in seen:
+            merged.append(finding)
+    updates: dict[str, Any] = {"phase_results": phases, "findings": merged}
+    if phase.status == "FAIL":
+        feedback = review.contributor_feedback.strip()
+        line = (
+            "Predicted Auto Review issues are listed as \"Auto Review prediction\" "
+            "findings. They are a prediction, not Shipd's Auto Review verdict."
         )
-
-
-def _summarize_explore_messages(
-    messages: list[BaseMessage],
-    *,
-    max_chars: int = 8_000,
-    tool_output_max_chars: int = 600,
-) -> str:
-    """Condense the explore transcript for the finalize step.
-
-    Human prompts are dropped (phase0 log, rubric, and scrape context are
-    passed to finalize separately) and tool outputs are truncated so the
-    finalize call stays small and fast. The agent's final phase-by-phase
-    summary is preserved verbatim — it is emitted last, so a naive
-    whole-transcript truncation would drop exactly the conclusions finalize
-    needs and phases would read back as SKIP.
-    """
-    # Locate the final assistant summary (last AIMessage without tool calls).
-    final_idx: int | None = None
-    for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
-        if isinstance(msg, AIMessage) and not msg.tool_calls:
-            text = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if text.strip():
-                final_idx = i
-                break
-
-    final_summary = ""
-    if final_idx is not None:
-        fmsg = messages[final_idx]
-        final_summary = (
-            fmsg.content if isinstance(fmsg.content, str) else str(fmsg.content)
-        ).strip()
-
-    parts: list[str] = []
-    for i, msg in enumerate(messages):
-        if i == final_idx or isinstance(msg, HumanMessage):
-            continue
-        if isinstance(msg, AIMessage):
-            text = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if msg.tool_calls:
-                tools = ", ".join(tc["name"] for tc in msg.tool_calls)
-                parts.append(f"Assistant [tools: {tools}]: {text}")
-            else:
-                parts.append(f"Assistant: {text}")
-        elif isinstance(msg, ToolMessage):
-            content = msg.content if isinstance(msg.content, str) else str(msg.content)
-            if len(content) > tool_output_max_chars:
-                content = content[:tool_output_max_chars] + "… [tool output truncated]"
-            parts.append(f"Tool[{msg.name or 'tool'}]: {content}")
-        else:
-            parts.append(str(msg.content))
-
-    prefix = "\n".join(parts)
-
-    if not final_summary:
-        if len(prefix) > max_chars:
-            return prefix[:max_chars] + "\n… [explore transcript truncated]"
-        return prefix
-
-    summary_block = "## Final phase summary (verbatim)\n" + final_summary
-    # If the summary alone fills the budget, keep it (head+tail) over the chatter.
-    if len(summary_block) >= max_chars:
-        return truncate_text(summary_block, max_chars, label="final summary")
-
-    prefix_budget = max_chars - len(summary_block) - 2
-    if len(prefix) > prefix_budget:
-        prefix = prefix[:prefix_budget] + "\n… [earlier explore steps truncated]"
-    return f"{prefix}\n\n{summary_block}" if prefix else summary_block
+        if line not in feedback:
+            updates["contributor_feedback"] = f"{feedback}\n{line}".strip()
+    review = review.model_copy(update=updates)
+    # This stage runs after scoring, so its findings have no earlier ledger
+    # report. Keep them in authoritative state for validate's reconciliation.
+    return {
+        "review_result": {**raw, **review.to_submit_dict()},
+        "phase_results": {**state.get("phase_results", {}), PHASE_KEY: phase.model_dump()},
+        "findings": [
+            *[f for f in state.get("findings", []) if f.get("phase") != PHASE_KEY],
+            *[f.model_dump() for f in findings],
+        ],
+    }
 
 
 def build_review_graph():
@@ -1353,12 +1385,14 @@ def build_review_graph():
     graph.add_node("scrape", scrape_node)
     graph.add_node("unified_review", unified_review_node)
     graph.add_node("finalize", finalize_node)
+    graph.add_node("auto_review", auto_review_node)
     graph.add_node("validate", validate_node)
 
     graph.add_edge(START, "scrape")
     graph.add_edge("scrape", "unified_review")
     graph.add_edge("unified_review", "finalize")
-    graph.add_edge("finalize", "validate")
+    graph.add_edge("finalize", "auto_review")
+    graph.add_edge("auto_review", "validate")
     graph.add_edge("validate", END)
     return graph.compile()
 

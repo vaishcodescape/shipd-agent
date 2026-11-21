@@ -21,8 +21,6 @@ from dotenv import load_dotenv
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from browser.session import (
-    create_browser_context,
-    launch_lightweight_browser,
     managed_browser,
 )
 
@@ -36,6 +34,7 @@ OTP_POLL_INTERVAL_SEC = 1.5
 OTP_TIMEOUT_SEC = 120
 DEFAULT_IMAP_HOST = "imap.gmail.com"
 DEFAULT_IMAP_PORT = 993
+IMAP_TIMEOUT_SEC = 30
 DEFAULT_OTP_SENDER = "notifications@shipd.ai"
 DEFAULT_NAV_TIMEOUT_MS = 30_000
 
@@ -70,16 +69,6 @@ def load_auth_config() -> AuthConfig:
         imap_port=int(os.getenv("IMAP_PORT", str(DEFAULT_IMAP_PORT))),
         otp_sender=os.getenv("OTP_SENDER", DEFAULT_OTP_SENDER).strip() or DEFAULT_OTP_SENDER,
     )
-
-
-def launch_browser(playwright, *, headless: bool = True):
-    """Launch Chromium headless by default (no visible browser window)."""
-    return launch_lightweight_browser(playwright, headless=headless)
-
-
-def new_context(browser, *, auth_state_path: Path):
-    """Create a browser context, restoring the saved session if one exists."""
-    return create_browser_context(browser, auth_state_path=auth_state_path)
 
 
 def goto_page(
@@ -261,7 +250,7 @@ def _try_fetch_otp(
     # Allow a few seconds of clock skew between mail server and local time.
     min_received_epoch = since_epoch - 5
 
-    with imaplib.IMAP4_SSL(imap_host, imap_port) as client:
+    with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=IMAP_TIMEOUT_SEC) as client:
         client.login(mailbox_email, password)
         client.select("INBOX")
 
@@ -317,10 +306,10 @@ def fetch_otp_from_imap(
             )
             if otp:
                 return otp
-        except imaplib.IMAP4.error as exc:
+        except (imaplib.IMAP4.error, OSError) as exc:
             # Auth/connection failures won't fix themselves on retry — fail fast.
             raise RuntimeError(
-                "IMAP authentication failed. For Gmail, use an app password in "
+                "IMAP login or connection failed. For Gmail, use an app password in "
                 "AUTH_PASSWORD and ensure IMAP is enabled."
             ) from exc
 

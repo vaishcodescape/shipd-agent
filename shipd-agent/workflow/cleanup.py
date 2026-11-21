@@ -49,7 +49,8 @@ def cleanup_after_review_enabled() -> bool:
     }
 
 
-def _docker_ids(args: list[str]) -> set[str]:
+def _query_docker_ids(args: list[str]) -> set[str] | None:
+    """Docker IDs from a listing command, or None when docker could not answer."""
     try:
         result = subprocess.run(
             ["docker", *args],
@@ -59,18 +60,30 @@ def _docker_ids(args: list[str]) -> set[str]:
             timeout=60,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        return set()
+        return None
     if result.returncode != 0:
-        return set()
+        return None
     lines = result.stdout.splitlines()
     return {line.strip() for line in lines if line.strip()}
 
 
-def snapshot_docker_state() -> DockerSnapshot:
-    """Capture Docker image and container IDs before Quick Setup runs."""
+def _docker_ids(args: list[str]) -> set[str]:
+    return _query_docker_ids(args) or set()
+
+
+def snapshot_docker_state() -> DockerSnapshot | None:
+    """Capture Docker image and container IDs before Quick Setup runs.
+
+    Returns None when docker cannot be queried: an empty snapshot would make
+    cleanup treat every existing container and image as review leftovers.
+    """
+    image_ids = _query_docker_ids(["images", "-q"])
+    container_ids = _query_docker_ids(["ps", "-aq"])
+    if image_ids is None or container_ids is None:
+        return None
     return DockerSnapshot(
-        image_ids=frozenset(_docker_ids(["images", "-q"])),
-        container_ids=frozenset(_docker_ids(["ps", "-aq"])),
+        image_ids=frozenset(image_ids),
+        container_ids=frozenset(container_ids),
     )
 
 

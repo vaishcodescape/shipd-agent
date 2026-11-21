@@ -25,17 +25,30 @@ from dotenv import load_dotenv
 
 from auth import REPO_ROOT
 from review import credentials
-from review.config import ReviewConfig, get_review_config, resolve_review_models
-from review.llm import llm_config_error, missing_api_key_message
+from review.config import (
+    ReviewConfig,
+    expected_agent_models_from_env,
+    get_review_config,
+    resolve_auto_review_model,
+    resolve_review_models,
+)
+from review.llm import llm_config_error, missing_api_key_message, role_model
 from review.llm_providers import (
     PROVIDERS,
     ProviderSpec,
     get_provider,
     normalize_provider_name,
 )
+from review.rubric_defaults import AGENT_TYPES
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
 _URL_RE = re.compile(r"^https?://\S+$")
+# Agent line-up entries are free-text labels ("Opus 5.5 (xhigh)"), not API IDs.
+_AGENT_LABEL_RE = re.compile(r"^[^\x00-\x1f#\"'\\=]{1,100}$")
+
+# `onboard` exit status when it saved new provider/model settings to the env
+# file: the caller (scripts/shipd.sh) reloads that file before continuing.
+ONBOARD_SAVED_SETTINGS = 3
 
 # `onboard` exit status when it saved new provider/model settings to the env
 # file: the caller (scripts/shipd.sh) reloads that file before continuing.
@@ -124,6 +137,61 @@ def _choose_base_url(spec: ProviderSpec, current: str) -> str:
         if _URL_RE.match(answer):
             return answer.rstrip("/")
         print("  Enter an http(s) URL.")
+
+
+def _configure_auto_review(
+    spec: ProviderSpec, finalize: str, *, same_provider: bool
+) -> tuple[dict[str, str], list[str]]:
+    """Ask whether to run Auto Review and which model; return (settings, remove)."""
+    settings: dict[str, str] = {}
+    remove: list[str] = []
+    enabled_now = os.getenv("REVIEW_AUTO_REVIEW", "1").strip().lower() in {"1", "true", "yes", "on"}
+    print(
+        "\nAuto Review prediction: the last stage rereads the whole submission and "
+        "predicts Shipd Auto Review findings. A concrete MAJOR blocks approve."
+    )
+    enabled = _confirm("Run the Auto Review prediction?", default=enabled_now)
+    settings["REVIEW_AUTO_REVIEW"] = "1" if enabled else "0"
+    if not enabled:
+        if not same_provider:
+            remove.append("REVIEW_AUTO_REVIEW_MODEL")
+        return settings, remove
+    current = resolve_auto_review_model(spec, finalize) if same_provider else finalize
+    print(f"Press Enter on the finalize model ({finalize}) to keep them in step.")
+    model = _choose_model(spec, "auto review", current)
+    if model == finalize:
+        remove.append("REVIEW_AUTO_REVIEW_MODEL")
+    else:
+        settings["REVIEW_AUTO_REVIEW_MODEL"] = model
+    return settings, remove
+
+
+def _configure_agent_models() -> tuple[dict[str, str], list[str]]:
+    """Optionally edit the expected Vega/Orion/Nova labels; return (settings, remove)."""
+    settings: dict[str, str] = {}
+    remove: list[str] = []
+    current = expected_agent_models_from_env()
+    base = expected_agent_models_from_env(per_agent=False)
+    print(
+        "\nExpected agent models. Shipd does not publish these; they are labels "
+        "recorded with the review and never decide a pass or fail:"
+    )
+    for agent in AGENT_TYPES:
+        print(f"  {agent}: {current.get(agent) or '(not set)'}")
+    if not _confirm("Change them?", default=False):
+        return settings, remove
+    for agent in AGENT_TYPES:
+        env_name = f"REVIEW_{agent.upper()}_MODEL"
+        while True:
+            answer = _ask(f"{agent} model", current.get(agent, ""))
+            if _AGENT_LABEL_RE.match(answer):
+                break
+            print("  Enter a short label (no quotes, #, =, or backslashes).")
+        if answer == base.get(agent):
+            remove.append(env_name)
+        else:
+            settings[env_name] = answer
+    return settings, remove
 
 
 def _prompt_and_store_key(spec: ProviderSpec) -> bool:
@@ -293,6 +361,16 @@ def _summary_lines(config: ReviewConfig) -> list[str]:
         f"LLM explore model: {config.review_explore_model or '(not set)'}",
         f"LLM finalize model: {config.review_model or '(not set)'}",
     ]
+    if getattr(config, "review_auto_review", True):
+        lines.append(f"Auto Review prediction: on, model {role_model(config, 'auto_review') or '(not set)'}")
+    else:
+        lines.append("Auto Review prediction: off (REVIEW_AUTO_REVIEW=0)")
+    lineup = getattr(config, "expected_agent_models", None) or {}
+    if lineup:
+        lines.append(
+            "Expected agent models (unverified): "
+            + ", ".join(f"{agent}={model}" for agent, model in lineup.items())
+        )
     base_url = config.llm_base_url or spec.base_url
     if base_url:
         lines.append(f"LLM base URL: {base_url}")
@@ -360,7 +438,13 @@ def cmd_ensure_key(args: argparse.Namespace) -> int:
         return 1
     print(
         f"LLM: {spec.label} — explore={config.review_explore_model}, "
-        f"finalize={config.review_model}, key via {config.llm_api_key_source}"
+        f"finalize={config.review_model}, "
+        + (
+            f"auto_review={role_model(config, 'auto_review')}, "
+            if config.review_auto_review
+            else "auto_review=off, "
+        )
+        + f"key via {config.llm_api_key_source}"
     )
     return 0
 

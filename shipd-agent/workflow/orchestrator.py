@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
 import time
+import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from auth import (
     AUTH_STATE_PATH,
@@ -38,6 +36,7 @@ except (ImportError, AttributeError):
 from review.activity import set_activity_log_file
 from review.config import get_review_config
 from review.review_bundles import save_review_bundle
+from review.page_guard import CompletedReviewError
 from review.result import is_review_complete, review_failure_reason
 from workflow.review import (
     clone_submission_locally,
@@ -170,6 +169,7 @@ def run_workflow(
     submit: bool = False,
     cleanup: bool | None = None,
     clock_out_on_exit: bool = False,
+    watch: bool = False,
     log_file: Path | None = None,
 ) -> Path | None:
     """Sign in if needed, clock in, reserve/continue, clone, and optionally review."""
@@ -216,183 +216,198 @@ def run_workflow(
             page = session.page
             context = session.context
 
-            with phases.step("auth"):
-                ensure_signed_in(
-                    page,
-                    time_logs_url(quest),
-                    config,
-                    headed=not headless,
-                )
-                context.storage_state(path=str(auth_state_path))
-
-            with phases.step("clock_in"):
-                wait_for_time_logs(page)
-                clock_in(page, quest)
-                return_to_reviews(page)
-
-            with phases.step("reserve"):
-                reserve_and_open_review(page)
-
-            review_url = page.url
-            if clone:
-                if do_cleanup:
-                    docker_state_before = snapshot_docker_state()
-                with phases.step("clone"):
-                    setup_script = extract_setup_script(page)
-                    cloned_path = clone_submission_locally(
-                        setup_script,
-                        clone_dir=clone_dir or (REPO_ROOT / "submissions"),
+            try:
+                with phases.step("auth"):
+                    ensure_signed_in(
+                        page,
+                        time_logs_url(quest),
+                        config,
+                        headed=not headless,
                     )
-                    log_message(
-                        f"Cloned submission to {cloned_path}.",
-                        log_file=log_file,
-                    )
-            else:
-                phases.skip("clone", "no-clone")
-                log_message(f"Review ready at {review_url}.", log_file=log_file)
+                    context.storage_state(path=str(auth_state_path))
 
-            if review:
-                review_attempted = True
-                try:
-                    if cloned_path is None:
-                        phases.skip("review", "no-clone")
-                        phases.skip("submit", "no-clone" if submit else "not-requested")
-                    elif run_review_agent is None:
-                        raise RuntimeError(
-                            "Autonomous review requires review.agent with "
-                            "run_review_agent(). Implement shipd-agent/review/agent.py "
-                            "or run without --review."
+                with phases.step("clock_in"):
+                    wait_for_time_logs(page)
+                    clock_in(page, quest)
+                    return_to_reviews(page)
+
+                with phases.step("reserve"):
+                    reserve_and_open_review(page)
+
+                review_url = page.url
+                if clone:
+                    if do_cleanup:
+                        docker_state_before = snapshot_docker_state()
+                    with phases.step("clone"):
+                        setup_script = extract_setup_script(page)
+                        cloned_path = clone_submission_locally(
+                            setup_script,
+                            clone_dir=clone_dir or (REPO_ROOT / "submissions"),
                         )
-                    else:
-                        review_result: dict | None = None
-                        review_error: str | None = None
-                        try:
-                            log_message(
-                                "Running autonomous review agent.",
-                                log_file=log_file,
-                            )
-                            phases.start("review")
-                            review_result = run_review_agent(
-                                repo_path=cloned_path,
-                                quest=quest,
-                                review_url=review_url,
-                                page=page,
-                            )
-                        except Exception as exc:
-                            review_error = str(exc)
-                            phases.fail("review", review_error)
-                            session_stats.record_failure()
-                            log_message(
-                                f"WARNING: Review agent failed: {review_error}",
-                                log_file=log_file,
+                        log_message(
+                            f"Cloned submission to {cloned_path}.",
+                            log_file=log_file,
+                        )
+                else:
+                    phases.skip("clone", "no-clone")
+                    log_message(f"Review ready at {review_url}.", log_file=log_file)
+
+                if review:
+                    review_attempted = True
+                    try:
+                        if cloned_path is None:
+                            phases.skip("review", "no-clone")
+                            phases.skip("submit", "no-clone" if submit else "not-requested")
+                        elif run_review_agent is None:
+                            raise RuntimeError(
+                                "Autonomous review requires review.agent with "
+                                "run_review_agent(). Implement shipd-agent/review/agent.py "
+                                "or run without --review."
                             )
                         else:
-                            if not review_result or not review_result.get("decision"):
-                                review_error = (
-                                    "run_review_agent() returned no decision "
-                                    "(check review/agent.py or use --no-review)."
-                                )
-                                phases.fail("review", review_error)
-                                session_stats.record_failure()
+                            review_result: dict | None = None
+                            review_error: str | None = None
+                            try:
                                 log_message(
-                                    f"WARNING: {review_error}",
+                                    "Running autonomous review agent.",
                                     log_file=log_file,
                                 )
-                            elif not is_review_complete(review_result):
-                                review_error = review_failure_reason(review_result)
+                                phases.start("review")
+                                review_result = run_review_agent(
+                                    repo_path=cloned_path,
+                                    quest=quest,
+                                    review_url=review_url,
+                                    page=page,
+                                )
+                            except Exception as exc:
+                                review_error = str(exc)
                                 phases.fail("review", review_error)
                                 session_stats.record_failure()
                                 log_message(
-                                    f"WARNING: Review agent did not finish rubric "
-                                    f"phases: {review_error}",
+                                    f"WARNING: Review agent failed: {review_error}",
                                     log_file=log_file,
                                 )
                             else:
-                                phases.done("review")
-                                log_message(
-                                    f"Review decision: {review_result.get('decision')} — "
-                                    f"{review_result.get('recommendation_summary', '')}",
-                                    log_file=log_file,
-                                )
-                                session_stats.record_decision(
-                                    review_result["decision"],
-                                    repo_path=cloned_path,
-                                    review_url=review_url,
-                                    quest=quest,
-                                )
-                                bundle_path = save_review_bundle(
-                                    review_result,
-                                    review_url=review_url,
-                                    quest=quest,
-                                    repo_path=cloned_path,
-                                )
-                                log_message(
-                                    f"Saved review bundle to {bundle_path}.",
-                                    log_file=log_file,
-                                )
-
-                        if (
-                            submit
-                            and review_result
-                            and is_review_complete(review_result)
-                        ):
-                            from workflow.submit import submit_review
-
-                            with phases.step("submit"):
-                                log_message(
-                                    "Submitting review on Shipd.",
-                                    log_file=log_file,
-                                )
-                                if review_url not in page.url:
-                                    goto_page(page, review_url)
-                                confirmed = submit_review(
-                                    page,
-                                    review_result,
-                                    quest=quest,
-                                    log=lambda m: log_message(m, log_file=log_file),
-                                    review_url=review_url,
-                                )
-                                if not confirmed:
+                                if not review_result or not review_result.get("decision"):
+                                    review_error = (
+                                        "run_review_agent() returned no decision "
+                                        "(check review/agent.py or use --no-review)."
+                                    )
+                                    phases.fail("review", review_error)
+                                    session_stats.record_failure()
                                     log_message(
-                                        "WARNING: Submission not confirmed — "
-                                        "verify manually on Shipd.",
+                                        f"WARNING: {review_error}",
                                         log_file=log_file,
                                     )
-                        elif submit:
-                            phases.skip("submit", "review-failed")
-                        else:
-                            phases.skip("submit", "not-requested")
+                                elif not is_review_complete(review_result):
+                                    review_error = review_failure_reason(review_result)
+                                    phases.fail("review", review_error)
+                                    session_stats.record_failure()
+                                    log_message(
+                                        f"WARNING: Review agent did not finish rubric "
+                                        f"phases: {review_error}",
+                                        log_file=log_file,
+                                    )
+                                else:
+                                    phases.done("review")
+                                    log_message(
+                                        f"Review decision: {review_result.get('decision')} — "
+                                        f"{review_result.get('recommendation_summary', '')}",
+                                        log_file=log_file,
+                                    )
+                                    session_stats.record_decision(
+                                        review_result["decision"],
+                                        repo_path=cloned_path,
+                                        review_url=review_url,
+                                        quest=quest,
+                                    )
+                                    bundle_path = save_review_bundle(
+                                        review_result,
+                                        review_url=review_url,
+                                        quest=quest,
+                                        repo_path=cloned_path,
+                                    )
+                                    log_message(
+                                        f"Saved review bundle to {bundle_path}.",
+                                        log_file=log_file,
+                                    )
 
-                        if review_error and review_attempted:
-                            raise ReviewAgentError(review_error)
-                finally:
-                    if do_cleanup:
-                        with phases.step("cleanup"):
-                            cleanup_submission_artifacts(
-                                cloned_path,
-                                docker_state_before=docker_state_before,
-                                log=lambda message: log_message(
-                                    message, log_file=log_file
-                                ),
-                            )
-                        cloned_path = None
-            else:
-                phases.skip("review", "no-review")
-                phases.skip("submit", "no-review")
+                            if (
+                                submit
+                                and review_result
+                                and is_review_complete(review_result)
+                            ):
+                                from workflow.submit import submit_review
 
-            if clock_out_on_exit:
-                _clock_out_in_session(
-                    page,
-                    quest=quest,
-                    phases=phases,
-                    log_file=log_file,
-                    context=context,
-                    auth_state_path=auth_state_path,
-                )
-            else:
+                                with phases.step("submit"):
+                                    log_message(
+                                        "Submitting review on Shipd.",
+                                        log_file=log_file,
+                                    )
+                                    if review_url not in page.url:
+                                        goto_page(page, review_url)
+                                    confirmed = submit_review(
+                                        page,
+                                        review_result,
+                                        quest=quest,
+                                        log=lambda m: log_message(m, log_file=log_file),
+                                        review_url=review_url,
+                                    )
+                                    if not confirmed:
+                                        log_message(
+                                            "WARNING: Submission not confirmed — "
+                                            "verify manually on Shipd.",
+                                            log_file=log_file,
+                                        )
+                            elif submit:
+                                phases.skip("submit", "review-failed")
+                            else:
+                                phases.skip("submit", "not-requested")
+
+                            if review_error and review_attempted:
+                                raise ReviewAgentError(review_error)
+                    finally:
+                        if do_cleanup:
+                            # A cleanup error must not replace the review error.
+                            try:
+                                with phases.step("cleanup"):
+                                    cleanup_submission_artifacts(
+                                        cloned_path,
+                                        docker_state_before=docker_state_before,
+                                        log=lambda message: log_message(
+                                            message, log_file=log_file
+                                        ),
+                                    )
+                                cloned_path = None
+                            except Exception as exc:
+                                log_message(
+                                    f"WARNING: Cleanup failed: {exc}",
+                                    log_file=log_file,
+                                )
+                else:
+                    phases.skip("review", "no-review")
+                    phases.skip("submit", "no-review")
+
+            finally:
+                if clock_out_on_exit:
+                    try:
+                        _clock_out_in_session(
+                            page,
+                            quest=quest,
+                            phases=phases,
+                            log_file=log_file,
+                            context=context,
+                            auth_state_path=auth_state_path,
+                        )
+                    except Exception as exc:
+                        log_message(
+                            f"WARNING: Clock out failed: {exc}", log_file=log_file
+                        )
+
+            if not clock_out_on_exit:
                 context.storage_state(path=str(auth_state_path))
 
-            if not headless:
+            if not headless and not watch and sys.stdin.isatty():
                 print("Press Enter to close the browser...")
                 input()
 
@@ -541,7 +556,7 @@ def run_clock_out(
                     log_file=log_file,
                 )
                 log_phase("clock_out", "skip:not-clocked-in", log_file=log_file)
-    except (PlaywrightTimeoutError, RuntimeError, ValueError) as exc:
+    except Exception as exc:
         log_message(f"WARNING: Clock out failed: {exc}", log_file=log_file)
         log_phase("clock_out", f"fail:{exc}", log_file=log_file)
 
@@ -583,6 +598,8 @@ def run_watch_loop(
     watcher.install()
     exit_code = 0
     batch_complete = False
+    unbounded_runs = 0
+    last_cooldown_at = int(batch.get("last_cooldown_at", 0)) if batch else 0
 
     log_message(
         f"Watch mode started (interval={interval_sec}s, max_runs={max_runs or '∞'}).",
@@ -592,13 +609,18 @@ def run_watch_loop(
 
     try:
         while not watcher.requested:
-            batch = watch_batch.get_active_batch()
-            if batch is None:
-                batch_complete = True
-                break
-
-            runs = watch_batch.next_run_number(batch)
-            max_display = int(batch["max_runs"])
+            if max_runs is None:
+                # No --max-runs: run until stopped, without batch state.
+                unbounded_runs += 1
+                runs = unbounded_runs
+                max_display = 0
+            else:
+                batch = watch_batch.get_active_batch()
+                if batch is None:
+                    batch_complete = True
+                    break
+                runs = watch_batch.next_run_number(batch)
+                max_display = int(batch["max_runs"])
             log_message(
                 f"SHIPD:REVIEW:{runs}:{max_display}:start",
                 log_file=log_file,
@@ -617,6 +639,7 @@ def run_watch_loop(
                     submit=submit,
                     cleanup=cleanup,
                     clock_out_on_exit=False,
+                    watch=True,
                     log_file=log_file,
                 )
                 log_message(f"Run {runs} finished.", log_file=log_file)
@@ -624,29 +647,31 @@ def run_watch_loop(
                     f"SHIPD:REVIEW:{runs}:{max_display}:done",
                     log_file=log_file,
                 )
-            except (
-                PlaywrightTimeoutError,
-                RuntimeError,
-                ValueError,
-                subprocess.CalledProcessError,
-            ) as exc:
+            except Exception as exc:
                 exit_code = 1
                 run_status = "fail"
                 if not isinstance(exc, ReviewAgentError):
                     session_stats.record_failure()
                 log_message(f"Run {runs} failed: {exc}", log_file=log_file)
+                log_message(traceback.format_exc(), log_file=log_file)
                 log_message(
                     f"SHIPD:REVIEW:{runs}:{max_display}:fail",
                     log_file=log_file,
                 )
+                if isinstance(exc, CompletedReviewError):
+                    # A stale reservation will reopen the same completed page.
+                    # Leave the batch resumable instead of repeatedly retrying.
+                    log_message("Batch stopped: completed submission requires attention.", log_file=log_file)
+                    break
 
-            failed_url = _load_failed_review_url() if run_status == "fail" else ""
-            finished = watch_batch.record_run_complete(
-                run_status,
-                review_url=failed_url,
-            )
-            if finished is not None and watch_batch.is_batch_complete(finished):
-                batch_complete = True
+            if max_runs is not None:
+                failed_url = _load_failed_review_url() if run_status == "fail" else ""
+                finished = watch_batch.record_run_complete(
+                    run_status,
+                    review_url=failed_url,
+                )
+                if finished is not None and watch_batch.is_batch_complete(finished):
+                    batch_complete = True
 
             log_phase("stats", "start", log_file=log_file)
             log_message(session_stats.format_summary_log(), log_file=log_file)
@@ -661,13 +686,12 @@ def run_watch_loop(
             completed_reviews = int(
                 session_stats.get_summary().get("total_completed", 0)
             )
-            should_cooldown = (
-                cooldown_every > 0
-                and cooldown_sec > 0
-                and completed_reviews > 0
-                and completed_reviews % cooldown_every == 0
-            )
-            if should_cooldown:
+            if watch_batch.should_cooldown(
+                completed_reviews, last_cooldown_at, cooldown_every, cooldown_sec
+            ):
+                last_cooldown_at = completed_reviews
+                if max_runs is not None:
+                    watch_batch.record_cooldown(completed_reviews)
                 log_message(
                     f"Cooldown triggered after {completed_reviews} completed "
                     f"reviews. Waiting {cooldown_sec}s.",
@@ -699,7 +723,7 @@ def run_watch_loop(
         watcher.restore()
         log_message("Watch mode stopped.", log_file=log_file)
         log_message(session_stats.format_summary_log(), log_file=log_file)
-        if batch_complete:
+        if batch_complete or max_runs is None:
             run_clock_out(
                 quest=quest,
                 config=config,
@@ -930,15 +954,11 @@ def main() -> int:
             log_file=log_file,
         )
         log_message("SHIPD:REVIEW:1:1:done", log_file=log_file)
-    except (
-        PlaywrightTimeoutError,
-        RuntimeError,
-        ValueError,
-        subprocess.CalledProcessError,
-    ) as exc:
+    except Exception as exc:
         if not isinstance(exc, ReviewAgentError):
             session_stats.record_failure()
         log_message(f"Workflow failed: {exc}", log_file=log_file)
+        log_message(traceback.format_exc(), log_file=log_file)
         log_message("SHIPD:REVIEW:1:1:fail", log_file=log_file)
         log_phase("stats", "start", log_file=log_file)
         log_message(session_stats.format_summary_log(), log_file=log_file)

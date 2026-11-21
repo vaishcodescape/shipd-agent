@@ -1,54 +1,55 @@
+<div align="center">
+
 # >- shipd-agent
 
-End-to-end autonomous reviewer for [Shipd.ai](https://shipd.ai) (Datacurve's Olympus/Mars quest workflow).
+**From submission to evidence-backed review.**
 
-The agent signs in, clocks in, reserves a submission, clones it via Quick Setup, runs mechanical Phase 0 checks (Docker + `test.sh`), performs a rubric-aligned LLM review, and optionally submits structured feedback on Shipd — all without human intervention.
+A code agent for Shipd quests .<br>
+Docker checks · rubric-guided reasoning · inspectable feedback · opt-in submission
 
-## Why this exists
+[![CI](https://github.com/vaishcodescape/shipd-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/vaishcodescape/shipd-agent/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![MIT license](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 
-Shipd's quality loop depends on **automated tests plus human review**. Reviewer throughput is the bottleneck. This agent mirrors a trained Shipd reviewer: same rubric (`shipd-rubric.md`), same band ratings, same contributor-facing feedback format — but runs continuously in batch mode with resume, cooldowns, and session accounting.
+[Get started](#get-started) · [Terminal preview](#terminal-preview) · [Review approach](#how-it-models-a-human-quality-review) · [Contribute](CONTRIBUTING.md)
 
-## Architecture
+</div>
 
-```mermaid
-flowchart LR
-  subgraph browser["Browser (Playwright)"]
-    A[Sign in via IMAP OTP]
-    B[Clock in]
-    C[Reserve submission]
-    D[Quick Setup clone]
-    E[Submit review form]
-  end
+Reviewing a submission means moving between setup scripts, test failures, patches, agent results, and a detailed rubric. **shipd-agent brings those steps into one workflow**, then saves structured feedback you can inspect before posting.
 
-  subgraph review["Review agent (LangGraph)"]
-    P0[Phase 0: Docker + tests]
-    P1[Phases 1–6: explore + evidence]
-    F[Finalize bands + verdict]
-  end
+Built for Shipd reviewers with access to the review queue, and developers who want to study or extend a LangGraph + Deep Agents review pipeline. Independent community project; not an official Shipd or Datacurve product.
 
-  A --> B --> C --> D --> P0 --> P1 --> F
-  F --> E
-  F --> G[(reviews/*.json)]
-  D --> H[(submissions/)]
-```
+## Why use it?
 
-**Pipeline phases**
+| Capability | What it gives you |
+| --- | --- |
+| **Check before reasoning** | Docker builds, patch checks, and the base/new/solution test contract before the LLM review |
+| **Review against a rubric** | Problem, Tests, and Solution ratings with findings, evidence, and suggested fixes |
+| **Choose your provider** | Anthropic, OpenAI, Google, DeepSeek, Moonshot, xAI, or an OpenAI-compatible endpoint |
+| **Inspect before posting** | A JSON review bundle; feedback submission is off by default |
+| **Keep track of batches** | Saved progress, cooldowns, and session statistics |
+| **Adapt the workflow** | Separate modules for browser sessions, deterministic checks, reasoning, and submission |
 
-| Step | What happens |
-|------|----------------|
-| Auth | Headless Clerk login; OTP fetched over IMAP |
-| Clock in | Starts Shipd time log for the quest |
-| Reserve | Claims the next available submission |
-| Clone | Runs Quick Setup script into `./submissions/` |
-| Phase 0 | Builds Docker image, runs `test.sh` (base/new/solution) |
-| Review | LangGraph agent explores repo, scores Problem/Tests/Solution bands 0–3 |
-| Submit | Fills Shipd review form via Playwright (opt-in) |
-| Cleanup | Removes clone + Docker artifacts (configurable) |
-| Clock out | Posts per-quest session summary on batch completion |
+## Terminal preview
 
-## Install
+![Shipd terminal review preview showing workflow phases and an opt-out submission step](docs/assets/terminal-review.svg)
 
-**From source (recommended)**
+*Offline preview rendered by the actual CLI UI functions with example statuses. It does not represent a live review or a benchmark.*
+
+<details>
+<summary><strong>See the command-line help</strong></summary>
+
+![Shipd CLI help showing setup, provider configuration, and run options](docs/assets/terminal-help.svg)
+
+*Captured from `./run.sh --help`. Regenerate both images with the [preview script](scripts/render_terminal_previews.py).*
+
+</details>
+
+## Get started
+
+You’ll need **Python 3.11+**, Bash, Git, ripgrep (`rg`), a running Docker daemon, a Shipd reviewer account, an IMAP app password for its verification mailbox, and an API key for a supported LLM provider. The shell launcher targets macOS/Linux; Windows users need a Bash environment such as WSL. CI is configured for Python 3.11 and 3.14 on Linux.
+
+**1. Install from source**
 
 ```bash
 git clone https://github.com/vaishcodescape/shipd-agent.git
@@ -63,43 +64,41 @@ On the first run, `./run.sh` asks you to pick an LLM provider and models and to 
 **From GitHub Releases** (install the published wheel)
 
 ```bash
-pip install https://github.com/vaishcodescape/shipd-agent/releases/download/v0.1.0/shipd_agent-0.1.0-py3-none-any.whl
+./run.sh --configure-llm
+./run.sh --check
 ```
 
-**From GitHub Packages** (if enabled for your org)
+The setup wizard asks for exploration and finalization models, then stores your API key in the OS keychain (with a restricted local file fallback). See [configuration and troubleshooting](docs/configuration.md).
+
+**3. Run one review and keep the evidence**
 
 ```bash
-pip install shipd-agent \
-  --index-url https://pypi.pkg.github.com/vaishcodescape/simple/
+./run.sh --once --no-submit --no-cleanup --headed
 ```
 
-## Quick start
+This is a **live workflow**: it signs in, clocks in, reserves or continues a submission, executes Quick Setup, runs Docker checks, and calls your LLM provider. `--no-submit` prevents posting review feedback; it is not an offline mode. `--no-cleanup` keeps the clone and Docker artifacts for inspection.
 
-**Safe first run** — review locally, do not submit on Shipd:
+Quick Setup executes the submission’s shell script on your machine. Use a dedicated development environment for submissions you do not trust; Docker test execution does not isolate the setup script itself.
 
-```bash
-./run.sh --once --no-submit
-```
+**4. Inspect the result**
 
-**Full cycle** — review and submit one submission:
-
-```bash
-./run.sh --once --submit
-```
-
-**Overnight batch** — 10 reviews, cooldown every 5 completed:
-
-```bash
-./run.sh --reviews 10 --submit
-```
-
-**Monitor progress**
+Open `reviews/pending-submit.json` for the latest completed review bundle. Look at the decision, phase results, band ratings, evidence, and contributor feedback. This file is overwritten by the next saved review; copy it if you want to keep a history.
 
 ```bash
 ./run.sh --status
 ```
 
-Submit is **off by default**. Pass `--submit` explicitly when you want feedback posted to Shipd.
+When ready to enable posting for a live review:
+
+```bash
+./run.sh --once --submit
+```
+
+This starts a workflow run; it does not simply upload the JSON you inspected.
+
+## Assessment checks
+
+The code includes the criteria reported in community assessment feedback:
 
 ## Contributor mode
 
@@ -154,100 +153,107 @@ Submitting is irreversible, so it always asks unless you pass `--auto-submit`. `
 
 ## Choosing an LLM
 
-The review agent works with any of these providers. Anthropic stays the default, so an existing `.env` with `ANTHROPIC_API_KEY` keeps working unchanged. If you installed before multi-provider support, rerun `./run.sh --setup` once to add `langchain-openai`, `langchain-google-genai` and `keyring`.
+The requirement-count threshold defaults to 10 and is a **local heuristic**, not a published Shipd threshold. Existing run results are read without clicking evaluation controls. The agent does not launch Nova, Vega, or Orion runs.
 
-| Provider | `REVIEW_PROVIDER` | API key env var | Default explore / finalize model |
-|----------|-------------------|-----------------|----------------------------------|
-| Anthropic (Claude) | `anthropic` (default) | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6` / `claude-opus-4-8` |
-| OpenAI (GPT) | `openai` | `OPENAI_API_KEY` | `gpt-6.1-sol` / `gpt-6.1-sol` |
-| Google (Gemini) | `google` | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `gemini-3.8-flash` / `gemini-4-argon` |
-| DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` / `deepseek-v4-pro` |
-| Moonshot (Kimi) | `moonshot` | `MOONSHOT_API_KEY` | `kimi-k3.1-pro` / `kimi-k3.1-pro` |
-| xAI (Grok) | `xai` | `XAI_API_KEY` | `grok-4.7` / `grok-4.7` |
-| Any OpenAI-compatible endpoint | `openai-compatible` | `REVIEW_LLM_API_KEY` | set `REVIEW_EXPLORE_MODEL` and `REVIEW_LLM_BASE_URL` |
+Missing data and an aggregate-only run summary have limitations: see the [criteria guide](docs/assessment-checks.md) before treating a PASS as complete verification. Assessment rules can change; this repository’s checks are not a guarantee of acceptance.
 
-The **explore** model drives the tool-calling pass over the repo. The **finalize** model (`REVIEW_MODEL`) writes the structured verdict. You can use any model ID the provider offers. The table only lists the defaults.
+## How it models a human quality review
 
-**Interactive setup (recommended)**
+A good reviewer does more than check whether tests are green. They ask whether the problem is clear, the tests are fair, the solution fits the repository, and the evidence supports the verdict. The supplied [review rubric](shipd-rubric.md) makes that process explicit enough for an AI agent to follow.
 
-```bash
-./run.sh --configure-llm
-```
+**The rubric is the review specification.** It defines what to inspect, how to rate it, what counts as evidence, and when to approve, request changes, or reject. shipd-agent combines that specification with repository tools and deterministic checks:
 
-This asks for the provider, an explore model and a finalize model (pick from a list or type any ID), then the API key. Key input is hidden.
+| Human review habit | How the agent follows it |
+| --- | --- |
+| **Reproduce before judging** | **Phase 0:** checks the base commit, patch application, Docker setup, and test behavior before and after the solution |
+| **Understand the actual request** | **Phase 1:** assesses clarity, scope, repository fit, discoverability, and whether the prompt leaks the solution |
+| **Inspect the test harness** | **Phase 2:** reviews Dockerfile and `test.sh`, including whether the intended base and new tests actually run |
+| **Challenge the tests** | **Phase 3:** looks for missing edge cases, brittle assertions, hidden requirements, and tests that reject valid alternative solutions |
+| **Review like a maintainer** | **Phase 4:** judges correctness against the problem, repository conventions, security, maintainability, and unnecessary changes |
+| **Investigate agent outcomes** | **Phase 5:** uses available run results and failure evidence to assess solvability and fairness; a pass rate alone is insufficient |
+| **Make the overall judgment** | **Phase 6:** considers platform checks, related submissions, eligibility, and Mars/Olympus fit using available evidence |
+| **Read it as a whole** | **Auto Review (prediction):** after scoring, rereads the submission together and flags parts that disagree, ahead of Shipd's own Auto Review |
 
-- The key is saved to the OS keychain: macOS Keychain on a Mac, Windows Credential Locker, or Secret Service on Linux.
-- With no keychain available, it goes to `~/.config/shipd-agent/credentials`, with the file at `0600` and the directory at `0700`.
-- The key is never written to `.env`, never printed or logged (`--check` shows only the last 4 characters), and never passed as a command-line argument.
-- The provider and model choices are saved to `.env` as `REVIEW_PROVIDER`, `REVIEW_EXPLORE_MODEL` and `REVIEW_MODEL`, so later runs reuse them.
+The Deep Agents reviewer can read numbered source pages, search the repository, inspect patches, and delegate focused investigations. Each phase records structured evidence against successful read receipts. A bounded coverage recheck targets missing phase reports. The finalization model turns that evidence into **Problem / Tests / Solution scores (0–3)**, confidence levels, severity-tagged findings, and concrete feedback. Deterministic decision guards then constrain the result so known failures cannot be waved away by a positive LLM summary.
 
 **First run:** when a review run finds no API key for the selected provider, it runs this same setup before anything else, saves the choices without asking, and then continues the run. If you passed `--provider`, `--model` or `--explore-model`, it only asks for the key. Once a key is found (env var or stored), runs start straight away. In cron, CI or with piped stdin there is no terminal to ask on, so the run stops right away with an error that says what to set.
 
-**Key lookup order:** the provider's env var (shell or `.env`) first, then the stored key.
+Every finding is expected to point to a file/line, test output, or log evidence. The rubric treats uncertainty as a reason to gather more evidence or request changes, and reserves rejection for extreme cases such as confirmed duplication or no credible fix path.
 
-**Per-run overrides**
+This reproduces a **review process**, with explicit criteria and inspectable reasoning. It does not establish that the agent matches expert human accuracy: models can miss defects, misread intent, or overstate confidence, and platform evidence can be incomplete. Inspect the saved review and its cited evidence before relying on the verdict. A reproducible evaluation against expert-reviewed examples is a [proposed next step](docs/roadmap.md).
 
-```bash
-./run.sh --once --no-submit --provider openai                    # provider defaults
-./run.sh --once --no-submit --provider gemini --model gemini-3.8-flash
-./run.sh --once --no-submit --explore-model claude-haiku-5-5     # keep provider, change explore model
-./run.sh --check --provider deepseek                             # is that provider ready?
-./run.sh --forget-llm-key                                        # remove the stored key (current provider)
-./run.sh --forget-llm-key --provider xai                         # ...or a specific one
+## How it works
+
+```mermaid
+flowchart LR
+    A[Sign in and reserve] --> B[Quick Setup clone]
+    B --> C[Docker and patch checks]
+    C --> D[Deep Agents evidence collection]
+    E[Existing platform results] --> D
+    D --> I[Final scorer]
+    I --> J[Auto Review prediction]
+    J --> K[Rubric guards]
+    K --> F[Structured review bundle]
+    F --> G[Inspect locally]
+    F --> H[Submit when enabled]
 ```
 
-If you switch provider with `--provider` and leave out `--model` and `--explore-model`, that provider's default models are used, not the models saved in `.env`.
+The review pipeline covers phases 0–6 of the [bundled rubric](shipd-rubric.md). Deterministic checks feed into the LLM review, which gathers repository evidence and produces a structured verdict. Approval guards account for failed phases, blocking findings, and low band scores.
 
-**Provider notes**
+| Output | Where to find it |
+| --- | --- |
+| Latest completed review and submission context | `reviews/pending-submit.json` |
+| Run log | `logs/run.log` by default |
+| Batch resume state | `logs/watch-batch.json` |
+| Form failure screenshots and diagnostics | `logs/debug-submit/` |
+| Cloned submissions | `submissions/` (keep with `--no-cleanup`) |
 
-- **OpenAI:** calls go through the Responses API, because current GPT models only support tool calling there.
-- **Gemini:** uses the native Gemini API (`langchain-google-genai`), which keeps Gemini 3+ thought signatures intact across tool calls.
-- **DeepSeek:** runs in non-thinking mode, because thinking mode rejects the forced tool choice that structured output needs.
-- **Kimi K3:** gets `tool_choice="required"` and has its `reasoning_content` passed back on each turn.
-- **Reasoning effort:** OpenAI, Gemini and Kimi run at `REVIEW_REASONING_EFFORT=low` by default. Thinking tokens count toward `REVIEW_*_MAX_OUTPUT_TOKENS`.
-- **Escape hatches:** `REVIEW_STRUCTURED_OUTPUT_METHOD` (`function_calling`, `json_schema` or `json_mode`) and `REVIEW_LLM_BASE_URL` (proxies and regional endpoints).
+## Deep Agents review harness
 
-**Adding a provider:** if it has an OpenAI-compatible API, append one `ProviderSpec` entry with its base URL, key env var and default models to `shipd-agent/review/llm_providers.py`.
+Deep Agents is the primary review harness. The outer LangGraph workflow keeps ownership of Docker execution, deterministic rubric rules, final validation, and submission. Rerun `./run.sh --setup` after upgrading to install the pinned harness and compatible LangChain packages. Python 3.11 is the minimum supported version (3.14 recommended).
 
-## Test Demo  
+The reviewer can delegate substantial investigations to harness/tests and solution workers. All workers share one model-call budget and a private evidence ledger. `REVIEW_MAX_TOOL_STEPS` retains its old name but now counts model calls across the parent and workers (default 15); a coverage recheck can use up to `REVIEW_COVERAGE_RECHECK_MAX_STEPS` more (default 6), with two additional calls reserved for final scoring and its validation retry. `REVIEW_MAX_TOTAL_TOKENS` (default 200,000) stops new calls once provider-reported usage reaches the limit; already running calls can overshoot, and missing usage is recorded explicitly. These are application-level limits; provider-internal HTTP retries follow the SDK policy.
 
-For a live walkthrough without posting to Shipd:
+Submission files are accessed through scoped, read-only tools. `read_submission_file` returns numbered pages, citation receipts, and a continuation line for large files. Deep Agents' built-in filesystem is separate, ephemeral scratch storage: it has no host shell, live browser, persistent memory, or repository write access. Workers receive cached Shipd page data rather than Playwright objects.
 
-```bash
-./run.sh --check
-./run.sh --once --no-submit --headed    # visible browser; review only
-./run.sh --status
-```
+Each phase report must cite successful reads of its required artifacts. Citation paths, excerpts, and line ranges come from immutable read receipts. Later investigations may add evidence or escalate a phase to FAIL, while retaining all existing citations and findings; accepted failures cannot be downgraded. This checks provenance and artifact coverage; semantic correctness still depends on review quality. Verified reports and excerpts reach the final scorer without transcript clipping and are saved as `review_evidence` in the review bundle, alongside model-call/token accounting in `review_usage`. If structured evidence exceeds the configured final payload budget, the review is marked incomplete instead of slicing JSON or dropping citations. Missing required reports force `request_changes` with an explicit coverage note, preserving the existing submission policy.
 
-Inspect the generated review bundle under `reviews/` before enabling `--submit`.
+See the [integration validation report](docs/deep-agents-validation.md) for tested behavior, coverage, and sandbox limitations.
 
-## Quality controls
-
-- **Rubric-aligned**: 7 phases (0–6), band ratings, severity-tagged findings, contributor feedback without internal jargon
-- **Evidence-bound**: every claim must cite `file:line`, test output, or Phase 0 logs — no fabrication
-- **Deterministic gates**: LOC thresholds, patch-apply checks, Docker test contract before LLM explore
-- **Coverage recheck**: re-prompts the agent when required rubric phases lack evidence
-- **Human-readable output**: review bundles saved to `reviews/` for audit before submit
-
-## Requirements
-
-- Python 3.14+
-- Playwright Chromium (`./run.sh --setup`)
-- Docker  
-- IMAP app password for headless Shipd login
-- An API key for one supported LLM provider: Claude, GPT, Gemini, DeepSeek, Kimi, Grok, or any OpenAI-compatible endpoint (see [Choosing an LLM](#choosing-an-llm))
-
-See `.env.example` for provider and model selection, token budgets, cooldowns, and cleanup options.
-
-## CLI reference
+## Everyday commands
 
 ```bash
-./run.sh --help            # full option list
-./run.sh --version         # installed version
-./run.sh --check           # environment doctor (LLM provider, models, masked key)
-./run.sh --status          # session stats + batch resume state
-./run.sh --configure-llm   # choose provider/models, store API key in the OS keychain
-./run.sh --forget-llm-key  # delete the stored API key
+./run.sh --help                          # All options
+./run.sh --once --quest mars --no-submit # Review a Mars submission
+./run.sh --once --no-submit --provider openai
+./run.sh --reviews 5 --submit            # Five live reviews with posting enabled
+./run.sh --status                        # Session summary and batch progress
+./run.sh --configure-llm                 # Change provider, models, or key
 ```
 
-Built by vaishcodescape ☕
+**Already have a submission cloned?** Run the review entry point directly, without signing in or reserving through the browser:
+
+```bash
+.venv/bin/python -m review.agent /path/to/submission \
+  --quest olympus --output reviews/local-review.json
+```
+
+This still runs checks and calls the configured LLM. Browser-only platform evidence is unavailable. Its `--dry-run` option skips LLM calls but still runs Phase 0; an incomplete dry run returns a nonzero exit code.
+
+## Make it your own
+
+Start with the part you want to improve:
+
+| You want to… | Start here |
+| --- | --- |
+| Update assessment rules | [`rubric_defaults.py`](shipd-agent/review/rubric_defaults.py) and the [rubric](shipd-rubric.md) |
+| Improve prompt/run checks | [`prompt_checks.py`](shipd-agent/review/prompt_checks.py), [`agent_runs_checks.py`](shipd-agent/review/agent_runs_checks.py) |
+| Add a provider | [`llm_providers.py`](shipd-agent/review/llm_providers.py) |
+| Change agent behavior | [`deep.py`](shipd-agent/review/deep.py), [`evidence.py`](shipd-agent/review/evidence.py), [`graph.py`](shipd-agent/review/graph.py) |
+| Fix browser interactions | [`workflow/`](shipd-agent/workflow), [`scrape.py`](shipd-agent/review/scrape.py) |
+
+Read the [contribution guide](CONTRIBUTING.md) for setup and tests, or browse [proposed improvements](docs/roadmap.md). Small fixes, anonymized UI fixtures, and clearer setup instructions are welcome.
+
+**If shipd-agent helps your review workflow, give it a star.** Fork it to try a provider, improve a check, or build a better reviewer — and send useful changes back as a pull request.
+
+[Report a bug](https://github.com/vaishcodescape/shipd-agent/issues/new?template=bug_report.yml) · [Suggest an improvement](https://github.com/vaishcodescape/shipd-agent/issues/new?template=feature_request.yml) · [MIT license](LICENSE)

@@ -1,6 +1,6 @@
 # Chat-model factory for the review graph's two LLM roles.
 #
-#   explore  — ReAct tool-calling agent (create_react_agent)
+#   explore  — Deep Agents evidence-collection harness
 #   finalize — single structured-output call returning ReviewResult
 #
 # The provider, models and API key come from ReviewConfig (review/config.py);
@@ -14,6 +14,7 @@ import importlib.util
 import json
 from typing import TYPE_CHECKING, Any, Literal
 
+from review.config import DEFAULT_LLM_MAX_RETRIES, DEFAULT_LLM_TIMEOUT_S
 from review.llm_providers import (
     CLIENT_ANTHROPIC,
     CLIENT_GOOGLE_GENAI,
@@ -27,7 +28,7 @@ from review.llm_providers import (
 if TYPE_CHECKING:
     from review.config import ReviewConfig
 
-Role = Literal["explore", "finalize"]
+Role = Literal["explore", "finalize", "auto_review"]
 
 CONFIGURE_HINT = "run ./run.sh --configure-llm"
 
@@ -81,13 +82,32 @@ def llm_config_error(config: ReviewConfig) -> str | None:
 
 
 def role_model(config: ReviewConfig, role: Role) -> str:
-    return config.review_explore_model if role == "explore" else config.review_model
+    if role == "explore":
+        return config.review_explore_model
+    if role == "auto_review":
+        return getattr(config, "review_auto_review_model", "") or config.review_model
+    return config.review_model
 
 
 def _max_tokens(config: ReviewConfig, role: Role) -> int:
     if role == "explore":
         return config.review_explore_max_output_tokens
+    if role == "auto_review":
+        return (
+            getattr(config, "review_auto_review_max_output_tokens", None)
+            or config.review_finalize_max_output_tokens
+        )
     return config.review_finalize_max_output_tokens
+
+
+def _client_limits(config: ReviewConfig) -> tuple[float, int]:
+    """(timeout seconds, max SDK retries); defaults when the config predates them."""
+    timeout = getattr(config, "llm_timeout_s", None)
+    retries = getattr(config, "llm_max_retries", None)
+    return (
+        DEFAULT_LLM_TIMEOUT_S if timeout is None else timeout,
+        DEFAULT_LLM_MAX_RETRIES if retries is None else retries,
+    )
 
 
 def _reasoning_effort(config: ReviewConfig, spec: ProviderSpec) -> str | None:
@@ -277,7 +297,10 @@ def text_content_class(base: Any) -> Any:
 def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> Any:
     model = role_model(config, role)
     if not model:
-        env_name = "REVIEW_EXPLORE_MODEL" if role == "explore" else "REVIEW_MODEL"
+        env_name = {
+            "explore": "REVIEW_EXPLORE_MODEL",
+            "auto_review": "REVIEW_AUTO_REVIEW_MODEL",
+        }.get(role, "REVIEW_MODEL")
         raise LLMConfigError(
             f"No {role} model configured for {spec.label}: set {env_name} "
             f"or {CONFIGURE_HINT}."
@@ -286,6 +309,7 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
     max_tokens = _max_tokens(config, role)
     base_url = config.llm_base_url or spec.base_url
     effort = _reasoning_effort(config, spec)
+    timeout, max_retries = _client_limits(config)
 
     if spec.client == CLIENT_ANTHROPIC:
         try:
@@ -296,7 +320,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
         if config.llm_base_url:
             kwargs["base_url"] = config.llm_base_url
         return text_content_class(ChatAnthropic)(
-            model=model, api_key=api_key, max_tokens=max_tokens, **kwargs
+            model=model, api_key=api_key, max_tokens=max_tokens,
+            timeout=timeout, max_retries=max_retries, **kwargs
         )
 
     if spec.client == CLIENT_GOOGLE_GENAI:
@@ -314,6 +339,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             max_output_tokens=max_tokens,
             vertexai=False,
+            request_timeout=timeout,
+            retries=max_retries,
             **kwargs,
         )
 
@@ -333,6 +360,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             max_tokens=max_tokens,
             use_responses_api=True,
+            timeout=timeout,
+            max_retries=max_retries,
             **kwargs,
         )
 
@@ -358,6 +387,8 @@ def _build_chat_model(config: ReviewConfig, spec: ProviderSpec, role: Role) -> A
             api_key=api_key,
             base_url=base_url,
             max_tokens=max_tokens,
+            timeout=timeout,
+            max_retries=max_retries,
             max_tokens_param=spec.max_tokens_param,
             preserve_reasoning_content=spec.preserve_reasoning_content,
             named_tool_choice_as_required=spec.named_tool_choice_as_required,
@@ -432,5 +463,6 @@ def describe_llm(config: ReviewConfig) -> str:
     spec = get_provider(config.llm_provider)
     return (
         f"provider={spec.name}, explore={config.review_explore_model}, "
-        f"finalize={config.review_model}"
+        f"finalize={config.review_model}, "
+        f"auto_review={role_model(config, 'auto_review')}"
     )

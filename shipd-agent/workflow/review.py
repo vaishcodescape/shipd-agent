@@ -32,6 +32,7 @@ from workflow.cleanup import (
     remove_clone_directory,
     snapshot_docker_state,
 )
+from review.page_guard import ensure_review_not_completed
 
 # The problem deck. Defaults to the reviews page; override if the deck lives
 # at a different path.
@@ -195,7 +196,9 @@ def _click_into_review(page: Page, control: Locator) -> None:
         with page.expect_navigation(timeout=15_000, wait_until="commit"):
             control.click()
     except PlaywrightTimeoutError:
-        control.click()
+        # SPA navigation may not emit a document navigation event. The first
+        # click may already have succeeded; never replay it on a changed DOM.
+        pass
     wait_for_review_ready(page)
 
 
@@ -251,6 +254,7 @@ def open_review(page: Page) -> None:
 def reserve_and_open_review(page: Page) -> None:
     """Reserve (or continue) and open the review in one pass."""
     if continue_existing_review(page):
+        ensure_review_not_completed(page)
         return
 
     if "/reviews" not in page.url:
@@ -261,11 +265,13 @@ def reserve_and_open_review(page: Page) -> None:
     wait_for_post_reserve(page)
     print("Reserved a submission.")
     _open_review_from_deck(page)
+    ensure_review_not_completed(page)
     print(f"Review open: {page.url}")
 
 
 def open_quick_setup(page: Page) -> None:
     """Scroll to Quick Setup and expand the setup script."""
+    ensure_review_not_completed(page)
     pre = page.locator("pre").first
     if pre.count() > 0 and pre.is_visible():
         script = pre.inner_text().strip()
@@ -306,18 +312,34 @@ def extract_setup_script(page: Page) -> str:
     return script_block
 
 
+def _safe_clone_name(name: str) -> str:
+    """Reject clone targets that could escape the clone dir (page-controlled)."""
+    cleaned = name.strip().strip("'\"").rstrip("/")
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or cleaned[0] in "~$"
+    ):
+        raise RuntimeError(
+            f"Quick Setup clone target is not a plain directory name: {name!r}"
+        )
+    return cleaned
+
+
 def resolve_clone_directory(setup_script: str) -> str | None:
     match = CLONE_DIR_PATTERN.search(setup_script)
     if match:
-        return match.group(1)
+        return _safe_clone_name(match.group(1))
     match = GIT_CLONE_DIR_PATTERN.search(setup_script)
     if match:
-        return match.group(1)
+        return _safe_clone_name(match.group(1))
     inner = SETUP_SCRIPT_PATTERN.search(setup_script)
     if inner:
         match = GIT_CLONE_DIR_PATTERN.search(inner.group(1))
         if match:
-            return match.group(1)
+            return _safe_clone_name(match.group(1))
     return None
 
 
@@ -327,6 +349,10 @@ def clone_submission_locally(setup_script: str, *, clone_dir: Path) -> Path:
     target_name = resolve_clone_directory(setup_script)
     if target_name:
         target_path = clone_dir / target_name
+        if target_path.resolve().parent != clone_dir.resolve():
+            raise RuntimeError(
+                f"Refusing to remove clone target outside {clone_dir}: {target_path}"
+            )
         if target_path.exists():
             print(f"Removing stale clone target before Quick Setup: {target_path}")
             remove_clone_directory(target_path)
@@ -379,9 +405,14 @@ def run_reserve_and_review(
         docker_snapshot_before = None
         if clone:
             if cleanup_after_review_enabled():
-                docker_snapshot_before = docker_snapshot_to_dict(
-                    snapshot_docker_state()
-                )
+                snapshot = snapshot_docker_state()
+                if snapshot is None:
+                    print(
+                        "WARNING: Docker state unavailable; cleanup will only "
+                        "remove shipd-review-* images."
+                    )
+                else:
+                    docker_snapshot_before = docker_snapshot_to_dict(snapshot)
             setup_script = extract_setup_script(page)
             cloned_path = clone_submission_locally(
                 setup_script,
@@ -398,7 +429,7 @@ def run_reserve_and_review(
         )
         print(f"Session meta saved (review_url={page.url}).")
 
-        if not headless:
+        if not headless and sys.stdin.isatty():
             print("Press Enter to close the browser...")
             input()
 

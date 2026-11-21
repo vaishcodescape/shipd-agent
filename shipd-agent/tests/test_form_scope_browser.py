@@ -227,21 +227,30 @@ _INTERACTIVE_SCRIPT = """
     const reason = band.querySelector('.reason');
     row.querySelectorAll('button').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const wasSel = btn.classList.contains('bg-primary');
-        row.querySelectorAll('button').forEach((b) => b.classList.remove('bg-primary'));
-        if (wasSel) { if (reason) reason.style.display = 'none'; return; }
-        btn.classList.add('bg-primary');
-        const val = parseInt(btn.getAttribute('data-val'), 10);
-        if (reason) reason.style.display = val < 3 ? 'block' : 'none';
+        const apply = () => {
+          const wasSel = btn.classList.contains('bg-primary');
+          row.querySelectorAll('button').forEach((b) => b.classList.remove('bg-primary'));
+          if (wasSel) { if (reason) reason.style.display = 'none'; return; }
+          btn.classList.add('bg-primary');
+          const val = parseInt(btn.getAttribute('data-val'), 10);
+          if (reason) reason.style.display = val < 3 ? 'block' : 'none';
+        };
+        // window.__toggleDelay simulates a slow React state update.
+        if (window.__toggleDelay) setTimeout(apply, window.__toggleDelay);
+        else apply();
       });
     });
   });
   document.querySelectorAll('.conf-row').forEach((row) => {
     row.querySelectorAll('button').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const wasSel = btn.classList.contains('bg-primary');
-        row.querySelectorAll('button').forEach((b) => b.classList.remove('bg-primary'));
-        if (!wasSel) btn.classList.add('bg-primary');
+        const apply = () => {
+          const wasSel = btn.classList.contains('bg-primary');
+          row.querySelectorAll('button').forEach((b) => b.classList.remove('bg-primary'));
+          if (!wasSel) btn.classList.add('bg-primary');
+        };
+        if (window.__toggleDelay) setTimeout(apply, window.__toggleDelay);
+        else apply();
       });
     });
   });
@@ -323,6 +332,21 @@ class PositionalClickBrowserTests(unittest.TestCase):
             self.assertEqual(bands["Problem Description"]["score"], 2)
             self.assertEqual(bands["Tests"]["score"], 1)
             self.assertIsNone(bands["Solution & Code"]["score"])
+        finally:
+            page.close()
+
+    def test_slow_toggle_update_is_not_clicked_back_off(self) -> None:
+        # The page applies the selection 600 ms after the click. A fixed short
+        # wait would read "not selected" and click again, deselecting the cell.
+        page = self._new_page()
+        try:
+            page.evaluate("window.__toggleDelay = 600")
+            _click_band_score(page, "Tests", 2)
+            _click_band_confidence(page, "Tests", "high")
+            page.wait_for_timeout(1_000)  # let any stray second click land
+            bands = self._bands(page)
+            self.assertEqual(bands["Tests"]["score"], 2)
+            self.assertEqual(bands["Tests"]["confidence"], "high")
         finally:
             page.close()
 
