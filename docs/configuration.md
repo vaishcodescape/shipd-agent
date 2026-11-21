@@ -38,7 +38,7 @@ This asks for the provider, an explore model and a finalize model (pick from a l
 
 ```bash
 ./run.sh --once --no-submit --provider openai                    # provider defaults
-./run.sh --once --no-submit --provider gemini --model gemini-3.8-flash
+./run.sh --once --no-submit --provider gemini --model gemini-4-hydrogen
 ./run.sh --once --no-submit --explore-model claude-haiku-5-5     # keep provider, change explore model
 ./run.sh --check --provider deepseek                             # is that provider ready?
 ./run.sh --forget-llm-key                                        # remove the stored key (current provider)
@@ -59,7 +59,7 @@ The first-run setup skips these questions and keeps the defaults. `./run.sh --ch
 
 ```bash
 ./run.sh --configure-auto-review                                       # on/off, model, agent names
-./run.sh --once --no-submit --auto-review-model claude-sonnet-4-6       # this run only
+./run.sh --once --no-submit --auto-review-model claude-sonnet-5-5       # this run only
 ./run.sh --once --no-submit --no-auto-review                            # skip the stage this run
 ```
 

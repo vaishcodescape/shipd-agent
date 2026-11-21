@@ -99,26 +99,34 @@ def finalize_payload(cfg: ReviewConfig) -> dict:
 
 
 class ConstructorSelectionTests(unittest.TestCase):
-    def test_anthropic_uses_chat_anthropic_exactly_as_before(self) -> None:
+    def test_anthropic_uses_chat_anthropic(self) -> None:
         with patch("langchain_anthropic.ChatAnthropic") as chat:
             llm.make_chat_model(make_config("anthropic"), "explore")
             chat.assert_called_once_with(
-                model="claude-sonnet-4-6", api_key=KEY, max_tokens=4096,
-                timeout=180.0, max_retries=2,
+                model="claude-sonnet-5-5", api_key=KEY, max_tokens=4096,
+                timeout=180.0, max_retries=2, reasoning_effort="low",
             )
             chat.reset_mock()
             llm.make_chat_model(make_config("anthropic"), "finalize", structured_output=ReviewResult)
             chat.assert_called_once_with(
-                model="claude-opus-4-8", api_key=KEY, max_tokens=8192, timeout=180.0, max_retries=2
+                model="claude-opus-5-5", api_key=KEY, max_tokens=8192, timeout=180.0,
+                max_retries=2, reasoning_effort="low",
             )
-            # Library-default structured output (no method) = unchanged behaviour.
-            chat.return_value.with_structured_output.assert_called_once_with(ReviewResult)
+            # The 5.5 models reject forced tool_choice: native structured outputs.
+            chat.return_value.with_structured_output.assert_called_once_with(
+                ReviewResult, method="json_schema"
+            )
+
+    def test_anthropic_effort_model_default_sends_nothing(self) -> None:
+        with patch("langchain_anthropic.ChatAnthropic") as chat:
+            llm.make_chat_model(make_config("anthropic", llm_reasoning_effort="default"), "explore")
+        self.assertNotIn("reasoning_effort", chat.call_args.kwargs)
 
     def test_openai_uses_responses_api(self) -> None:
         with patch("langchain_openai.ChatOpenAI") as chat:
             llm.make_chat_model(make_config("openai"), "explore")
             kwargs = chat.call_args.kwargs
-        self.assertEqual(kwargs["model"], "gpt-6.1-sol")
+        self.assertEqual(kwargs["model"], "gpt-6.2-sol")
         self.assertEqual(kwargs["api_key"], KEY)
         self.assertIs(kwargs["use_responses_api"], True)
         self.assertEqual(kwargs["reasoning_effort"], "low")
@@ -129,7 +137,7 @@ class ConstructorSelectionTests(unittest.TestCase):
             llm.make_chat_model(make_config("google"), "finalize", structured_output=ReviewResult)
             kwargs = chat.call_args.kwargs
             method = chat.return_value.with_structured_output.call_args.kwargs["method"]
-        self.assertEqual(kwargs["model"], "gemini-4-argon")
+        self.assertEqual(kwargs["model"], "gemini-4-carbon")
         self.assertEqual(kwargs["max_output_tokens"], 8192)
         self.assertIs(kwargs["vertexai"], False)
         self.assertEqual(kwargs["thinking_level"], "low")
@@ -511,7 +519,7 @@ class MockTransportEndToEndTests(unittest.TestCase):
         )
         self.assertEqual(assistant["content"][0]["signature"], "SIGA")
         self.assertEqual(calls[0]["max_tokens"], 4096)
-        self.assertEqual(calls[0]["model"], "claude-sonnet-4-6")
+        self.assertEqual(calls[0]["model"], "claude-sonnet-5-5")
 
 
 class GraphWiringTests(unittest.TestCase):
