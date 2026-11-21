@@ -218,6 +218,29 @@ def classify_issue(raw: dict) -> Opportunity | None:
     )
 
 
+# How slow each language's build + test loop is in our amd64-emulated dev
+# containers, 0–1. Interpreted stacks start their tests in seconds; a large Rust
+# workspace takes 10+ minutes cold and minutes per rebuild, every agent step.
+LANGUAGE_BUILD_COST = {
+    "Python": 0.1,
+    "JavaScript": 0.15,
+    "TypeScript": 0.25,
+    "Go": 0.35,
+    "Java": 0.55,
+    "C++": 0.85,
+    "Rust": 0.9,
+}
+# Score points a maximal build cost removes (depth tops out at 100).
+BUILD_COST_WEIGHT = 35.0
+
+
+def build_cost(language: str, depth: Depth) -> float:
+    """0–1: how long building and testing this repo keeps a contribution waiting."""
+    base = LANGUAGE_BUILD_COST.get(language, 0.5)
+    size = 1.0 if depth.truncated else min(1.0, math.log(max(depth.source_files, 1)) / math.log(5000))
+    return round(base * (0.4 + 0.6 * size), 2)
+
+
 @dataclass
 class RepoCandidate:
     repo: str
@@ -235,13 +258,21 @@ class RepoCandidate:
         if self.rejected:
             return 0.0
         best = sum(sorted((o.score for o in self.opportunities), reverse=True)[:3])
-        # Depth decides the ceiling; open, unclaimed feature demand helps.
-        return round(self.depth.score + min(25.0, best / 4), 1)
+        # Depth decides the ceiling; open, unclaimed feature demand helps; a slow
+        # build costs hours on every contribution, so it pulls the repo down.
+        return round(
+            self.depth.score + min(25.0, best / 4) - BUILD_COST_WEIGHT * self.build_cost, 1
+        )
+
+    @property
+    def build_cost(self) -> float:
+        return build_cost(self.language, self.depth)
 
     def to_dict(self) -> dict:
         data = asdict(self)
         data["score"] = self.score
         data["depth_score"] = self.depth.score
+        data["build_cost"] = self.build_cost
         return data
 
 
@@ -365,7 +396,8 @@ def format_candidates(candidates: list[RepoCandidate], *, top: int = 15, issues:
             f"{d.source_files} src files, {d.packages} pkgs, {d.subsystems} subsystems, {d.test_files} test files"
         )
         lines.append(f"{i:>2}. {c.repo}  [{c.language}, {c.stars}★, {c.license}]  score {c.score}")
-        lines.append(f"    {size}")
+        speed = "fast" if c.build_cost < 0.3 else "medium" if c.build_cost < 0.6 else "slow"
+        lines.append(f"    {size}; {speed} build (cost {c.build_cost})")
         for o in c.opportunities[:issues]:
             tag = " (accepted)" if o.accepted else ""
             lines.append(f"    · #{o.number} {o.title[:90]}{tag}  — {o.reactions}👍 {o.comments}💬")

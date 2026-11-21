@@ -104,7 +104,21 @@ class WorkspaceTests(Fixture):
         self.assertEqual(argv[argv.index("--network") + 1], "none")
         self.assertTrue(any(a.endswith(":/src:ro") for a in argv))
         self.assertIn("go test ./...", argv[-1])
+        self.assertIn(f"{ws.target_volume}:/app/target", argv)
         self.assertTrue(out.startswith("exit 0"))
+
+    def test_container_timeout_removes_the_container(self) -> None:
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(argv)
+            return (124, "timed out") if argv[1] == "run" else (0, "")
+
+        ws = Workspace(self.c, run_cmd=runner)
+        ws.run_in_container("cargo test", timeout_sec=10)  # raised to the 60 s floor
+        name = calls[0][calls[0].index("--name") + 1]
+        self.assertIn("timeout -k 10 40 bash -c 'cargo test'", calls[0][-1])
+        self.assertEqual(calls[1], ["docker", "rm", "-f", name])
 
     def test_github_search_formats_hits(self) -> None:
         def runner(argv, **kw):

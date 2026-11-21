@@ -13,6 +13,8 @@ export interface Row {
   state: RowState;
   tokens: number;
   started: number;
+  /** When the current step began: the row shows the step's own time. */
+  stepStarted: number;
   finished?: number;
 }
 
@@ -54,6 +56,7 @@ export function toneOf(text: string, stream: "stdout" | "stderr" = "stdout"): To
   const t = text.trimStart();
   if (t.startsWith("✗") || t.startsWith("■")) return "error";
   if (t.startsWith("✓")) return "ok";
+  if (t.startsWith("−")) return "dim";
   if (/^(warning|please)\b/i.test(t)) return "warn";
   return stream === "stderr" ? "dim" : "plain";
 }
@@ -83,14 +86,16 @@ export function reduce(state: State, action: Action, now: number = Date.now()): 
       return { ...state, board: { title: action.title, steps: action.steps, rows: state.board?.rows ?? [] } };
     case "add": {
       const board = state.board ?? { title: "Today's batch", steps: [], rows: [] };
-      const row: Row = { key: action.key, label: action.label, step: action.step, detail: "", state: "running", tokens: 0, started: now };
+      const row: Row = { key: action.key, label: action.label, step: action.step, detail: "", state: "running", tokens: 0, started: now, stepStarted: now };
       const rows = board.rows.some((r) => r.key === action.key)
-        ? board.rows.map((r) => (r.key === action.key ? { ...row, started: r.started } : r))
+        ? board.rows.map((r) => (r.key === action.key ? { ...row, started: r.started, stepStarted: r.stepStarted } : r))
         : [...board.rows, row];
       return { ...state, board: { ...board, rows } };
     }
     case "step":
-      return updateRow(state, action.key, (r) => ({ ...r, step: action.step, detail: "" }));
+      return updateRow(state, action.key, (r) =>
+        r.step === action.step ? r : { ...r, step: action.step, detail: "", stepStarted: now },
+      );
     case "log": {
       const label = state.board?.rows.find((r) => r.key === action.key)?.label ?? action.key;
       const withDetail = updateRow(state, action.key, (r) => ({ ...r, detail: firstLine(action.message) || r.detail }));

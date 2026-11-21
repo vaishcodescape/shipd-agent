@@ -12,6 +12,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+from contribute.cleanup import free_disk_warning, release_disk
 from contribute.gates import format_gates, gates_passed, run_local_gates
 from review.docker_tests import docker_env
 from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
@@ -35,6 +36,7 @@ from contribute.shipd_cli import (
 )
 from contribute.state import (
     Contribution,
+    contributions_dir,
     list_contributions,
     load_contribution,
     make_contribution_id,
@@ -92,6 +94,9 @@ def cmd_doctor(args: argparse.Namespace, cli: ShipdCli) -> int:
             code = 1
         _print(f"{'✓' if code == 0 else '✗'} {name}")
         ok = ok and code == 0
+    low = free_disk_warning(contributions_dir())
+    _print(f"✗ {low}" if low else "✓ Disk space")
+    ok = ok and low is None
     _print(f"\nA clean attempt costs at least {minimum_attempt_cost():g} Shipd tokens.")
     return 0 if ok else 1
 
@@ -291,6 +296,20 @@ def follow_up_submitted(cli: ShipdCli) -> list[Contribution]:
     return returned
 
 
+def cmd_clean(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Free the disk a contribution uses: clone, downloads, dev image, build caches."""
+    if args.ids:
+        targets = [load_contribution(i) for i in args.ids]
+    else:
+        targets = [c for c in list_contributions() if c.stage in FINISHED_STAGES]
+    if not targets:
+        _print("Nothing to clean: no submitted, accepted or abandoned contributions.")
+        return 0
+    for c in targets:
+        release_disk(c, log=_print)
+    return 0
+
+
 def cmd_create(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Agents write the content (idea → Dockerfile → prompt → solution → tests)."""
     c = load_contribution(args.id)
@@ -404,6 +423,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
         gates=_gate_runner(args),
         run_reviewer=run_reviewer,
         reviser=reviser,
+        cleanup=lambda c: release_disk(c, log=_print),
         wait_timeout_min=args.wait_timeout,
         confirm=confirm,
         log=_print,
@@ -508,6 +528,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
     if not count:
         _print("✗ No submission count (pass `./run.sh --mode contributor batch --count N` when there is no terminal).")
         return 1
+    low = free_disk_warning(contributions_dir())
+    if low:
+        _print(f"! {low}")
     if not cli.available():
         _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
         return 1
@@ -626,6 +649,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 gates=_gate_runner(args),
                 run_reviewer=hooks[0],
                 reviser=hooks[1],
+                cleanup=lambda c, log=log: release_disk(c, log=log),
                 wait_timeout_min=args.wait_timeout,
                 confirm=locked_confirm,
                 log=log,
@@ -803,6 +827,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("rollout-plan", help="Show the next rollout step and its cost")
     p.add_argument("id")
 
+    p = sub.add_parser(
+        "clean",
+        help="Delete clones, Docker images and build caches (default: finished contributions; "
+        "artifacts/ is kept, and a later revise fetches the repo again)",
+    )
+    p.add_argument("ids", nargs="*", help="Contribution ids (default: every finished one)")
+
     p = sub.add_parser("record-run", help="Log a rollout result by hand")
     p.add_argument("id")
     p.add_argument("--agent", required=True, choices=["Nova", "Orion", "Vega", "nova", "orion", "vega"])
@@ -838,6 +869,7 @@ COMMANDS = {
     "batch": cmd_batch,
     "gates": cmd_gates,
     "create": cmd_create,
+    "clean": cmd_clean,
     "revise": cmd_revise,
     "rollout-plan": cmd_rollout_plan,
     "record-run": cmd_record_run,

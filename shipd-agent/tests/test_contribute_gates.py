@@ -306,6 +306,52 @@ class RunnerCommandTests(GateFixture):
         self.assertTrue(script.endswith("new"))
         self.assertNotIn(f"{self.c.repo_dir}:/app", " ".join(argv))  # repo never mounted over /app
 
+    def test_each_source_tree_gets_its_own_cache(self) -> None:
+        self.c.artifact("test.patch").write_text(
+            "diff --git a/t_test.go b/t_test.go\n--- a/t_test.go\n+++ b/t_test.go\n@@ -1 +1 @@\n-a\n+b\n")
+        self.c.artifact("solution.patch").write_text(
+            "diff --git a/old.go b/old.go\ndeleted file mode 100644\n--- a/old.go\n+++ /dev/null\n"
+            "diff --git a/s p.go b/s p.go\n--- a/s p.go\n+++ b/s p.go\n@@ -1 +1 @@\n-a\n+b\n")
+        calls = []
+        runner = PatchedImageRunner(self.c, run_cmd=lambda argv, **kw: (calls.append(argv), (0, ""))[1])
+        out = Path(self.tmp.name) / "out"
+        runner.run("base", with_solution=False, output=out / "1.xml")
+        runner.run("new", with_solution=False, output=out / "2.xml")
+        runner.run("new", with_solution=True, output=out / "3.xml")
+        volumes = [next(x.split(":")[0] for x in a if x.endswith(":/app/target")) for a in calls]
+        # Same tree → same cache; the solution tree never shares one.
+        self.assertEqual(volumes[0], volumes[1])
+        self.assertNotEqual(volumes[1], volumes[2])
+        # Patched files get a fixed old mtime after applying, before test.sh.
+        script = calls[2][-1]
+        self.assertIn("touch -c -d @946684800 -- 's p.go' t_test.go", script)
+        self.assertNotIn("old.go", script)
+        self.assertLess(script.index("solution.patch"), script.index("touch -c"))
+        self.assertLess(script.index("touch -c"), script.index("./test.sh"))
+        # A changed patch (next fix round) never reuses the old cache.
+        self.c.artifact("test.patch").write_text(self.c.artifact("test.patch").read_text() + "\n")
+        runner.run("base", with_solution=False, output=out / "4.xml")
+        self.assertNotIn(next(x.split(":")[0] for x in calls[3] if x.endswith(":/app/target")), volumes)
+        runner.had_image = True
+        runner.cleanup()
+        self.assertEqual(calls[-1][:4], ["docker", "volume", "rm", "-f"])
+        self.assertEqual(len(calls[-1]) - 4, 3)
+
+    def test_timeout_removes_the_container_and_cleanup_drops_the_cache(self) -> None:
+        calls = []
+
+        def runner_cmd(argv, **kw):
+            calls.append(argv)
+            return (124, "timed out") if argv[1] == "run" else (0, "")
+
+        runner = PatchedImageRunner(self.c, run_cmd=runner_cmd)
+        runner.had_image = True
+        runner.run("base", with_solution=False, output=Path(self.tmp.name) / "out" / "base.xml")
+        name = calls[0][calls[0].index("--name") + 1]
+        self.assertEqual(calls[1], ["docker", "rm", "-f", name])
+        runner.cleanup()
+        self.assertEqual(calls[2][:4], ["docker", "volume", "rm", "-f"])
+
 
 class FakeDocker:
     """run_cmd stand-in: remembers argv and answers `docker image inspect`."""
@@ -345,6 +391,8 @@ class ImageReuseTests(GateFixture):
         self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
         self.assertIn(f"contrib.dockerfile={dockerfile_digest(self.c)}", argv)
         self.assertFalse(docker.slot_free_during_build)
+        # The replaced image's layers do not pile up in BuildKit's cache.
+        self.assertEqual(docker.ran("docker", "builder", "prune"), [["docker", "builder", "prune", "-f"]])
 
     def test_gate_keeps_an_image_the_workspace_already_had(self) -> None:
         docker = FakeDocker(label="whatever")

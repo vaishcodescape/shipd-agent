@@ -44,7 +44,9 @@ function renderRow(row: Row, n: number, board: Board, nameWidth: number, width: 
     return { text: "─", dim: true };
   });
 
-  const elapsed = formatDuration((row.finished ?? now) - row.started);
+  const end = row.finished ?? now;
+  const stepTime = formatDuration(end - row.stepStarted);
+  const elapsed = formatDuration(end - row.started);
   const total = ids.length || 1;
   return fit(
     [
@@ -54,8 +56,9 @@ function renderRow(row: Row, n: number, board: Board, nameWidth: number, width: 
       { text: clip(row.label, nameWidth).padEnd(nameWidth), bold: true },
       { text: "  " },
       ...cells,
-      { text: `  ${String(index + 1).padStart(2)}/${total} ${label.padEnd(12)}  ` },
-      { text: `${elapsed.padStart(6)}  ${formatTokens(row.tokens)}t`.padEnd(14), dim: true },
+      { text: `  ${String(index + 1).padStart(2)}/${total} ${label.padEnd(12)} ` },
+      { text: stepTime.padStart(6), bold: true },
+      { text: `  of ${elapsed.padStart(6)}  ${formatTokens(row.tokens)}t`.padEnd(18), dim: true },
       { text: " " + row.detail.split(/\s+/).filter(Boolean).join(" "), dim: true },
     ],
     width,

@@ -167,11 +167,26 @@ class Row:
     state: str = "running"
     tokens: Callable[[], float] = lambda: 0.0
     started: float = field(default_factory=time.monotonic)
+    step_started: float = field(default_factory=time.monotonic)
     finished: float | None = None
 
     @property
     def index(self) -> int:
         return STEP_IDS.index(self.step)
+
+
+def moved_lines(row: Row, step: str, now: float) -> list[str]:
+    """The checklist lines for leaving ``row.step`` for ``step``, like the
+    reviewer's phase list: the step just finished, then any it jumped over."""
+    lines = [f"✓ {STEP_LABELS[row.step]} ({format_duration(now - row.step_started)})"]
+    lines += [f"− {STEP_LABELS[s]} (skipped)" for s in STEP_IDS[row.index + 1:STEP_IDS.index(step)]]
+    return lines
+
+
+def finished_line(row: Row, ok: bool, message: str, now: float) -> str:
+    first = next((ln.strip() for ln in message.splitlines() if ln.strip()), "")
+    line = f"{'✓' if ok else '✗'} {STEP_LABELS[row.step]} ({format_duration(now - row.step_started)})"
+    return f"{line} — {first}" if first else line
 
 
 class Board:
@@ -252,14 +267,23 @@ class Board:
             row = self.rows[key]
             if step == row.step or step not in STEP_LABELS:
                 return
-            row.step = step
+            now = time.monotonic()
+            done = moved_lines(row, step, now)
+            row.step, row.step_started = step, now
             row.detail = ""
             if self.live:
-                self._redraw()
+                self._above(self._prefixed(row.label, done))
             else:
-                self._write(
-                    f"[{row.label}] ▸ step {row.index + 1}/{len(STEPS)}: {STEP_LABELS[step]}"
-                )
+                done.append(f"▸ step {row.index + 1}/{len(STEPS)}: {STEP_LABELS[step]}")
+                self._write("\n".join(f"[{row.label}] {line}" for line in done))
+
+    def _prefixed(self, label: str, lines: list[str]) -> str:
+        prefix = paint(f"[{label}]", DIM, color=self.color)
+        out = []
+        for line in lines:
+            style = GREEN if line.startswith("✓") else RED if line.startswith("✗") else DIM
+            out.append(f"{prefix} {paint(line, style, color=self.color)}")
+        return "\n".join(out)
 
     def log(self, key: str, message: str) -> None:
         with self._lock:
@@ -280,10 +304,11 @@ class Board:
             row.state = "done" if ok else "failed"
             row.finished = time.monotonic()
             row.detail = message.splitlines()[0] if message else row.detail
+            line = finished_line(row, ok, message, row.finished)
             if self.live:
-                self._redraw()
+                self._above(self._prefixed(row.label, [line]))
             else:
-                self._write(f"[{row.label}] {'✓ done' if ok else '■ stopped'}: {row.detail}")
+                self._write(f"[{row.label}] {line}")
 
     def print(self, message: str = "") -> None:
         """A line that is not tied to one submission."""
@@ -393,8 +418,9 @@ class Board:
             (f"{clip(row.label, name_w):<{name_w}}", (BOLD,)),
             ("  ", ()),
             *cells,
-            (f"  {row.index + 1:>2}/{len(STEPS)} {STEP_LABELS[row.step]:<12}  ", ()),
-            (f"{format_duration(end - row.started):>6}  {row.tokens():g}t".ljust(14), (DIM,)),
+            (f"  {row.index + 1:>2}/{len(STEPS)} {STEP_LABELS[row.step]:<12} ", ()),
+            (f"{format_duration(end - row.step_started):>6}", (BOLD,)),
+            (f"  of {format_duration(end - row.started):>6}  {row.tokens():g}t".ljust(18), (DIM,)),
             (" " + " ".join(row.detail.split()), (DIM,)),
         ]
         return _fit(segments, width, color=c)
@@ -471,7 +497,10 @@ class EventBoard(Board):
             row = self.rows[key]
             if step == row.step or step not in STEP_LABELS:
                 return
-            row.step, row.detail = step, ""
+            now = time.monotonic()
+            done = moved_lines(row, step, now)
+            row.step, row.step_started, row.detail = step, now, ""
+        self._send({"type": "log", "key": key, "message": "\n".join(done)})
         self._send({"type": "step", "key": key, "step": step})
 
     def log(self, key: str, message: str) -> None:
@@ -482,7 +511,9 @@ class EventBoard(Board):
             row = self.rows[key]
             row.state = "done" if ok else "failed"
             row.finished = time.monotonic()
+            line = finished_line(row, ok, message, row.finished)
         self._send_stats()
+        self._send({"type": "log", "key": key, "message": line})
         self._send({"type": "finish", "key": key, "ok": ok, "message": message})
 
     def print(self, message: str = "") -> None:

@@ -69,6 +69,21 @@ class DepthTests(unittest.TestCase):
         self.assertLess(shallow, deep)
         self.assertLessEqual(deep, 100)
 
+    def test_slow_builds_rank_below_equally_deep_fast_ones(self) -> None:
+        from contribute.discover import RepoCandidate, build_cost
+
+        def cand(language: str, depth: Depth) -> RepoCandidate:
+            return RepoCandidate(repo=f"a/{language}", language=language, stars=900, license="MIT",
+                                 pushed_at="", default_branch="main", depth=depth)
+
+        depth = measure_depth(go_tree(1500, 300, 10), "Go")
+        python, rust = cand("Python", depth), cand("Rust", depth)
+        self.assertLess(rust.score, python.score)
+        self.assertLess(python.build_cost, 0.1 + 1e-9)
+        # A huge (truncated) Rust workspace: the worst case, ~0.9.
+        self.assertEqual(build_cost("Rust", Depth(truncated=True)), 0.9)
+        self.assertLess(build_cost("Rust", Depth(source_files=150)), build_cost("Rust", depth))
+
 
 class IssueTests(unittest.TestCase):
     def test_any_pr_state_rules_it_out(self) -> None:

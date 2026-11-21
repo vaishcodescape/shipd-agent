@@ -189,6 +189,7 @@ class Pipeline:
         gates: Callable[[Contribution], list[GateResult]] | None = None,
         run_reviewer: Callable[[Contribution, ParsedRuns], "RunReview"] | None = None,
         reviser: Callable[[Contribution, str], "CreateResult"] | None = None,
+        cleanup: Callable[[Contribution], None] | None = None,
         wait_timeout_min: int = 180,
         confirm: Callable[[str], bool],
         log: Callable[[str], None] = print,
@@ -207,6 +208,8 @@ class Pipeline:
         # LLM; without them the pipeline stops and says what to run).
         self.run_reviewer = run_reviewer
         self.reviser = reviser
+        # Frees the clone, dev image and caches once submitted (cleanup.release_disk).
+        self.cleanup = cleanup
         self.wait_timeout_min = wait_timeout_min
         self.confirm = confirm
         self.log = log
@@ -511,6 +514,8 @@ class Pipeline:
         self.cli.submit(c.challenge_id, as_quest="olympus", confirm_submit=True)
         c.reach("submitted", "submitted on Shipd")
         c.save()
+        if self.cleanup is not None:
+            self.cleanup(c)
         return Outcome(done=True, ok=True, message=f"Submitted {c.challenge_id}.")
 
     def _review_rollouts(self, parsed: ParsedRuns) -> Outcome | None:
