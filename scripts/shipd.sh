@@ -47,6 +47,8 @@ RESUME_BATCH=0
 CLI_PROVIDER=""
 CLI_MODEL=""
 CLI_EXPLORE_MODEL=""
+CLI_AUTO_REVIEW_MODEL=""
+CLI_AUTO_REVIEW=""
 # reviewer | contributor (asked on a bare interactive ./run.sh).
 MODE=""
 CONTRIB_ARGS=()
@@ -965,7 +967,7 @@ setup_llm_on_first_run() {
     if [[ "${rc}" -eq 3 ]]; then
         # New settings were saved to .env. Drop this shell's exported copies so
         # a base URL the setup removed cannot linger, then reload them.
-        unset REVIEW_PROVIDER REVIEW_MODEL REVIEW_EXPLORE_MODEL REVIEW_LLM_BASE_URL
+        unset REVIEW_PROVIDER REVIEW_MODEL REVIEW_EXPLORE_MODEL REVIEW_LLM_BASE_URL REVIEW_AUTO_REVIEW_MODEL
         load_env_file "${ENV_FILE}"
     elif [[ "${rc}" -ne 0 ]]; then
         die "Review LLM is not set up (see above): rerun ./run.sh to try again, set the provider's API key in .env, or use --no-review (missing packages: ./run.sh --setup)"

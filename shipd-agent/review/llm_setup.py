@@ -1,7 +1,10 @@
 # CLI for choosing the review LLM and managing its stored API key.
 #
 # Used by scripts/shipd.sh:
-#   configure   ./run.sh --configure-llm   interactive provider/model/key setup
+#   configure   ./run.sh --configure-llm   interactive provider/model/key setup,
+#                                          then the Auto Review settings
+#   configure-auto-review
+#               ./run.sh --configure-auto-review   only the Auto Review settings
 #   onboard     first thing in a review run: the same setup when no API key is
 #               configured yet (asks nothing once set up, or without a TTY)
 #   ensure-key  preflight before a review run (prompts only on a TTY)
@@ -45,10 +48,6 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$")
 _URL_RE = re.compile(r"^https?://\S+$")
 # Agent line-up entries are free-text labels ("Opus 5.5 (xhigh)"), not API IDs.
 _AGENT_LABEL_RE = re.compile(r"^[^\x00-\x1f#\"'\\=]{1,100}$")
-
-# `onboard` exit status when it saved new provider/model settings to the env
-# file: the caller (scripts/shipd.sh) reloads that file before continuing.
-ONBOARD_SAVED_SETTINGS = 3
 
 # `onboard` exit status when it saved new provider/model settings to the env
 # file: the caller (scripts/shipd.sh) reloads that file before continuing.
@@ -230,6 +229,15 @@ def _write_env_settings(env_file: Path, values: dict[str, str], remove: list[str
         os.environ.pop(key, None)
 
 
+def _print_settings(settings: dict[str, str], remove: list[str]) -> None:
+    print("")
+    for key, value in settings.items():
+        print(f"  {key}={value}")
+    for key in remove:
+        if key not in settings and os.getenv(key):
+            print(f"  {key} (removed)")
+
+
 def _configure_interactively(env_file: Path, *, first_run: bool = False) -> bool:
     """Ask for provider, models and key; return True when settings were saved.
 
@@ -294,9 +302,19 @@ def _configure_interactively(env_file: Path, *, first_run: bool = False) -> bool
     else:
         # Never send this provider's key to a base URL chosen for another one.
         remove.append("REVIEW_LLM_BASE_URL")
-    print("")
-    for key, value in settings.items():
-        print(f"  {key}={value}")
+    if first_run:
+        # Keep the first run short; a model saved for another provider would
+        # only be ignored with a warning, so drop it.
+        if spec.name != current:
+            remove.append("REVIEW_AUTO_REVIEW_MODEL")
+    else:
+        for extra, extra_remove in (
+            _configure_auto_review(spec, finalize, same_provider=spec.name == current),
+            _configure_agent_models(),
+        ):
+            settings.update(extra)
+            remove.extend(extra_remove)
+    _print_settings(settings, remove)
     if first_run or _confirm(f"Save these settings to {env_file}?", default=True):
         _write_env_settings(env_file, settings, remove)
         print(f"Saved to {env_file} (no API key is written there).")
@@ -316,6 +334,36 @@ def cmd_configure(args: argparse.Namespace) -> int:
     print("Configure the review LLM (provider, models, API key).")
     _configure_interactively(Path(args.env_file).expanduser())
     print("Run ./run.sh --check to verify.")
+    return 0
+
+
+def cmd_configure_auto_review(args: argparse.Namespace) -> int:
+    if not _interactive():
+        _err(
+            "ERROR: --configure-auto-review needs an interactive terminal. In scripts, "
+            "set REVIEW_AUTO_REVIEW, REVIEW_AUTO_REVIEW_MODEL and "
+            "REVIEW_VEGA_MODEL / REVIEW_ORION_MODEL / REVIEW_NOVA_MODEL instead."
+        )
+        return 2
+    env_file = Path(args.env_file).expanduser()
+    load_dotenv(env_file)
+    try:
+        spec = get_provider(os.getenv("REVIEW_PROVIDER", ""))
+    except ValueError as exc:
+        _err(f"ERROR: {exc}")
+        return 2
+    _, finalize = resolve_review_models(spec)
+    print(f"Configure the Auto Review stage ({spec.label}, finalize model {finalize}).")
+    settings, remove = _configure_auto_review(spec, finalize, same_provider=True)
+    more, more_remove = _configure_agent_models()
+    settings.update(more)
+    remove.extend(more_remove)
+    _print_settings(settings, remove)
+    if _confirm(f"Save these settings to {env_file}?", default=True):
+        _write_env_settings(env_file, settings, remove)
+        print(f"Saved to {env_file}.")
+    else:
+        print("Not saved. Pass --auto-review-model / --no-auto-review or set the env vars.")
     return 0
 
 
@@ -494,6 +542,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Where to save REVIEW_PROVIDER / REVIEW_*MODEL (default: repo .env).",
     )
     configure.set_defaults(func=cmd_configure)
+    auto_review = sub.add_parser(
+        "configure-auto-review",
+        help="Interactive Auto Review settings: on/off, model, expected agent models.",
+    )
+    auto_review.add_argument(
+        "--env-file",
+        default=str(REPO_ROOT / ".env"),
+        help="Where to save REVIEW_AUTO_REVIEW* and REVIEW_<AGENT>_MODEL (default: repo .env).",
+    )
+    auto_review.set_defaults(func=cmd_configure_auto_review)
     onboard = sub.add_parser(
         "onboard", help="First run: interactive setup when no API key is configured."
     )
