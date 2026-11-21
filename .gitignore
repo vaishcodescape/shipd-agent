@@ -158,6 +158,7 @@ activemq-data/
 # Playwright auth state
 /auth-jwt/
 submissions/
+contributions/
 reviews/
 node_modules/
 env/

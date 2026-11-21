@@ -1,0 +1,173 @@
+# Per-contribution workspace and resumable state (contributions/<id>/state.json).
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from auth import REPO_ROOT
+from contribute.run_rules import RolloutRun
+
+CONTRIBUTIONS_DIR = REPO_ROOT / "contributions"
+
+# Workflow stages, in order. A contribution only moves forward, except that a
+# failed gate or Shipd check sends it back to "building".
+STAGES: tuple[str, ...] = (
+    "created",  # repo cloned at the base commit
+    "task_approved",  # the user picked a task idea
+    "building",  # problem / solution / tests / harness being written
+    "gates_passed",  # local gates A4–A7 passed
+    "self_reviewed",  # review graph scored every band 3/high
+    "probed",  # local difficulty probe passed
+    "drafted",  # draft created on Shipd (`shipd problems create`)
+    "checks_passed",  # Shipd prechecks, Scope Gate and quality checks passed
+    "rollouts_done",  # rollout rules met
+    "revising",  # returned after submit (revert / changes requested); being reworked
+    "submitted",  # `shipd problems submit` done
+    "accepted",
+    "abandoned",
+)
+
+# Files a finished submission needs, kept in artifacts/ with the Shipd CLI's
+# content-file names so `shipd problems push -d artifacts/` uploads them as-is
+# (optional fields: approach.md, environment.md, hint.md, hint-justification.md).
+ARTIFACT_FILES: tuple[str, ...] = (
+    "task.json",
+    "description.md",
+    "Dockerfile",
+    "test.patch",
+    "solution.patch",
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def contributions_dir() -> Path:
+    raw = os.getenv("CONTRIBUTIONS_DIR", "").strip()
+    if not raw:
+        return CONTRIBUTIONS_DIR
+    path = Path(raw)
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def make_contribution_id(repo: str, *, when: datetime | None = None) -> str:
+    stamp = (when or datetime.now(timezone.utc)).strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^a-z0-9]+", "-", repo.lower()).strip("-")
+    return f"{slug}-{stamp}"
+
+
+@dataclass
+class Contribution:
+    id: str
+    repo: str
+    base_commit: str = ""
+    default_branch: str = ""
+    stage: str = "created"
+    created_at: str = field(default_factory=_now)
+    updated_at: str = field(default_factory=_now)
+    task_title: str = ""
+    # Shipd challenge id once the draft exists (`shipd problems create`).
+    challenge_id: str = ""
+    # artifacts/ hash at the last create/push, so changed content is re-pushed.
+    pushed_hash: str = ""
+    # {"at", "stage", "message"} entries, oldest first.
+    history: list[dict] = field(default_factory=list)
+    # {"at", "step", "tokens"} — Shipd tokens actually spent.
+    spends: list[dict] = field(default_factory=list)
+    rollouts: list[dict] = field(default_factory=list)
+    # Last local gate run: {"content": artifacts hash, "ok": bool,
+    # "results": {gate name: status}}.
+    gates: dict = field(default_factory=dict)
+    # Last pre-Trial-QA review of the rollouts: {"key": run ids, "ok", "issues"}.
+    run_review: dict = field(default_factory=dict)
+    # Reviewer/revert feedback for each time the submission came back.
+    revisions: list[dict] = field(default_factory=list)
+
+    @property
+    def root(self) -> Path:
+        return contributions_dir() / self.id
+
+    @property
+    def repo_dir(self) -> Path:
+        return self.root / "repo"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.root / "artifacts"
+
+    @property
+    def state_path(self) -> Path:
+        return self.root / "state.json"
+
+    def artifact(self, name: str) -> Path:
+        return self.artifacts_dir / name
+
+    def missing_artifacts(self) -> list[str]:
+        return [
+            name
+            for name in ARTIFACT_FILES
+            if not self.artifact(name).is_file() or self.artifact(name).stat().st_size == 0
+        ]
+
+    def rollout_runs(self) -> list[RolloutRun]:
+        return [RolloutRun.from_dict(raw) for raw in self.rollouts]
+
+    def tokens_spent(self) -> float:
+        # float: the image build costs 0.5 tokens.
+        return sum(float(s.get("tokens", 0)) for s in self.spends)
+
+    def advance(self, stage: str, message: str = "") -> None:
+        if stage not in STAGES:
+            raise ValueError(f"Unknown stage {stage!r}")
+        self.stage = stage
+        self.history.append({"at": _now(), "stage": stage, "message": message})
+
+    def reach(self, stage: str, message: str = "") -> None:
+        """Advance to ``stage`` unless the contribution is already past it."""
+        if STAGES.index(stage) > STAGES.index(self.stage):
+            self.advance(stage, message)
+
+    def record_spend(self, step: str, tokens: float, *, content: str = "") -> None:
+        # content: artifacts hash the step was paid for (see pipeline.SpendGate).
+        self.spends.append(
+            {"at": _now(), "step": step, "tokens": tokens, "content": content}
+        )
+
+    def record_rollout(self, run: RolloutRun) -> None:
+        self.rollouts.append(run.to_dict())
+
+    def save(self) -> Path:
+        self.updated_at = _now()
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.state_path)
+        return self.state_path
+
+
+def load_contribution(contribution_id: str) -> Contribution:
+    path = contributions_dir() / contribution_id / "state.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"No contribution {contribution_id!r} (looked for {path}).")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    known = Contribution.__dataclass_fields__
+    return Contribution(**{k: v for k, v in raw.items() if k in known})
+
+
+def list_contributions() -> list[Contribution]:
+    root = contributions_dir()
+    if not root.is_dir():
+        return []
+    found = []
+    for state in sorted(root.glob("*/state.json")):
+        try:
+            found.append(load_contribution(state.parent.name))
+        except (OSError, ValueError, TypeError):
+            continue
+    return found

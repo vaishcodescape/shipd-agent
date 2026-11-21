@@ -1,0 +1,442 @@
+# Free local gates that mirror Shipd's prechecks and Verify Tests/Solution,
+# using the rules in the Olympus guide ("The Submission" / "The Process").
+# They run before anything is pushed, so a known-broken submission never
+# costs Shipd tokens.
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from review.docker_tests import docker_cli_available, parse_dockerfile_workdir
+from review.prompt_checks import count_words, extract_requirements
+from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS, MAX_PROMPT_WORDS
+from review.schemas import Finding
+from contribute.scout import ALLOWED_LANGUAGES
+from contribute.state import Contribution
+
+BASE_IMAGE_RE = re.compile(
+    r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp)(:\S+)?\s*$",
+    re.I | re.M,
+)
+TEST_COMMAND_RE = re.compile(
+    r"\b(pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
+    r"jest|vitest|mocha|mvn\s+(?:\S+\s+)*test|gradle\w*\s+(?:\S+\s+)*test|ctest|\./test\.sh|tox)\b",
+    re.I,
+)
+PATCH_IN_BUILD_RE = re.compile(r"(test|solution)\.patch|git\s+apply|\bpatch\s+-p", re.I)
+FAIL_FAST_RE = re.compile(
+    r"(?<![\w-])(-x|--exitfirst|--bail|-failfast|--fail-fast|--maxfail(?:=|\s+)1)(?![\w-])"
+)
+QUEST_WORD_RE = re.compile(r"\b(shipd|olympus)\b", re.I)
+QUEST_PATH_RE = re.compile(r"(^|/)[^/]*(challenge|quest|olympus)[^/]*(/|$)", re.I)
+LOCKFILE_RE = re.compile(
+    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|"
+    r"Cargo\.lock|go\.sum|composer\.lock)$"
+    r"|(^|/)(node_modules|vendor|dist|build|target|__pycache__)/",
+    re.I,
+)
+DIFF_FILE_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.M)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+MAX_PATCH_BYTES = 6 * 1024 * 1024
+TEST_OUTPUT_MODES = ("junit_xml", "exit_code")
+
+
+@dataclass
+class GateResult:
+    name: str
+    findings: list[Finding] = field(default_factory=list)
+    log: str = ""
+    skipped: str = ""
+
+    @property
+    def blocking(self) -> list[Finding]:
+        return [f for f in self.findings if f.severity in ("BLOCKER", "MAJOR")]
+
+    @property
+    def status(self) -> str:
+        if self.skipped:
+            return "SKIP"
+        return "FAIL" if self.blocking else "PASS"
+
+    def add(self, severity: str, finding: str, evidence: str, fix: str = "") -> None:
+        self.findings.append(
+            Finding(phase=self.name, severity=severity, finding=finding, evidence=evidence, suggested_fix=fix)
+        )
+
+
+def patch_files(patch_text: str) -> list[str]:
+    return [m.group(2) for m in DIFF_FILE_RE.finditer(patch_text)]
+
+
+def added_lines(patch_text: str) -> str:
+    return "\n".join(
+        line[1:]
+        for line in patch_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+
+
+def extract_test_sh(patch_text: str) -> str | None:
+    """The full test.sh a test patch creates at the repo root, if any."""
+    blocks = re.split(r"(?=^diff --git )", patch_text, flags=re.M)
+    for block in blocks:
+        if re.match(r"^diff --git a/test\.sh b/test\.sh$", block, re.M):
+            return added_lines(block)
+    return None
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# --- precheck mirrors (static, instant) ---------------------------------------
+
+
+def task_gate(c: Contribution) -> GateResult:
+    gate = GateResult("task.json")
+    try:
+        task = json.loads(_read(c.artifact("task.json")) or "{}")
+    except json.JSONDecodeError as exc:
+        gate.add("BLOCKER", "task.json is not valid JSON", str(exc))
+        return gate
+    if not str(task.get("title", "")).strip():
+        gate.add("MAJOR", "Title is empty", "task.json title", "Give the task a short, issue-style title.")
+    if task.get("githubRepoUrl", "").rstrip("/").lower() != f"https://github.com/{c.repo}":
+        gate.add("BLOCKER", "Repo URL does not match the contribution", str(task.get("githubRepoUrl")))
+    commit = str(task.get("githubCommitHash", ""))
+    if not SHA_RE.match(commit) or (c.base_commit and commit != c.base_commit):
+        gate.add("BLOCKER", "Commit hash is not the pinned base commit", commit or "missing")
+    if task.get("testOutputMode") not in TEST_OUTPUT_MODES:
+        gate.add("MAJOR", "testOutputMode must be junit_xml or exit_code", str(task.get("testOutputMode")))
+    language = task.get("language")
+    if language and language not in ALLOWED_LANGUAGES:
+        gate.add("MAJOR", f"Language {language} is not allowed", "task.json language")
+    return gate
+
+
+def description_gate(c: Contribution) -> GateResult:
+    gate = GateResult("description")
+    text = _read(c.artifact("description.md"))
+    try:
+        title = str(json.loads(_read(c.artifact("task.json")) or "{}").get("title", ""))
+    except json.JSONDecodeError:
+        title = ""
+    words = count_words(text) + count_words(title)
+    if words > MAX_PROMPT_WORDS:
+        gate.add("BLOCKER", f"Task prompt is over {MAX_PROMPT_WORDS:,} words", f"{words} words incl. title")
+    requirements = extract_requirements(text)
+    if len(requirements) > MAX_PROMPT_REQUIREMENTS:
+        gate.add(
+            "MAJOR",
+            "Too many distinct asks (description quality fails these)",
+            f"~{len(requirements)} independent requirements",
+            "Cut the task to one coherent change with a few load-bearing details.",
+        )
+    if re.search(r"^\s*#{1,6}\s", text, re.M):
+        gate.add("MAJOR", "Headings in the task prompt", "a line starts with #",
+                 "Write it as maintainer prose: no headings.")
+    if re.search(r"^\s*(?:[-*+•]|\d+[.)])\s+\S", text, re.M):
+        gate.add("MAJOR", "Bulleted requirement list in the task prompt", "a line starts with a list marker",
+                 "Use full sentences instead of a spec-sheet list.")
+    if re.search(r"^\s*(```|~~~)", text, re.M):
+        gate.add("MAJOR", "Code snippet in the task prompt", "fenced code block",
+                 "Describe the behaviour in prose, not code.")
+    if re.search(r"https?://", text):
+        gate.add("MAJOR", "URL left in the task prompt", "prechecks reject leftover URLs")
+    if QUEST_WORD_RE.search(text) or QUEST_WORD_RE.search(title):
+        gate.add("BLOCKER", "Quest leak in the task prompt", "mentions Shipd/Olympus")
+    return gate
+
+
+def dockerfile_gate(c: Contribution) -> GateResult:
+    gate = GateResult("Dockerfile")
+    text = _read(c.artifact("Dockerfile"))
+    instructions = [
+        line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")
+    ]
+    if not BASE_IMAGE_RE.search(text):
+        gate.add("BLOCKER", "Not built FROM an Olympus base image",
+                 instructions[0] if instructions else "empty Dockerfile",
+                 "FROM public.ecr.aws/d3j8x8q7/olympus-base-<language>:latest")
+    if parse_dockerfile_workdir(text, default="") != "/app":
+        gate.add("BLOCKER", "WORKDIR must be /app", f"WORKDIR {parse_dockerfile_workdir(text, default='(none)')}")
+    if not instructions or not re.fullmatch(r'CMD\s*\[\s*"/bin/bash"\s*\]', instructions[-1]):
+        gate.add("BLOCKER", 'Must end with CMD ["/bin/bash"]', instructions[-1] if instructions else "")
+    for line in instructions:
+        if line.upper().startswith("RUN") and TEST_COMMAND_RE.search(line):
+            gate.add("BLOCKER", "Tests run during the build", line, "Remove test commands from RUN steps.")
+        if PATCH_IN_BUILD_RE.search(line):
+            gate.add("BLOCKER", "Build references the patches", line,
+                     "The image must build without test.patch or solution.patch; Shipd applies them later.")
+    # The required base image is itself named olympus-base-*; only the rest of
+    # the Dockerfile can leak the quest.
+    if QUEST_WORD_RE.search(BASE_IMAGE_RE.sub("", text)):
+        gate.add("BLOCKER", "Quest leak in the Dockerfile", "mentions Shipd/Olympus")
+    return gate
+
+
+def patches_gate(c: Contribution) -> GateResult:
+    gate = GateResult("patches")
+    test_patch = _read(c.artifact("test.patch"))
+    solution_patch = _read(c.artifact("solution.patch"))
+    size = len(test_patch.encode()) + len(solution_patch.encode())
+    if size > MAX_PATCH_BYTES:
+        gate.add("BLOCKER", "Patches exceed 6 MB together", f"{size:,} bytes")
+
+    test_files, solution_files = patch_files(test_patch), patch_files(solution_patch)
+    if not test_files:
+        gate.add("BLOCKER", "test.patch is not a git diff", "no 'diff --git' headers")
+    if not solution_files:
+        gate.add("BLOCKER", "solution.patch is not a git diff", "no 'diff --git' headers")
+    overlap = sorted(set(test_files) & set(solution_files))
+    if overlap:
+        gate.add("BLOCKER", "Solution edits files the test patch owns", ", ".join(overlap),
+                 "Keep tests and test.sh in test.patch only.")
+
+    for name, files, patch in (("test.patch", test_files, test_patch), ("solution.patch", solution_files, solution_patch)):
+        leaked = [f for f in files if QUEST_PATH_RE.search(f)]
+        if leaked:
+            gate.add("BLOCKER", f"Quest leak in {name} paths", ", ".join(leaked),
+                     "No files or directories named challenge, quest or olympus.")
+        if QUEST_WORD_RE.search(added_lines(patch)):
+            gate.add("BLOCKER", f"Quest leak in {name} content", "mentions Shipd/Olympus")
+        generated = [f for f in files if LOCKFILE_RE.search(f)]
+        if generated:
+            gate.add("MAJOR", f"Generated files or lockfiles in {name}", ", ".join(generated),
+                     "Keep lockfiles, build output and vendored deps out of the patches.")
+
+    script = extract_test_sh(test_patch)
+    if script is None:
+        gate.add("BLOCKER", "test.patch does not create test.sh at the repo root", "no diff for test.sh")
+        return gate
+    if "--output_path" not in script:
+        gate.add("BLOCKER", "test.sh ignores --output_path", "test.sh")
+    if not (re.search(r"\bbase\b", script) and re.search(r"\bnew\b", script)):
+        gate.add("BLOCKER", "test.sh lacks base/new modes", "test.sh")
+    fail_fast = FAIL_FAST_RE.search(script)
+    if fail_fast:
+        gate.add("MAJOR", "Fail-fast flag in test.sh", fail_fast.group(1),
+                 "Every test result is needed; drop fail-fast flags.")
+    if re.search(r"^\s*set\s+-\w*e", script, re.M):
+        gate.add("MINOR", "test.sh uses set -e", "set -e",
+                 "A failing suite can stop the script before every result is written.")
+    if re.search(r"\bchallenge\b", script, re.I):
+        gate.add("MAJOR", "test.sh mentions the challenge", "comment or name says 'challenge'",
+                 "Write test.sh as it would appear in a normal PR.")
+    return gate
+
+
+def repo_gate(c: Contribution) -> GateResult:
+    """The working clone is the pinned commit with nothing later in .git."""
+    gate = GateResult("repo")
+    if not c.repo_dir.is_dir():
+        gate.add("BLOCKER", "Repo clone missing", str(c.repo_dir))
+        return gate
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=c.repo_dir, capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+
+    head = git("rev-parse", "HEAD")
+    if c.base_commit and head != c.base_commit:
+        gate.add("MAJOR", "Clone is not at the base commit", f"HEAD {head[:12]} vs base {c.base_commit[:12]}")
+    if git("status", "--porcelain", "--untracked-files=no"):
+        gate.add("MAJOR", "Clone has uncommitted changes", "git status",
+                 "Keep the clone clean; patches live in artifacts/.")
+    return gate
+
+
+STATIC_GATES = (task_gate, description_gate, dockerfile_gate, patches_gate, repo_gate)
+
+
+def run_static_gates(c: Contribution) -> list[GateResult]:
+    return [gate(c) for gate in STATIC_GATES]
+
+
+# --- Verify Tests / Verify Solution / Verify Flakiness mirror (Docker) -------
+#
+# Shipd builds the image from the clean repo, then applies the patches inside
+# the container. Mounting the repo over /app (as the reviewer's Phase 0 runner
+# does) would hide anything the Dockerfile installed there, so this runner
+# applies the patches in the container instead.
+
+PATCH_MOUNT = "/patches"
+
+
+def junit_outcomes(path: Path) -> dict[str, str] | None:
+    """test id → passed | failed | skipped, or None when the XML is unusable."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return None
+    outcomes: dict[str, str] = {}
+    for case in root.iter("testcase"):
+        key = f"{case.get('classname', '')}::{case.get('name', '')}"
+        if case.find("failure") is not None or case.find("error") is not None:
+            outcomes[key] = "failed"
+        elif case.find("skipped") is not None:
+            outcomes[key] = "skipped"
+        else:
+            outcomes[key] = "passed"
+    return outcomes
+
+
+class PatchedImageRunner:
+    """Build the clean image once; run test.sh with patches applied inside it."""
+
+    def __init__(self, c: Contribution, *, run_cmd=None, build_timeout: int = 1800, run_timeout: int = 1800) -> None:
+        from review.docker_tests import _default_run_cmd
+
+        self.c = c
+        self.run_cmd = run_cmd or _default_run_cmd
+        self.build_timeout = build_timeout
+        self.run_timeout = run_timeout
+        self.tag = f"contrib-{re.sub(r'[^a-z0-9-]', '-', c.id.lower())[:48]}"
+
+    def build(self) -> tuple[int, str]:
+        argv = ["docker", "build", "-t", self.tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.c.repo_dir)]
+        return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.build_timeout)
+
+    def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        apply = 'git apply "$1" 2>/dev/null || patch -p1 --forward < "$1"'
+        steps = [f'apply_patch() {{ {apply}; }}', f"apply_patch {PATCH_MOUNT}/test.patch"]
+        if with_solution:
+            steps.append(f"apply_patch {PATCH_MOUNT}/solution.patch")
+        steps.append(f"./test.sh --output_path {output} {mode}")
+        script = "cd /app && " + " && ".join(steps[:-1]) + f" && {steps[-1]}"
+        argv = [
+            "docker", "run", "--rm", "--network", "none",
+            "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
+            "-v", f"{output.parent}:{output.parent}",
+            self.tag, "/bin/bash", "-c", script,
+        ]
+        return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
+
+    def cleanup(self) -> None:
+        self.run_cmd(["docker", "rmi", "-f", self.tag], timeout=120)
+
+
+def mechanical_gate(
+    c: Contribution,
+    *,
+    runner: PatchedImageRunner | None = None,
+    repeats: int = 3,
+    work_dir: Path | None = None,
+) -> GateResult:
+    """Verify Tests + Verify Solution + Verify Flakiness, locally.
+
+    Without the solution base passes and new fails; with it both pass. Each of
+    those runs is repeated ``repeats`` times and every test must keep its result.
+    """
+    gate = GateResult("tests in Docker")
+    if runner is None:
+        if not docker_cli_available():
+            gate.skipped = "Docker is not running"
+            return gate
+        runner = PatchedImageRunner(c)
+    try:
+        junit = json.loads(_read(c.artifact("task.json")) or "{}").get("testOutputMode") == "junit_xml"
+    except json.JSONDecodeError:
+        junit = True
+
+    work = work_dir or (c.root / "gate-runs")
+    expectations = (
+        ("base", False, True, "base must pass without the solution"),
+        ("new", False, False, "new must fail without the solution"),
+        ("base", True, True, "base must pass with the solution"),
+        ("new", True, True, "new must pass with the solution"),
+    )
+    try:
+        code, out = runner.build()
+        gate.log = out
+        if code != 0:
+            gate.add("BLOCKER", "Docker image does not build from the clean repo", out[-2000:],
+                     "Install every dependency at build time; the build must not need the patches.")
+            return gate
+        for mode, with_solution, should_pass, rule in expectations:
+            label = f"{mode} {'with' if with_solution else 'without'} solution"
+            seen: list[tuple[int, dict[str, str] | None]] = []
+            for attempt in range(max(1, repeats)):
+                xml = work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
+                code, out = runner.run(mode, with_solution=with_solution, output=xml)
+                gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
+                outcomes = junit_outcomes(xml) if junit else {}
+                seen.append((code, outcomes))
+                if attempt == 0:
+                    if (code == 0) != should_pass:
+                        gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
+                        break
+                    if junit and outcomes is None:
+                        gate.add("BLOCKER", f"test.sh {label} wrote no valid JUnit XML", str(xml),
+                                 "Write JUnit XML to --output_path in every mode.")
+                        break
+                    if junit and outcomes == {}:
+                        gate.add("BLOCKER", f"test.sh {label} reported no tests", str(xml))
+                        break
+                    if junit and not with_solution and mode == "new" and "failed" not in outcomes.values():
+                        gate.add("MAJOR", "new fails without the solution but no test is marked failed",
+                                 str(xml), "Fail on missing behaviour, not a broken harness.")
+                    skipped = [k for k, v in (outcomes or {}).items() if v == "skipped"]
+                    if skipped and mode == "new":
+                        gate.add("MAJOR", "New tests are skipped", ", ".join(skipped[:5]))
+            first_code, first = seen[0]
+            for code, outcomes in seen[1:]:
+                if code != first_code or (junit and outcomes != first):
+                    flipped = sorted(
+                        k for k in set(first or {}) | set(outcomes or {})
+                        if (first or {}).get(k) != (outcomes or {}).get(k)
+                    )
+                    gate.add("BLOCKER", f"Flaky: {label} changed between identical runs",
+                             ", ".join(flipped[:10]) or f"exit {first_code} then {code}",
+                             "Remove timing, randomness, ordering and machine dependence.")
+                    break
+    finally:
+        runner.cleanup()
+    return gate
+
+
+def run_local_gates(
+    c: Contribution, *, require_docker: bool = True, repeats: int = 3
+) -> list[GateResult]:
+    """Static prechecks first; the Docker run only once those are clean."""
+    results = run_static_gates(c)
+    if any(r.blocking for r in results):
+        return results
+    docker = mechanical_gate(c, repeats=repeats)
+    if docker.skipped and require_docker:
+        docker.add(
+            "BLOCKER",
+            "Local test run is required before spending tokens",
+            docker.skipped,
+            "Start Docker, or pass --skip-docker-gate to rely on Shipd's Verify checks.",
+        )
+        docker.skipped = ""
+    results.append(docker)
+    return results
+
+
+def gates_passed(results: list[GateResult]) -> bool:
+    return not any(r.blocking for r in results)
+
+
+def format_gates(results: list[GateResult]) -> str:
+    lines = []
+    for result in results:
+        mark = {"PASS": "✓", "FAIL": "✗", "SKIP": "·"}[result.status]
+        lines.append(f"{mark} {result.name}" + (f" (skipped: {result.skipped})" if result.skipped else ""))
+        for f in result.findings:
+            lines.append(f"    [{f.severity}] {f.finding} — {f.evidence}")
+            if f.suggested_fix:
+                lines.append(f"        fix: {f.suggested_fix}")
+    return "\n".join(lines)
