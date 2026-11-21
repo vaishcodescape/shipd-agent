@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -39,10 +41,10 @@ from contribute.cleanup import ensure_clone
 from contribute.discover import fetch_opportunities
 from contribute.gates import (
     GateResult, description_gate, docker_infrastructure_error, dockerfile_gate, format_gates, gates_passed,
-    make_test_sh_executable, run_local_gates,
+    make_test_sh_executable, run_local_gates, run_static_gates,
 )
 from contribute.scout import ALLOWED_LANGUAGES
-from contribute.state import Contribution, task_defaults
+from contribute.state import Contribution, normalize_task
 from contribute.workspace import Workspace, github_search, is_test_path, search_failed
 
 PATCH_EXCERPT_CHARS = 40_000
@@ -68,11 +70,26 @@ MIN_PHASE_SECONDS = 120
 # Kept back from fix rounds for the gate run that judges the last fix.
 FINAL_GATE_RESERVE_SEC = 240
 MAX_FIX_SECONDS = 600
+# The budget is a target, not a cliff: giving up on a submission whose
+# solution and tests exist costs far more than finishing it late. Fix rounds
+# may run this far past it (CONTRIB_OVERTIME_MINUTES).
+DEFAULT_OVERTIME_MINUTES = 20
+# Docker work is never cut short by the budget either: an image build and the
+# gate's test runs always get at least this long.
+MIN_BUILD_SECONDS = 900
+MIN_GATE_SECONDS = 900
+# Runs of an agent that ended without the file its phase exists to produce.
+PHASE_ATTEMPTS = 2
 
 
 def create_minutes() -> float:
     raw = os.getenv("CONTRIB_CREATE_MINUTES", "").strip()
     return float(raw) if raw else DEFAULT_CREATE_MINUTES
+
+
+def overtime_seconds() -> float:
+    raw = os.getenv("CONTRIB_OVERTIME_MINUTES", "").strip()
+    return (float(raw) if raw else DEFAULT_OVERTIME_MINUTES) * 60
 
 
 def min_difficulty() -> int:
@@ -145,6 +162,8 @@ class CreateResult:
     retry_repo: bool = False
     # Docker or network trouble, not the content: resume it.
     transient: bool = False
+    # Stopped before anything was built (no idea worth building).
+    early: bool = False
 
 
 def _count_hits(search_output: str) -> int:
@@ -206,6 +225,8 @@ class Creator:
         )
         # time.monotonic() when this run's time budget ends (set by run/revise).
         self.deadline: float | None = None
+        # The prompt is written while the environment agent works.
+        self._files_lock = threading.RLock()
 
     # --- time budget ------------------------------------------------------------
 
@@ -218,23 +239,54 @@ class Creator:
         return float("inf") if self.deadline is None else self.deadline - time.monotonic()
 
     def phase_seconds(self, phase: str) -> float:
-        share = PHASE_TIME_SHARES[phase] * create_minutes() * 60
-        return max(MIN_PHASE_SECONDS, min(share, self.time_left()))
+        """An agent's time: its full share of the budget, whatever earlier
+        phases (or a slow image build) used up, and Docker stays usable for
+        that long."""
+        seconds = max(MIN_PHASE_SECONDS, PHASE_TIME_SHARES[phase] * create_minutes() * 60)
+        self._keep_docker(seconds)
+        return seconds
+
+    def _keep_docker(self, seconds: float) -> float:
+        """Let Docker commands run for ``seconds`` more, even past the budget;
+        returns the deadline they get."""
+        until = time.monotonic() + seconds
+        if self.deadline is not None:
+            until = max(until, self.deadline)
+            self.ws.deadline = until
+        return until
+
+    def overtime_left(self) -> float:
+        return self.time_left() + overtime_seconds()
 
     # --- persistence ----------------------------------------------------------
 
     def save_notes(self) -> None:
-        pending = self.notes_path.with_suffix(".json.tmp")
-        pending.write_text(json.dumps(self.notes, indent=2) + "\n", encoding="utf-8")
-        pending.replace(self.notes_path)
+        with self._files_lock:
+            pending = self.notes_path.with_suffix(".json.tmp")
+            pending.write_text(json.dumps(self.notes, indent=2) + "\n", encoding="utf-8")
+            pending.replace(self.notes_path)
+
+    def note(self, **fields) -> None:
+        """Set notes and save them, safe next to the other thread's notes."""
+        with self._files_lock:
+            self.notes.update(fields)
+            self.save_notes()
 
     def task(self) -> dict:
         return json.loads(self.c.artifact("task.json").read_text(encoding="utf-8"))
 
+    def write_task(self, task: dict) -> None:
+        # Replaced in one step: another thread may be reading it.
+        path = self.c.artifact("task.json")
+        pending = path.with_suffix(".json.tmp")
+        pending.write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
+        pending.replace(path)
+
     def update_task(self, **fields) -> None:
-        task = self.task()
-        task.update(fields)
-        self.c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
+        with self._files_lock:
+            task = self.task()
+            task.update(fields)
+            self.write_task(task)
 
     @property
     def language(self) -> str:
@@ -274,9 +326,14 @@ class Creator:
             notes,
         ).ideas
         issue_re = re.compile(rf"^https://github\.com/{re.escape(self.c.repo)}/issues/\d+$", re.I)
+        # The searches share GitHub's rate limit (workspace.throttle_search),
+        # not a queue: run them side by side.
+        terms = list(dict.fromkeys(term for idea in ideas for term in idea.search_terms[:3]))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            found = dict(zip(terms, pool.map(lambda term: github_search(self.c.repo, term), terms)))
         ranked = []
         for idea in ideas:
-            searches = {term: github_search(self.c.repo, term) for term in idea.search_terms[:3]}
+            searches = {term: found[term] for term in idea.search_terms[:3]}
             hits = sum(_count_hits(out) for out in searches.values())
             data = idea.model_dump()
             if not issue_re.match(data.get("issue_url", "").strip()):
@@ -328,11 +385,12 @@ class Creator:
             return []
         # The tests cover only what the prompt states.
         self.log(f"Narrowed the task to {len(kept)} of {len(idea.behaviours)} behaviours to fit the ask limit.")
-        self.notes["idea"]["behaviours"] = kept
-        self.save_notes()
+        with self._files_lock:
+            self.notes["idea"]["behaviours"] = kept
+            self.save_notes()
         return kept
 
-    def implement(self) -> str:
+    def implement(self, reminder: str = "") -> str:
         self.ws.write_policy = lambda path: (
             f"Refused: {path} is a test path; tests are written in a later step." if is_test_path(path) else None
         )
@@ -342,14 +400,14 @@ class Creator:
                 self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(),
                 SOLUTION_SYSTEM,
                 f"Task prompt:\n{self.description()}\n\nSubsystems: {', '.join(self.idea.subsystems)}\n\n"
-                f"Environment notes:\n{self.notes.get('environment', '')}",
+                f"Environment notes:\n{self.notes.get('environment', '')}" + reminder,
                 max_steps=step_budget("solution"),
                 max_seconds=self.phase_seconds("solution"),
             )
         finally:
             self.ws.write_policy = None
 
-    def write_tests(self, solution_files: list[str]) -> str:
+    def write_tests(self, solution_files: list[str], reminder: str = "") -> str:
         off_limits = set(solution_files)
         self.ws.write_policy = lambda path: (
             f"Refused: {path} is part of the solution." if path in off_limits
@@ -365,7 +423,7 @@ class Creator:
                 + "\n- ".join(self.idea.behaviours)
                 + f"\n\nEnvironment notes:\n{self.notes.get('environment', '')}\n\n"
                 f"Solution files (off limits): {', '.join(solution_files)}\n"
-                f"Observable behaviour notes from the implementer:\n{self.notes.get('solution', '')}",
+                f"Observable behaviour notes from the implementer:\n{self.notes.get('solution', '')}" + reminder,
                 max_steps=step_budget("tests"),
                 max_seconds=self.phase_seconds("tests"),
             )
@@ -454,17 +512,67 @@ class Creator:
         gate = dockerfile_gate(self.c)
         if gate.blocking:
             return "docker build exit 1\n" + format_gates([gate])
+        self._keep_docker(MIN_BUILD_SECONDS)
         return self.ws.ensure_image()
+
+    def _prepare_environment(self) -> CreateResult | None:
+        """Dockerfile and dev image; a result only when the run must stop."""
+        if "environment" not in self.notes:
+            self.log("Setting up the Docker environment…")
+            self.note(environment=self.environment())
+        build = self._environment_build()
+        exit_code = build_exit_code(build)
+        infrastructure_error = docker_infrastructure_error(exit_code, build)
+        if exit_code not in (0, 124, 137) and not infrastructure_error:
+            self.log("The Dockerfile build failed. Trying one repair with the build log…")
+            self.note(environment=self.environment(build))
+            build = self._environment_build()
+            exit_code = build_exit_code(build)
+            infrastructure_error = docker_infrastructure_error(exit_code, build)
+        if exit_code == 0:
+            return None
+        # A killed or timed-out build can succeed on resume without another
+        # Dockerfile rewrite. A real build error needs the agent again.
+        if exit_code not in {124, 137} and not infrastructure_error:
+            with self._files_lock:
+                self.notes.pop("environment", None)
+                self.save_notes()
+        headline = "Docker build interrupted; resume to retry:" if infrastructure_error else "The Dockerfile does not build:"
+        return CreateResult(False, headline + "\n" + build[-1500:],
+                            retry_repo=not infrastructure_error, transient=bool(infrastructure_error))
+
+    def _prepare_prompt(self) -> GateResult | None:
+        """Write the task prompt and repair it against the description gate.
+
+        Returns the gate result when the prompt still blocks. Runs next to the
+        environment agent: the prompt needs only the idea, not the image.
+        """
+        if not self.c.artifact("description.md").is_file():
+            self.log("Writing the task prompt…")
+            self.write_description()
+        if "solution_files" in self.notes:
+            return None
+        prompt_gate = description_gate(self.c)
+        # A structured call is cheap next to dropping the repo after its
+        # clone, ideas and image are done.
+        for _ in range(PROMPT_REPAIRS):
+            if not prompt_gate.blocking:
+                break
+            self.log("Repairing the task prompt before implementing it…")
+            self.write_description(format_gates([prompt_gate]))
+            prompt_gate = description_gate(self.c)
+        return prompt_gate if prompt_gate.blocking else None
 
     def _run(self) -> CreateResult:
         c = self.c
         self._start_clock()
         ensure_clone(c, log=self.log)
-        # Category and difficulty are editor fields no agent writes.
+        # Category is an editor field no agent writes; older runs saved labels
+        # the editor does not list.
         task = self.task()
-        missing = {k: v for k, v in task_defaults().items() if not task.get(k)}
-        if missing:
-            self.update_task(**missing)
+        fixed = normalize_task(task)
+        if fixed != task:
+            self.write_task(fixed)
         if "idea" not in self.notes:
             self.progress("idea")
             self.log("Scouting the repo for task ideas…")
@@ -474,12 +582,14 @@ class Creator:
             choice = self.pick(ideas)
             if choice is None:
                 if not self.rescout_on_reject:
-                    return CreateResult(False, "No idea picked; ideas are saved in notes.json.", retry_repo=True)
+                    return CreateResult(False, "No idea picked; ideas are saved in notes.json.",
+                                        retry_repo=True, early=True)
                 # Otherwise a resumed run would re-reject the same ideas forever.
                 self.notes.setdefault("rejected_ideas", []).extend(self.notes.pop("ideas"))
                 self.save_notes()
                 return CreateResult(False, "No idea reached the bar; a resumed run scouts again "
-                                    "(they are kept under rejected_ideas in notes.json).", retry_repo=True)
+                                    "(they are kept under rejected_ideas in notes.json).",
+                                    retry_repo=True, early=True)
             self.notes["idea"] = ideas[choice]
             self.save_notes()
             if ideas[choice].get("issue_url"):
@@ -488,72 +598,60 @@ class Creator:
                 # A re-picked idea must not keep the previous idea's issue.
                 task = self.task()
                 if task.pop("githubIssueUrl", None) is not None:
-                    self.c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
+                    self.write_task(task)
             c.task_title = ideas[choice]["title"]
             c.reach("task_approved", ideas[choice]["title"])
             c.save()
 
         self.progress("env")
-        if "environment" not in self.notes:
-            self.log("Setting up the Docker environment…")
-            self.notes["environment"] = self.environment()
-            self.save_notes()
-        build = self._environment_build()
-        exit_code = build_exit_code(build)
-        infrastructure_error = docker_infrastructure_error(exit_code, build)
-        if exit_code not in (0, 124, 137) and not infrastructure_error and self.time_left() > 0:
-            self.log("The Dockerfile build failed. Trying one repair with the build log…")
-            self.notes["environment"] = self.environment(build)
-            self.save_notes()
-            build = self._environment_build()
-            exit_code = build_exit_code(build)
-            infrastructure_error = docker_infrastructure_error(exit_code, build)
-        if exit_code != 0:
-            # A killed or timed-out build can succeed on resume without another
-            # Dockerfile rewrite. A real build error needs the agent again.
-            if exit_code not in {124, 137} and not infrastructure_error:
-                self.notes.pop("environment", None)
-                self.save_notes()
-            headline = "Docker build interrupted; resume to retry:" if infrastructure_error else "The Dockerfile does not build:"
-            return CreateResult(False, headline + "\n" + build[-1500:],
-                                retry_repo=not infrastructure_error, transient=bool(infrastructure_error))
+        # The prompt is one structured call that needs only the idea: it is
+        # written while the environment agent builds the image.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="prompt") as pool:
+            prompt = pool.submit(self._prepare_prompt)
+            stopped = self._prepare_environment()
+        if stopped is not None:
+            return stopped
         c.reach("building", "environment ready")
         c.save()
 
-        if not self.c.artifact("description.md").is_file():
-            self.progress("prompt")
-            self.log("Writing the task prompt…")
-            self.write_description()
-
-        if "solution_files" not in self.notes:
-            prompt_gate = description_gate(c)
-            # A structured call is cheap next to dropping the repo after its
-            # clone, ideas and image are done.
-            for _ in range(PROMPT_REPAIRS):
-                if not prompt_gate.blocking or self.time_left() <= 0:
-                    break
-                self.log("Repairing the task prompt before implementing it…")
-                self.write_description(format_gates([prompt_gate]))
-                prompt_gate = description_gate(c)
-            if prompt_gate.blocking:
-                return CreateResult(False, format_gates([prompt_gate]), retry_repo=True)
+        self.progress("prompt")
+        blocked = prompt.result()
+        if blocked is not None:
+            return CreateResult(False, format_gates([blocked]), retry_repo=True)
 
         if "solution_files" not in self.notes:
             self.progress("solution")
             self.log("Implementing the solution…")
-            self.notes["solution"] = self.implement()
-            files = [f for f in self.ws.changed_files() if not is_test_path(f)]
+            files: list[str] = []
+            reminder = ""
+            for _ in range(PHASE_ATTEMPTS):
+                self.notes["solution"] = self.implement(reminder)
+                files = [f for f in self.ws.changed_files() if not is_test_path(f)]
+                if files:
+                    break
+                self.log("The solution agent changed no repository files; running it once more…")
+                reminder = (
+                    "\n\nA previous attempt ended without changing any file in the repository. "
+                    "Write the implementation with write_repo / edit_repo."
+                )
             if not files:
                 return CreateResult(False, "The solution agent changed no files.", retry_repo=True)
             self.notes["solution_files"] = files
             self.save_notes()
 
         if "packaged" not in self.notes:
-            if "tests" not in self.notes or "test.sh" not in self.ws.changed_files():
+            reminder = ""
+            for _ in range(PHASE_ATTEMPTS):
+                if "tests" in self.notes and "test.sh" in self.ws.changed_files():
+                    break
                 self.progress("tests")
                 self.log("Writing the tests and test.sh…")
-                self.notes["tests"] = self.write_tests(self.notes["solution_files"])
+                self.notes["tests"] = self.write_tests(self.notes["solution_files"], reminder)
                 self.save_notes()
+                reminder = (
+                    "\n\nA previous attempt ended without test.sh at the repository root. Keep the test "
+                    "files already written, write test.sh with write_repo first, then run both modes."
+                )
             if "test.sh" not in self.ws.changed_files():
                 return CreateResult(False, "The tests agent did not write test.sh.", retry_repo=True)
             self.package()
@@ -569,6 +667,24 @@ class Creator:
 
         return self.self_check()
 
+    def _check_round(self) -> tuple[list[GateResult], Critique]:
+        """One round's local gates and critique, side by side.
+
+        The critic reads the prompt and the patches, not the Docker runs, so
+        it does not wait for them; it is told what the static checks found.
+        """
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="critic") as pool:
+            critique = pool.submit(lambda: self.critique(run_static_gates(self.c)))
+            results = self.gates(
+                self.c, deadline=self._keep_docker(MIN_GATE_SECONDS) if self.deadline is not None else None,
+                log=self.log,
+            )
+            if not gates_passed(results) and any(r.infrastructure_error for r in results):
+                # The verdict is not used; a critic that failed too must not hide the Docker trouble.
+                critique.exception()
+                return results, Critique(requirement_coverage=[], issues=[], summary="")
+            return results, critique.result()
+
     def self_check(self) -> CreateResult:
         """Local gates + Trial-QA critic, with up to ``critic_rounds`` fix rounds."""
         c = self.c
@@ -578,11 +694,10 @@ class Creator:
         self.progress("self_check")
         for round_no in range(self.critic_rounds + 1):
             self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
-            results = self.gates(c, deadline=self.deadline, log=self.log)
+            results, critique = self._check_round()
             if not gates_passed(results) and any(r.infrastructure_error for r in results):
                 return CreateResult(False, "Local Docker checks interrupted; resume to retry:\n" + format_gates(results),
                                     transient=True)
-            critique = self.critique(results)
             by_gate = {
                 r.name: [f"[{r.name}] {f.finding} — {f.evidence}. {f.suggested_fix}".strip() for f in r.blocking]
                 for r in results
@@ -618,8 +733,8 @@ class Creator:
                 return CreateResult(True, f"Content ready: {critique.summary}")
             if round_no == self.critic_rounds:
                 break
-            if self.time_left() <= 0:
-                self.log("Time budget used up; no further fix rounds.")
+            if self.overtime_left() <= 0:
+                self.log("Time budget and its overtime are used up; no further fix rounds.")
                 break
             if prompt_issues:
                 self.log("Rewriting the task prompt from the critic's findings…")
@@ -631,8 +746,7 @@ class Creator:
                     )
             if docker_issues:
                 self.log("Repairing the Dockerfile from its validation findings…")
-                self.notes["environment"] = self.environment("\n".join(docker_issues))
-                self.save_notes()
+                self.note(environment=self.environment("\n".join(docker_issues)))
             if code_issues:
                 self.log(f"Fixing {len(code_issues)} finding(s)…")
                 self.fix(code_issues, rounds_left=self.critic_rounds - round_no)
@@ -656,7 +770,7 @@ class Creator:
         self._start_clock()
         # The clone and image were removed after submit; the patches hold the work.
         ensure_clone(self.c, log=self.log)
-        build = self.ws.ensure_image()
+        build = self._environment_build()
         if build_exit_code(build) != 0:
             interrupted = docker_infrastructure_error(build_exit_code(build), build)
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:], transient=interrupted)

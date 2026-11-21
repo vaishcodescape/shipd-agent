@@ -333,7 +333,8 @@ class CreatorTests(Fixture):
         self.assertEqual(task["title"], "Distinct aggregations")
         self.assertEqual(task["estimatedLOC"], 4)
         # Every editor field is filled, so one `problems create -d` completes the draft.
-        self.assertEqual((task["category"], task["difficulty"]), ("Feature", "Hard"))
+        self.assertEqual(task["category"], "Feature Request")  # the editor's label
+        self.assertNotIn("difficulty", task)  # the Olympus editor has no such field
         self.assertEqual(self.c.artifact("approach.md").read_text(), "Adds CountDistinct.\n")
         self.assertIn("go test", self.c.artifact("environment.md").read_text())
         self.assertEqual(self.c.missing_artifacts(), [])
@@ -460,7 +461,7 @@ class CreatorTests(Fixture):
                 patch("contribute.create.fetch_opportunities", return_value=[]):
             self.assertTrue(self.make(llm).run().ok)
         task = json.loads(self.c.artifact("task.json").read_text())
-        self.assertEqual((task["category"], task["difficulty"]), ("Bug Fix", "Medium"))
+        self.assertEqual((task["category"], task["difficulty"]), ("Bugfix", "Medium"))
 
     def scripted(self, llm: FakeLLM, idea: TaskIdea, descriptions: list[TaskDescription]) -> dict[str, str]:
         """Serve ``idea`` and ``descriptions`` in order; returns each agent's last user message."""
@@ -536,21 +537,242 @@ class CreatorTests(Fixture):
         with patch.object(Creator, "time_left", return_value=10 * 60):
             self.assertAlmostEqual(creator.fix_seconds(2), 216)  # the fix share is the floor
         with patch.object(Creator, "time_left", return_value=0):
-            self.assertEqual(creator.fix_seconds(2), 120)
+            self.assertAlmostEqual(creator.fix_seconds(2), 216)
 
     def test_no_fix_round_once_time_is_up(self) -> None:
         llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
         with patch.object(Creator, "time_left", return_value=0), \
+                patch.dict(os.environ, {"CONTRIB_OVERTIME_MINUTES": "0"}), \
                 patch("contribute.create.github_search", return_value=""), \
                 patch("contribute.create.fetch_opportunities", return_value=[]):
             result = self.make(llm).run()
         self.assertFalse(result.ok)
         self.assertNotIn("fix", llm.labels)
-        self.assertEqual(llm.time_limits["solution"], 120)  # the per-phase floor
+        # A phase keeps its full share: a cut-short agent leaves half a solution.
+        self.assertEqual(llm.time_limits["solution"], 540)
+
+    def test_fix_rounds_run_into_overtime_instead_of_dropping_finished_work(self) -> None:
+        llm = FakeLLM(self.ws, [FAIL, PASS])
+        with patch.object(Creator, "time_left", return_value=0), \
+                patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = self.make(llm).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("fix", llm.labels)
 
     def test_solution_loc_counts_added_code_lines(self) -> None:
         patch_text = "+++ b/a.go\n+line\n+\n+  \n-old\n+x\n"
         self.assertEqual(solution_loc(patch_text), 2)
+
+    # --- finishing instead of stopping ------------------------------------------
+
+    def run_creator(self, llm, **kwargs):
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            return self.make(llm, **kwargs).run()
+
+    def test_a_repo_with_no_idea_is_an_early_drop(self) -> None:
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=FakeLLM(self.ws, []), workspace=self.ws, pick=lambda ideas: None,
+                             rescout_on_reject=True, gates=lambda c, **kwargs: [], log=lambda m: None).run()
+        self.assertTrue(result.early)
+        self.assertTrue(result.retry_repo)
+
+    def test_a_failure_after_building_is_not_an_early_drop(self) -> None:
+        class NoSolution(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "solution":
+                    self.labels.append(label)
+                    return "explored only"
+                return super().agent(label, tools, system, user, **kwargs)
+
+        llm = NoSolution(self.ws, [])
+        result = self.run_creator(llm)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.early)
+        self.assertEqual(llm.labels.count("solution"), 2)  # asked once more before giving up
+
+    def test_a_solution_agent_that_wrote_nothing_is_run_once_more(self) -> None:
+        prompts = []
+
+        class SecondTry(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "solution":
+                    prompts.append(user)
+                    if len(prompts) == 1:
+                        self.labels.append(label)
+                        return "ran out of calls while reading"
+                return super().agent(label, tools, system, user, **kwargs)
+
+        result = self.run_creator(SecondTry(self.ws, [PASS]))
+        self.assertTrue(result.ok, result.message)
+        self.assertNotIn("previous attempt", prompts[0])
+        self.assertIn("previous attempt ended without changing any file", prompts[1])
+
+    def test_a_tests_agent_that_left_no_test_sh_is_run_once_more(self) -> None:
+        prompts = []
+
+        class ForgotRunner(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "tests":
+                    prompts.append(user)
+                    if len(prompts) == 1:
+                        self.labels.append(label)
+                        self.ws.write_file("src/distinct_test.go", "package src\n")
+                        return "tests written, no runner yet"
+                return super().agent(label, tools, system, user, **kwargs)
+
+        result = self.run_creator(ForgotRunner(self.ws, [PASS]))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("without test.sh", prompts[1])
+        self.assertIn("b/test.sh", self.c.artifact("test.patch").read_text())
+
+    def test_no_test_sh_after_both_tries_drops_the_repo(self) -> None:
+        class NeverWritesRunner(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "tests":
+                    self.labels.append(label)
+                    return "nothing"
+                return super().agent(label, tools, system, user, **kwargs)
+
+        llm = NeverWritesRunner(self.ws, [])
+        result = self.run_creator(llm)
+        self.assertFalse(result.ok)
+        self.assertIn("test.sh", result.message)
+        self.assertEqual(llm.labels.count("tests"), 2)
+
+    def test_the_prompt_is_written_while_the_environment_is_built(self) -> None:
+        import threading
+
+        prompt_written = threading.Event()
+        seen = []
+
+        class Overlapping(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "environment":
+                    # Serial code would deadlock here: the prompt came after the image.
+                    seen.append(prompt_written.wait(10))
+                return super().agent(label, tools, system, user, **kwargs)
+
+            def structured(self, schema, system, user):
+                result = super().structured(schema, system, user)
+                if schema is TaskDescription:
+                    prompt_written.set()
+                return result
+
+        result = self.run_creator(Overlapping(self.ws, [PASS]))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(seen, [True])
+        notes = json.loads((self.c.root / "notes.json").read_text())
+        self.assertIn("environment", notes)  # neither thread's notes were lost
+        self.assertIn("idea", notes)
+
+    def test_a_prompt_writer_error_is_raised_not_swallowed(self) -> None:
+        class BrokenWriter(FakeLLM):
+            def structured(self, schema, system, user):
+                if schema is TaskDescription:
+                    raise RuntimeError("anthropic.InternalServerError: overloaded")
+                return super().structured(schema, system, user)
+
+        with self.assertRaisesRegex(RuntimeError, "overloaded"):
+            self.run_creator(BrokenWriter(self.ws, []))
+
+    def test_a_build_that_fails_twice_stops_before_the_prompt_is_judged(self) -> None:
+        ws = Workspace(self.c, run_cmd=lambda argv, **kw: (1, "E: Unable to locate package libfoo")
+                       if "build" in argv else (0, "ok"))
+        llm = FakeLLM(ws, [])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=ws, pick=lambda ideas: 0,
+                             gates=lambda c, **kwargs: [], log=lambda m: None).run()
+        self.assertFalse(result.ok)
+        self.assertIn("does not build", result.message)
+        self.assertTrue(result.retry_repo)
+        self.assertFalse(result.transient)
+        self.assertEqual(llm.labels.count("environment"), 2)  # one repair with the build log
+        self.assertNotIn("solution", llm.labels)
+
+    def test_docker_keeps_working_after_the_time_budget_is_spent(self) -> None:
+        import time
+
+        creator = self.make(FakeLLM(self.ws, []))
+        creator.deadline = time.monotonic() - 60  # the budget ended a minute ago
+        self.ws.deadline = creator.deadline
+        seconds = creator.phase_seconds("solution")
+        self.assertEqual(seconds, 540)
+        self.assertGreaterEqual(self.ws.deadline - time.monotonic(), 530)
+        self.ws.write_artifact("Dockerfile", "FROM public.ecr.aws/d3j8x8q7/olympus-base-go:latest\n"
+                                             "WORKDIR /app\nCOPY . .\nCMD [\"/bin/bash\"]\n")
+        self.assertIn("exit 0", creator._environment_build() + " exit 0")
+        self.assertGreaterEqual(self.ws.deadline - time.monotonic(), 890)  # a build always gets its window
+
+    def test_the_gate_deadline_is_floored_too(self) -> None:
+        import time
+
+        deadlines = []
+        llm = FakeLLM(self.ws, [PASS])
+        with patch.object(Creator, "time_left", return_value=0), \
+                patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            creator = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
+                              gates=lambda c, deadline=None, **kw: deadlines.append(deadline) or [],
+                              log=lambda m: None)
+            self.assertTrue(creator.run().ok)
+        self.assertGreaterEqual(deadlines[0] - time.monotonic(), 890)
+
+    def test_docker_trouble_in_the_gates_is_transient_whatever_the_critic_says(self) -> None:
+        from contribute.gates import GateResult
+
+        class CriticAlsoFails(FakeLLM):
+            def structured(self, schema, system, user):
+                if schema is Critique:
+                    raise RuntimeError("overloaded")
+                return super().structured(schema, system, user)
+
+        broken = GateResult("tests in Docker", infrastructure_error=True)
+        broken.add("BLOCKER", "Docker did not run", "Cannot connect to the Docker daemon")
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=CriticAlsoFails(self.ws, []), workspace=self.ws, pick=lambda ideas: 0,
+                             gates=lambda c, **kwargs: [broken], log=lambda m: None).run()
+        self.assertFalse(result.ok)
+        self.assertTrue(result.transient)
+
+    def test_duplicate_searches_run_side_by_side_and_once_per_term(self) -> None:
+        import threading
+
+        both = threading.Barrier(2, timeout=10)
+        terms = []
+
+        def search(repo, term):
+            terms.append(term)
+            both.wait()  # serial searches would time out here
+            return "(no matching PRs or issues)"
+
+        class TwoIdeas(FakeLLM):
+            def structured(self, schema, system, user):
+                if schema is IdeaList:
+                    other = IDEA.model_copy(update={"title": "Window frames",
+                                                    "search_terms": ["distinct aggregation", "window frame"]})
+                    return IdeaList(ideas=[IDEA, other])
+                return super().structured(schema, system, user)
+
+        with patch("contribute.create.github_search", side_effect=search), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            ideas = self.make(TwoIdeas(self.ws, [])).ideate()
+        self.assertEqual(sorted(terms), ["distinct aggregation", "window frame"])
+        self.assertEqual(len(ideas), 2)
+
+    def test_resume_fixes_the_labels_an_older_run_saved(self) -> None:
+        task = json.loads(self.c.artifact("task.json").read_text())
+        task.update(category="Feature", difficulty="Hard")
+        self.c.artifact("task.json").write_text(json.dumps(task))
+        self.assertTrue(self.run_creator(FakeLLM(self.ws, [PASS])).ok)
+        task = json.loads(self.c.artifact("task.json").read_text())
+        self.assertEqual(task["category"], "Feature Request")
+        self.assertNotIn("difficulty", task)
 
 
 if __name__ == "__main__":

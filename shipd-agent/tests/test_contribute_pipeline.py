@@ -191,8 +191,8 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(all(sum(mix.values()) == 1 for mix in launches))
         self.assertEqual(launches[0], {"Orion": 1})
         self.assertEqual(launches[-1], {"Vega": 1})
-        # 4 scope + 0.5 image + 24 quality + 104 rollouts + 30 Trial QA
-        self.assertEqual(self.c.tokens_spent(), 162.5)
+        # 0.5 prechecks + 4 scope + 0.5 image + 30 quality + 104 rollouts + 30 Trial QA
+        self.assertEqual(self.c.tokens_spent(), 169)
         self.assertEqual(load_contribution(self.c.id).stage, "submitted")
         self.assertEqual(self.asked, [])  # auto: nothing asked
 
@@ -202,7 +202,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(outcome.ok, outcome.message)
         launches = [call[1] for call in shipd.calls if call[0] == "runs_start"]
         self.assertEqual(launches, [{"Orion": 4, "Vega": 4}])
-        self.assertEqual(self.c.tokens_spent(), 162.5)
+        self.assertEqual(self.c.tokens_spent(), 169)
 
     def test_image_builds_alongside_prechecks(self) -> None:
         shipd = FakeShipd(run_script=GOOD_SCRIPT)
@@ -226,10 +226,11 @@ class PipelineTests(unittest.TestCase):
         shipd = Lossy()
         outcome = self.make(shipd).run()
         self.assertIn("did not save", outcome.message)
-        self.assertIn("approach.md", outcome.message)
+        self.assertIn("solution.patch", outcome.message)
+        self.assertNotIn("approach.md", outcome.message)  # optional: reported, not blocking
         self.c = load_contribution(self.c.id)
         outcome = self.make(shipd).run()
-        self.assertIn("approach.md", outcome.message)
+        self.assertIn("solution.patch", outcome.message)
         self.assertEqual(shipd.names(), ["create", "push"])
 
     def test_submit_waits_for_confirmation_and_resumes_without_resubmitting(self) -> None:
@@ -317,7 +318,7 @@ class PipelineTests(unittest.TestCase):
         outcome = self.make(shipd, budget=10).run()
         self.assertIn("not approved", outcome.message)
         self.assertNotIn("run_all", shipd.names())
-        self.assertEqual(self.c.tokens_spent(), 4.5)
+        self.assertEqual(self.c.tokens_spent(), 5)  # prechecks, Scope Gate, image build
 
     def test_second_orion_pass_stops_early(self) -> None:
         shipd = FakeShipd(run_script={"Orion": [True, True]})
@@ -343,9 +344,10 @@ class PipelineTests(unittest.TestCase):
     def test_interactive_decline_spends_nothing(self) -> None:
         shipd = FakeShipd()
         outcome = self.make(shipd, auto=False, budget=None, answer=False).run()
-        self.assertIn("Scope Gate", outcome.message)
+        self.assertIn("prechecks", outcome.message)
         self.assertEqual(self.c.tokens_spent(), 0)
-        self.assertIn("4 Shipd tokens", self.asked[0])
+        self.assertIn("0.5 Shipd tokens", self.asked[0])
+        self.assertEqual(shipd.names(), ["create"])
 
     def test_changed_content_is_pushed_and_rechecked(self) -> None:
         shipd = FakeShipd()
@@ -394,9 +396,9 @@ class PipelineTests(unittest.TestCase):
         outcome = Pipeline(self.c, shipd, gate, gates=lambda c: [], confirm=lambda q: True,
                            log=self.logs.append).run()
         self.assertIn("GitHub account", outcome.message)
-        # Only the image build that started next to the prechecks is spent.
-        self.assertEqual(shared.spent, 0.5)
-        self.assertEqual(self.c.tokens_spent(), 0.5)
+        # Only the prechecks and the image build that started next to them are spent.
+        self.assertEqual(shared.spent, 1)
+        self.assertEqual(self.c.tokens_spent(), 1)
 
     def test_failed_local_gate_stops_before_shipd(self) -> None:
         failing = GateResult("Dockerfile")
@@ -414,7 +416,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_edit_after_rollouts_is_not_pushed_in_auto(self) -> None:
         shipd = FakeShipd(run_script={"Orion": [False]})
-        self.make(shipd, budget=4 + 0.5 + 24 + 16).run()  # stops after the first Orion run
+        self.make(shipd, budget=0.5 + 4 + 0.5 + 30 + 16).run()  # stops after the first Orion run
         self.assertEqual(len(shipd.runs), 1)
         self.c.artifact("description.md").write_text("tweaked\n", encoding="utf-8")
         outcome = self.make(shipd).run()
@@ -469,7 +471,7 @@ class PipelineTests(unittest.TestCase):
         for i in range(4):
             shipd.runs.append({"id": f"old{i}", "codename": "Orion", "status": "completed",
                                "verdict": "fail", "stale": True})
-        self.make(shipd, budget=4 + 0.5 + 24 + 16).run()
+        self.make(shipd, budget=0.5 + 4 + 0.5 + 30 + 16).run()
         launches = [c[1] for c in shipd.calls if c[0] == "runs_start"]
         self.assertEqual(launches, [{"Orion": 1}])  # starts over: stale runs ignored
 
@@ -712,6 +714,211 @@ class PipelineTests(unittest.TestCase):
         outcome = self.make(shipd).run()
         self.assertIn("blocklist", outcome.message)
         self.assertEqual(shipd.calls, [])
+
+
+    # --- fill a draft, run every check, wait, verify, submit ---------------------
+
+    def test_old_labels_are_fixed_before_the_draft_is_filled(self) -> None:
+        self.c.artifact("task.json").write_text(
+            json.dumps({"title": "t", "category": "Feature", "difficulty": "Hard"}), encoding="utf-8")
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.saved["task"], {"title": "t", "category": "Feature Request"})
+
+    def test_relabelling_does_not_rerun_the_local_gates(self) -> None:
+        self.c.artifact("task.json").write_text(json.dumps({"title": "t", "category": "Bug"}), encoding="utf-8")
+        self.c.gates = {"content": artifacts_hash(self.c), "ok": True}
+        self.c.save()
+        ran = []
+        pipeline = self.make(FakeShipd(run_script=GOOD_SCRIPT), auto_submit=True)
+        pipeline.gates = lambda c: ran.append(1) or []
+        self.assertTrue(pipeline.run().ok)
+        self.assertEqual(ran, [])
+        self.assertEqual(json.loads(self.c.artifact("task.json").read_text())["category"], "Bugfix")
+
+    def test_an_empty_draft_is_filled_instead_of_creating_another(self) -> None:
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        pipeline = self.make(shipd, auto_submit=True)
+        pipeline.adopt_draft = lambda: "d" * 32
+        outcome = pipeline.run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertNotIn("create", shipd.names())
+        self.assertEqual(shipd.names()[0], "push")
+        self.assertEqual(load_contribution(self.c.id).challenge_id, "d" * 32)
+        self.assertIn("solutionPatch", shipd.saved["files"])
+        self.assertTrue(shipd.submitted)
+
+    def test_no_draft_to_adopt_creates_one(self) -> None:
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        pipeline = self.make(shipd, auto_submit=True)
+        pipeline.adopt_draft = lambda: None
+        self.assertTrue(pipeline.run().ok)
+        self.assertEqual(shipd.names()[0], "create")
+
+    def test_a_wait_that_times_out_keeps_waiting_in_the_same_round(self) -> None:
+        # The CLI reports its own timeout as exit 1 ("Timed out waiting for checks.").
+        clock = [0.0]
+        waits = []
+
+        class SlowChecks(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                waits.append(timeout_min)
+                clock[0] += timeout_min * 60
+                if len(waits) < 3:
+                    raise ShipdCliError(["checks", "wait"], 1, "Timed out waiting for checks.")
+
+        pipeline = self.make(SlowChecks())
+        pipeline.c.challenge_id = CHALLENGE
+        with patch("contribute.pipeline.time.monotonic", lambda: clock[0]):
+            pipeline._wait()
+        self.assertEqual(len(waits), 3)
+
+    def test_a_wait_stops_asking_at_its_overall_limit(self) -> None:
+        clock = [0.0]
+        waits = []
+
+        class NeverDone(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                waits.append(timeout_min)
+                clock[0] += timeout_min * 60
+                raise ShipdCliError(["checks", "wait"], 1, "Timed out waiting for checks.")
+
+        pipeline = self.make(NeverDone())
+        pipeline.c.challenge_id = CHALLENGE
+        pipeline.wait_timeout_min = 2 * WAIT_CHUNK_MIN
+        with patch("contribute.pipeline.time.monotonic", lambda: clock[0]):
+            pipeline._wait()
+        self.assertEqual(sum(waits), 2 * WAIT_CHUNK_MIN)
+
+    def test_prechecks_reported_per_stage_are_waited_for(self) -> None:
+        class StagedPrechecks(FakeShipd):
+            started = False
+
+            def run_prechecks(self, challenge_id):
+                self.calls.append(("prechecks",))
+                self.started = True
+
+            def checks_view(self, challenge_id):
+                view = super().checks_view(challenge_id)
+                if self.started and self.criteria["prechecks"] == "pending":
+                    view["prechecks"] = {"descriptionLint": {"status": "running"}, "patchApply": {"status": "passed"}}
+                return view
+
+            def wait(self, challenge_id, *, timeout_min=180):
+                if self.started:
+                    self.criteria["prechecks"] = "passed"
+                super().wait(challenge_id, timeout_min=timeout_min)
+
+        shipd = StagedPrechecks(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.names().count("prechecks"), 1)  # paid once, not once per round
+
+    def test_a_failed_image_build_is_repaired_from_shipds_build_error(self) -> None:
+        from contribute.create import CreateResult
+
+        class BrokenImage(FakeShipd):
+            broken = True
+
+            def image_status(self, challenge_id):
+                if self.broken and self.image != "none":
+                    return {"image": {"hasImage": False, "lastBuildFailedForCurrentInputs": True},
+                            "build": {"status": "failed", "error": "apt-get: unable to locate package libfoo"}}
+                return super().image_status(challenge_id)
+
+        shipd = BrokenImage(run_script=GOOD_SCRIPT)
+        feedback = []
+
+        def revise(c, text):
+            feedback.append(text)
+            c.artifact("Dockerfile").write_text("FROM fixed\n", encoding="utf-8")
+            shipd.broken = False
+            shipd.image = "none"
+            return CreateResult(True, "revised")
+
+        outcome = self.make(shipd, auto_submit=True, reviser=revise).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(len(feedback), 1)
+        self.assertIn("libfoo", feedback[0])
+        self.assertEqual(shipd.names().count("image_build"), 2)
+
+    def test_a_failed_image_build_without_a_reviser_names_the_error(self) -> None:
+        class BrokenImage(FakeShipd):
+            def image_status(self, challenge_id):
+                if self.image != "none":
+                    return {"image": {"lastBuildFailedForCurrentInputs": True},
+                            "build": {"status": "failed", "error": "no space left on device"}}
+                return super().image_status(challenge_id)
+
+        outcome = self.make(BrokenImage()).run()
+        self.assertFalse(outcome.ok)
+        self.assertIn("no space left", outcome.message)
+
+    def test_a_failed_rebuild_check_stops_before_the_rollouts_are_paid(self) -> None:
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        shipd.criteria["rebuildSafe"] = "failed"
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertFalse(outcome.ok)
+        self.assertIn("rebuild check", outcome.message)
+        self.assertNotIn("runs_start", shipd.names())
+        self.assertEqual(self.c.tokens_spent(), 35)  # checks only
+
+    def test_shipds_rollout_verdicts_win_over_the_local_run_list(self) -> None:
+        class OddVerdicts(FakeShipd):
+            # Runs whose verdict words this agent cannot read.
+            def runs_list(self, challenge_id):
+                return {"runs": [dict(r, verdict="resolved-ish") if r["status"] == "completed" else r
+                                 for r in self.runs]}
+
+        shipd = OddVerdicts(run_script=GOOD_SCRIPT)
+        for cid in ("agentSolvable", "agentCodenameCoverage", "agentPassSequenceLength", "agentPassRate"):
+            shipd.criteria[cid] = "passed"
+        from contribute.pipeline import ROLLOUT_CRITERIA
+        for cid in ROLLOUT_CRITERIA:
+            shipd.criteria[cid] = "passed"
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertNotIn("runs_start", shipd.names())  # nothing more bought
+
+    def test_a_default_budget_grows_by_what_a_repair_must_recheck(self) -> None:
+        from contribute.create import CreateResult
+
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        shipd.quality_verdict = "fail"
+        shipd.checks_view_base = shipd.checks_view
+
+        def view(challenge_id):
+            v = shipd.checks_view_base(challenge_id)
+            v["dynamicChecks"] = {"feedback": "Tests do not cover the null case."}
+            return v
+
+        shipd.checks_view = view
+
+        def revise(c, text):
+            c.artifact("test.patch").write_text("better tests\n", encoding="utf-8")
+            shipd.quality_verdict = "pass"
+            for key in shipd.criteria:
+                shipd.criteria[key] = "pending"
+            shipd.image = "none"
+            return CreateResult(True, "revised")
+
+        shared = SharedBudget(169)
+        gate = SpendGate(self.c, auto=True, budget=169, confirm=lambda q: True, log=self.logs.append,
+                         shared=shared, flexible=True)
+        outcome = Pipeline(self.c, shipd, gate, auto_submit=True, gates=lambda c: [], reviser=revise,
+                           confirm=lambda q: True, log=self.logs.append).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(gate.budget, 169 + 35)  # prechecks, Scope Gate, image, quality once more
+        self.assertEqual(shared.total, 169 + 35)
+        self.assertEqual(self.c.tokens_spent(), 169 + 35)
+
+    def test_a_budget_the_user_named_is_never_raised(self) -> None:
+        self.c.pushed_hash = "h"
+        self.c.record_spend("Scope Gate", 4, content="h")
+        gate = SpendGate(self.c, auto=True, budget=50, confirm=lambda q: True, log=self.logs.append)
+        self.assertEqual(gate.allow_recheck(), 0)
+        self.assertEqual(gate.budget, 50)
 
 
 if __name__ == "__main__":

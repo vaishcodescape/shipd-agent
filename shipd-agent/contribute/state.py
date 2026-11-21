@@ -60,17 +60,48 @@ ARTIFACT_FILES: tuple[str, ...] = (
     "environment.md",
 )
 
-# task.json fields the editor needs besides what the agents write. The page's
-# exact Category/Difficulty labels are not published; override them in .env.
-DEFAULT_CATEGORY = "Feature"
-DEFAULT_DIFFICULTY = "Hard"
+# The Olympus editor's Category options (read from the page on 2026-11-22). A
+# label it does not list leaves Category empty, and the page then refuses to
+# run any check ("Fill in required fields first").
+CATEGORIES: tuple[str, ...] = ("Feature Request", "Bugfix", "Refactor")
+DEFAULT_CATEGORY = "Feature Request"
+_CATEGORY_ALIASES = {
+    "feature": "Feature Request", "featurerequest": "Feature Request", "enhancement": "Feature Request",
+    "bug": "Bugfix", "bugfix": "Bugfix", "fix": "Bugfix",
+    "refactor": "Refactor", "refactoring": "Refactor",
+}
+
+
+def normalize_category(raw: object) -> str:
+    """The page's label for ``raw`` ("Feature" → "Feature Request"); the default when unknown."""
+    key = re.sub(r"[^a-z]", "", str(raw or "").lower())
+    return _CATEGORY_ALIASES.get(key, DEFAULT_CATEGORY)
 
 
 def task_defaults() -> dict[str, str]:
-    return {
-        "category": os.getenv("CONTRIB_CATEGORY", "").strip() or DEFAULT_CATEGORY,
-        "difficulty": os.getenv("CONTRIB_DIFFICULTY", "").strip() or DEFAULT_DIFFICULTY,
-    }
+    """task.json fields the editor needs besides what the agents write.
+
+    The Olympus editor has no Difficulty field, so one is sent only when
+    CONTRIB_DIFFICULTY names it.
+    """
+    defaults = {"category": normalize_category(os.getenv("CONTRIB_CATEGORY", "").strip() or DEFAULT_CATEGORY)}
+    difficulty = os.getenv("CONTRIB_DIFFICULTY", "").strip()
+    if difficulty:
+        defaults["difficulty"] = difficulty
+    return defaults
+
+
+def normalize_task(task: dict) -> dict:
+    """``task`` with the labels the editor accepts (earlier versions wrote
+    category "Feature" and a guessed difficulty "Hard")."""
+    fixed = dict(task)
+    defaults = task_defaults()
+    fixed["category"] = normalize_category(fixed.get("category")) if fixed.get("category") else defaults["category"]
+    if "difficulty" in defaults:
+        fixed.setdefault("difficulty", defaults["difficulty"])
+    else:
+        fixed.pop("difficulty", None)
+    return fixed
 
 
 def _now() -> str:
@@ -185,6 +216,22 @@ class Contribution:
         tmp.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.state_path)
         return self.state_path
+
+
+def repair_task_file(c: Contribution) -> bool:
+    """Give artifacts/task.json the labels the editor accepts; True when it changed."""
+    path = c.artifact("task.json")
+    try:
+        task = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(task, dict):
+        return False
+    fixed = normalize_task(task)
+    if fixed == task:
+        return False
+    path.write_text(json.dumps(fixed, indent=2) + "\n", encoding="utf-8")
+    return True
 
 
 def load_contribution(contribution_id: str) -> Contribution:

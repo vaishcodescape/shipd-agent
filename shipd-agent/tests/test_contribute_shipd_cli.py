@@ -215,3 +215,107 @@ class TimeoutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DraftAndFieldTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def write(self, task: dict, **files: str) -> None:
+        import json
+
+        (self.dir / "task.json").write_text(json.dumps(task))
+        for name, text in files.items():
+            (self.dir / name.replace("_", ".")).write_text(text)
+
+    def test_required_and_optional_differences_are_told_apart(self) -> None:
+        from contribute.shipd_cli import field_differences, unsaved_fields
+
+        self.write({"title": "T", "category": "Bugfix", "estimatedLOC": 40},
+                   description_md="Prompt\n", approach_md="How\n")
+        saved = {"task": {"title": "T"}, "files": {"description": "Prompt"}}
+        required, optional = field_differences(saved, self.dir)
+        self.assertEqual(required, ["category"])
+        self.assertEqual(sorted(optional), ["approach.md", "estimatedLOC"])
+        self.assertEqual(unsaved_fields(saved, self.dir), ["category"])
+
+    def test_the_editors_normalised_values_count_as_saved(self) -> None:
+        from contribute.shipd_cli import field_differences
+
+        self.write({"title": "T", "language": "TypeScript", "githubRepoUrl": "https://github.com/Acme/DB.git",
+                    "githubCommitHash": "ABC123"}, description_md="Line one\r\nLine two\n\n")
+        saved = {"task": {"title": "T", "language": "typescript", "githubRepoUrl": "https://github.com/acme/db/",
+                          "githubCommitHash": "abc123"},
+                 "files": {"description": "Line one\nLine two"}}
+        self.assertEqual(field_differences(saved, self.dir), ([], []))
+
+    def test_unreadable_saved_content_reports_everything(self) -> None:
+        from contribute.shipd_cli import unsaved_fields
+
+        self.write({"title": "T"}, Dockerfile="FROM x\n")
+        self.assertEqual(unsaved_fields(None, self.dir), ["title", "Dockerfile"])
+
+    def test_untitled_drafts_are_found_oldest_first(self) -> None:
+        from contribute.shipd_cli import untitled_drafts
+
+        rows = [
+            {"_id": "b" * 32, "title": "Untitled problem draft", "status": "draft", "_creationTime": 2},
+            {"_id": "a" * 32, "title": "Untitled problem draft", "status": "draft", "_creationTime": 1},
+            {"_id": "c" * 32, "title": "Untitled problem draft", "status": "draft", "archived": True},
+            {"_id": "d" * 32, "title": "Real task", "status": "draft"},
+            {"_id": "e" * 32, "title": "Untitled problem draft", "status": "submitted"},
+            "junk",
+        ]
+        self.assertEqual(untitled_drafts(rows), ["a" * 32, "b" * 32])
+        self.assertEqual(untitled_drafts({"problems": rows}), ["a" * 32, "b" * 32])
+        self.assertEqual(untitled_drafts(None), [])
+
+    def test_only_a_draft_nobody_wrote_into_is_empty(self) -> None:
+        from contribute.shipd_cli import draft_is_empty
+
+        self.assertTrue(draft_is_empty({"task": {"title": "Untitled problem draft"}, "files": {}}))
+        self.assertTrue(draft_is_empty({"task": {"title": "x", "language": ""}}))
+        self.assertFalse(draft_is_empty({"task": {"title": "x", "language": "Go"}, "files": {}}))
+        self.assertFalse(draft_is_empty({"task": {}, "files": {"description": "words"}}))
+        self.assertFalse(draft_is_empty(None))  # unreadable: never overwrite it
+
+    def test_image_failure_reads_build_and_rebuild_errors(self) -> None:
+        from contribute.shipd_cli import image_failure
+
+        self.assertEqual(image_failure({"image": {"hasImage": True}, "build": None}), "")
+        self.assertEqual(image_failure("nope"), "")
+        build = image_failure({"image": {"lastBuildFailedForCurrentInputs": True},
+                               "build": {"status": "failed", "error": "step 4 failed"}})
+        self.assertIn("step 4 failed", build)
+        # An error left over from a build of older inputs is not a failure of this content.
+        self.assertEqual(image_failure({"image": {}, "build": {"status": "succeeded", "error": "old"}}), "")
+        rebuild = image_failure({"image": {"harborStatus": "failed", "harborWarnings": ["unpinned pip"]}})
+        self.assertIn("unpinned pip", rebuild)
+
+    def test_wait_timeout_is_told_from_a_failed_job(self) -> None:
+        timeout = ShipdCliError(["checks", "wait", "ch1"], 1, "Timed out waiting for checks.")
+        failed = ShipdCliError(["checks", "wait", "ch1"], 1, "1 run failed")
+        other = ShipdCliError(["problems", "push"], 1, "Timed out waiting for checks.")
+        self.assertTrue(timeout.wait_timed_out)
+        self.assertFalse(timeout.transient)
+        self.assertFalse(failed.wait_timed_out)
+        self.assertFalse(other.wait_timed_out)
+
+    def test_general_tokens_flag_goes_on_paid_commands_only(self) -> None:
+        runner = FakeRunner()
+        cli = ShipdCli(runner=runner, use_general_tokens=True)
+        cli.run_scope_gate("ch1", confirmed=True)
+        cli.runs_start("ch1", {"Orion": 1}, confirmed=True)
+        cli.checks_view("ch1")
+        self.assertIn("--use-general-tokens", runner.calls[0])
+        self.assertIn("--use-general-tokens", runner.calls[1])
+        self.assertNotIn("--use-general-tokens", runner.calls[2])
+        plain = FakeRunner()
+        ShipdCli(runner=plain, use_general_tokens=False).run_scope_gate("ch1", confirmed=True)
+        self.assertNotIn("--use-general-tokens", plain.calls[0])
