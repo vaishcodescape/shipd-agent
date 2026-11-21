@@ -122,6 +122,31 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertIn("need the LLM", out)
         discover.assert_not_called()
 
+    def test_discovered_repos_searches_github_when_cache_runs_short(self) -> None:
+        from contribute.cli import discovered_repos
+        from contribute.discover import RepoCandidate
+
+        found = [RepoCandidate(repo=r, language="Python", stars=3000, license="MIT",
+                               pushed_at="2026-11-01T00:00:00Z", default_branch="main")
+                 for r in ("acme/a", "acme/b", "acme/c")]
+        with patch("contribute.discover.cached_repo_ranking", return_value=["acme/used", "acme/a"]), \
+                patch("contribute.discover.discover_enough", return_value=found) as search, \
+                patch("contribute.discover.save_discovery") as save, \
+                redirect_stdout(StringIO()):
+            repos = discovered_repos(2, used={"acme/used"})
+        self.assertEqual(repos, ["acme/a", "acme/b", "acme/c"])  # the rest are spares
+        self.assertEqual(search.call_args.args[0], 2)
+        self.assertEqual(search.call_args.kwargs["exclude"], {"acme/used"})
+        save.assert_called_once()
+
+    def test_discovered_repos_reuses_a_cache_with_enough(self) -> None:
+        from contribute.cli import discovered_repos
+
+        with patch("contribute.discover.cached_repo_ranking", return_value=["acme/a", "acme/b"]), \
+                patch("contribute.discover.discover_enough") as search:
+            self.assertEqual(discovered_repos(2, used=set()), ["acme/a", "acme/b"])
+        search.assert_not_called()
+
     def test_auto_budget_is_one_more_attempt_after_earlier_spend(self) -> None:
         c = Contribution(id="acme-widgets-1", repo="acme/widgets")
         c.record_spend("first attempt", 194.5)
