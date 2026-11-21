@@ -147,7 +147,7 @@ class PipelineTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def make(self, shipd, *, auto=True, budget=500.0, answer=True, auto_submit=False, saver=True,
-             run_reviewer=None, reviser=None):
+             run_reviewer=None, reviser=None, cleanup=None):
         def confirm(question: str) -> bool:
             self.asked.append(question)
             return answer
@@ -155,7 +155,7 @@ class PipelineTests(unittest.TestCase):
         gate = SpendGate(self.c, auto=auto, budget=budget, confirm=confirm, log=self.logs.append)
         return Pipeline(
             self.c, shipd, gate, auto_submit=auto_submit, token_saver=saver,
-            gates=lambda c: [], run_reviewer=run_reviewer, reviser=reviser,
+            gates=lambda c: [], run_reviewer=run_reviewer, reviser=reviser, cleanup=cleanup,
             confirm=confirm, log=self.logs.append,
         )
 
@@ -357,6 +357,24 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(launches, [{"Nova": 1}])  # starts over: stale runs ignored
 
     # --- after submit: accepted, pending, returned ------------------------------
+
+    def test_disk_is_freed_only_after_submit(self) -> None:
+        cleaned = []
+        outcome = self.make(FakeShipd(run_script=GOOD_SCRIPT), auto_submit=True,
+                            cleanup=lambda c: cleaned.append(c.stage)).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(cleaned, ["submitted"])
+
+        cleaned.clear()
+        self.c = Contribution(id="acme-widgets-2", repo="acme/widgets", base_commit="abc")
+        self.c.artifacts_dir.mkdir(parents=True)
+        for name in ARTIFACT_FILES:
+            self.c.artifact(name).write_text(f"{name} content\n", encoding="utf-8")
+        self.c.save()
+        outcome = self.make(FakeShipd(run_script=GOOD_SCRIPT), answer=False,
+                            cleanup=lambda c: cleaned.append(c.stage)).run()
+        self.assertFalse(outcome.ok)
+        self.assertEqual(cleaned, [])  # not submitted: keep everything to resume
 
     def submitted(self, shipd) -> None:
         self.c.challenge_id = CHALLENGE

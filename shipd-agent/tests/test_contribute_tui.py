@@ -17,19 +17,29 @@ class BoardTests(unittest.TestCase):
         out = io.StringIO()
         board = tui.Board(stream=out, live=False)
         board.add("c1", "acme/widgets")
+        board.step("c1", "env")
         board.step("c1", "solution")
         board.step("c1", "solution")
         board.log("c1", "Implementing the solution…")
-        board.finish("c1", True, "Submitted ch_1.")
+        board.finish("c1", False, "The solution agent changed no files.")
         lines = out.getvalue().splitlines()
         self.assertEqual(
             lines,
             [
+                "[acme/widgets] ✓ Pick idea (0s)",
+                f"[acme/widgets] ▸ step 2/{len(tui.STEPS)}: Docker env",
+                "[acme/widgets] ✓ Docker env (0s)",
+                "[acme/widgets] − Task prompt (skipped)",
                 f"[acme/widgets] ▸ step 4/{len(tui.STEPS)}: Solution",
                 "[acme/widgets] Implementing the solution…",
-                "[acme/widgets] ✓ done: Submitted ch_1.",
+                "[acme/widgets] ✗ Solution (0s) — The solution agent changed no files.",
             ],
         )
+
+    def test_step_lines_time_the_step_not_the_row(self) -> None:
+        row = tui.Row(key="c1", label="acme/widgets", step="env", started=0.0, step_started=100.0)
+        self.assertEqual(tui.moved_lines(row, "prompt", 292.0), ["✓ Docker env (3m12s)"])
+        self.assertEqual(tui.finished_line(row, True, "", 160.0), "✓ Docker env (1m00s)")
 
     def test_resumed_contribution_starts_at_its_stage(self) -> None:
         board = tui.Board(stream=io.StringIO(), live=False)
@@ -88,11 +98,14 @@ class EventBoardTests(unittest.TestCase):
             board.finish("c1", False, "content not ready")
         events = self.events(out)
         self.assertEqual([e["type"] for e in events],
-                         ["board", "add", "stats", "step", "log", "stats", "finish", "stop"])
+                         ["board", "add", "stats", "log", "step", "log", "stats", "log", "finish", "stop"])
         self.assertEqual(events[0]["steps"][0], ["idea", "Pick idea"])
         self.assertEqual(events[1], {"type": "add", "key": "c1", "label": "acme/widgets", "step": "env"})
-        self.assertEqual(events[5], {"type": "stats", "tokens": {"c1": 16}, "spent": 16, "total": 389})
-        self.assertEqual(events[6], {"type": "finish", "key": "c1", "ok": False, "message": "content not ready"})
+        # The finished step is logged before the board moves on, like the reviewer's ✓ list.
+        self.assertEqual(events[3], {"type": "log", "key": "c1", "message": "✓ Docker env (0s)"})
+        self.assertEqual(events[6], {"type": "stats", "tokens": {"c1": 16}, "spent": 16, "total": 389})
+        self.assertEqual(events[7], {"type": "log", "key": "c1", "message": "✗ Task prompt (0s) — content not ready"})
+        self.assertEqual(events[8], {"type": "finish", "key": "c1", "ok": False, "message": "content not ready"})
 
     def test_ask_sends_plain_prompt_and_reads_stdin(self) -> None:
         out = io.StringIO()

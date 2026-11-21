@@ -31,6 +31,7 @@ from contribute.agents import (
     REVISION_SYSTEM,
     step_budget,
 )
+from contribute.cleanup import ensure_clone
 from contribute.discover import fetch_opportunities
 from contribute.gates import GateResult, format_gates, gates_passed, run_local_gates
 from contribute.scout import ALLOWED_LANGUAGES
@@ -335,6 +336,7 @@ class Creator:
 
     def run(self) -> CreateResult:
         c = self.c
+        ensure_clone(c, log=self.log)
         if "idea" not in self.notes:
             self.progress("idea")
             self.log("Scouting the repo for task ideas…")
@@ -447,6 +449,8 @@ class Creator:
     def revise(self, feedback: str) -> CreateResult:
         """Rework the content after a revert / change request, then self-check."""
         self.progress("self_check")
+        # The clone and image were removed after submit; the patches hold the work.
+        ensure_clone(self.c, log=self.log)
         build = self.ws.ensure_image()
         if build_exit_code(build) != 0:
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])

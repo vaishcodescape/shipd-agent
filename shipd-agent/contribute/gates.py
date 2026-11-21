@@ -9,10 +9,12 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -397,10 +399,17 @@ def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[i
             return 1, f"docker build exit 1\n{err}"
         context = tree if tree is not None else c.repo_dir
         try:
-            return run_cmd(argv + [str(context)], cwd=context, timeout=timeout)
+            code, out = run_cmd(argv + [str(context)], cwd=context, timeout=timeout)
         finally:
             if tree is not None:
                 shutil.rmtree(tree, ignore_errors=True)
+        if code == 0:
+            # A rebuild leaves the replaced image's layers in BuildKit's cache:
+            # a few rebuilds of a Rust image filled a 228 GB disk with 16 GB.
+            # Without -a only cache no image uses is dropped.
+            run_cmd(["docker", "builder", "prune", "-f"], timeout=300)
+            run_cmd(["docker", "image", "prune", "-f"], timeout=300)
+        return code, out
 
 
 def inspect_built_image(run_cmd, tag: str) -> tuple[bool, str | None]:
@@ -449,6 +458,7 @@ class PatchedImageRunner:
         self.run_timeout = run_timeout
         self.tag = image_tag(c)
         self.had_image = False
+        self.volumes: set[str] = set()
 
     def build(self) -> tuple[int, str]:
         exists, label = inspect_built_image(self.run_cmd, self.tag)
@@ -468,21 +478,52 @@ class PatchedImageRunner:
         output.parent.mkdir(parents=True, exist_ok=True)
         apply = 'git apply "$1" 2>/dev/null || patch -p1 --forward < "$1"'
         steps = [f'apply_patch() {{ {apply}; }}', f"apply_patch {PATCH_MOUNT}/test.patch"]
+        patches = [self.c.artifact("test.patch")]
         if with_solution:
             steps.append(f"apply_patch {PATCH_MOUNT}/solution.patch")
+            patches.append(self.c.artifact("solution.patch"))
+        # Build output is cached per exact source tree: one volume for the tree
+        # without the solution and one with it, named by the patches' content,
+        # so a cache never holds a build of other sources. git apply stamps the
+        # files it writes with the current time, which would make cargo rebuild
+        # every run; pinning them to a fixed old time lets the second and later
+        # runs of the same tree reuse the first one's build.
+        touched = sorted({p for patch in patches for p in patched_paths(patch)})
+        if touched:
+            steps.append("touch -c -d @946684800 -- " + " ".join(shlex.quote(p) for p in touched))
         steps.append(f"./test.sh --output_path {output} {mode}")
         script = "cd /app && " + " && ".join(steps[:-1]) + f" && {steps[-1]}"
+        volume = self.target_volume(patches)
+        self.volumes.add(volume)
+        name = f"{self.tag}-gate-{uuid.uuid4().hex[:8]}"
         argv = [
-            "docker", "run", "--rm", "--platform", PLATFORM, "--network", "none",
+            "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--network", "none",
             "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
             "-v", f"{output.parent}:{output.parent}",
+            "-v", f"{volume}:/app/target",
             self.tag, "/bin/bash", "-c", script,
         ]
-        return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
+        code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
+        if code == 124:
+            # Killing the docker client leaves the container running.
+            self.run_cmd(["docker", "rm", "-f", name], timeout=60)
+        return code, out
+
+    def target_volume(self, patches: list[Path]) -> str:
+        digest = hashlib.sha256(b"".join(_read(p).encode() for p in patches)).hexdigest()[:12]
+        return f"{self.tag}-gate-{len(patches)}-{digest}"
 
     def cleanup(self) -> None:
+        if self.volumes:
+            self.run_cmd(["docker", "volume", "rm", "-f", *sorted(self.volumes)], timeout=120)
+            self.volumes.clear()
         if not self.had_image:
             self.run_cmd(["docker", "rmi", "-f", self.tag], timeout=120)
+
+
+def patched_paths(patch: Path) -> list[str]:
+    """Files a git diff writes (new or changed; not deleted ones)."""
+    return re.findall(r"^\+\+\+ b/(.+?)\s*$", _read(patch), flags=re.M)
 
 
 def mechanical_gate(

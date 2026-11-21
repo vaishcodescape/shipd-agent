@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 from typing import Any, Callable, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from review.config import ReviewConfig, get_review_config
 from review.llm import make_chat_model
+from contribute.tui import format_duration
 
 # Builders write whole files in one tool call, so they need far more output
 # than the review explore pass (4,096 tokens).
@@ -46,6 +48,7 @@ class LLM:
     def __init__(self, config: ReviewConfig | None = None, *, log: Callable[[str], None] = print) -> None:
         self.config = contributor_config(config)
         self.log = log
+        self._calls: dict[str, float] = {}  # tool_call_id → when it was asked for
 
     def agent(self, label: str, tools: list, system: str, user: str, *, max_steps: int) -> str:
         """Run this contribution's deep agent; returns its final notes.
@@ -86,11 +89,27 @@ class LLM:
     def _log_message(self, label: str, msg: BaseMessage) -> None:
         if isinstance(msg, AIMessage):
             for call in msg.tool_calls or []:
-                args = json.dumps(call.get("args", {}), default=str)
-                self.log(f"[{label}] → {call['name']}({args[:160]}{'…' if len(args) > 160 else ''})")
+                self._calls[call.get("id") or ""] = time.monotonic()
+                self.log(f"[{label}] → {call['name']} {describe_args(call.get('args') or {})}")
         elif isinstance(msg, ToolMessage):
             text = msg.content if isinstance(msg.content, str) else str(msg.content)
-            self.log(f"[{label}] ← {msg.name} ({len(text)} chars) {' '.join(text.split())[:120]}")
+            started = self._calls.pop(msg.tool_call_id or "", None)
+            took = f" · {format_duration(time.monotonic() - started)}" if started is not None else ""
+            self.log(f"[{label}] ← {msg.name}{took} · {' '.join(text.split())[:120]}")
+
+
+# The argument that says what a tool call does, in the order tried.
+_MAIN_ARGS = ("command", "path", "pattern", "query", "name")
+
+
+def describe_args(args: dict) -> str:
+    """``cargo test -p core`` rather than ``{"command": "cargo test -p core", ...}``."""
+    main = next((k for k in _MAIN_ARGS if isinstance(args.get(k), str)), None)
+    if main is not None:
+        text = " ".join(args[main].split())
+    else:
+        text = json.dumps(args, default=str) if args else ""
+    return text[:160] + ("…" if len(text) > 160 else "")
 
 
 def final_text(messages: list[BaseMessage]) -> str:
@@ -266,6 +285,19 @@ workspace there can take hours and is the usual reason creation looks stuck:
 - The image is built from the clean commit, not from files you edit afterwards.
   Editing source does not require a rebuild: run_in_container copies the
   working tree over /app.
+- /app/target persists between run_in_container calls, so a compile is paid once
+  and a timed-out one continues on the next call. Changing RUSTFLAGS or the
+  toolchain throws that away; settle them in the Dockerfile before compiling.
+- Before writing the Dockerfile, compare the toolchain the repo's CI uses
+  (.github/workflows, rust-toolchain*, rust-version, go.mod's go line,
+  .nvmrc/engines, python_requires) with the base image's (Rust 1.95.0 in
+  olympus-base-rust). CI on "stable" or "latest" means newer than the image.
+- If the code needs a newer compiler or runtime than the base image has (e.g.
+  "use of unstable library feature", an MSRV error, a newer Go/Node/Python
+  version), install the version the repo's CI uses in the Dockerfile
+  (`rustup toolchain install <ver> --profile minimal && rustup default <ver>`,
+  or the language's equivalent). Never work around it with RUSTC_BOOTSTRAP,
+  nightly -Z flags or similar: test.sh and the reviewer's runs would not have them.
 
 Steps: read the build/test config, write the Dockerfile with write_artifact,
 then call build_image once. If its first line is not "docker build exit 0",
@@ -309,6 +341,10 @@ You implement the golden solution for this task in the repository. Requirements:
   step. Your writes to test paths will be refused.
 - Use run_in_container to compile and to run the existing tests for the areas you
   touch, so nothing regresses. Iterate until it builds and existing tests pass.
+- Iterate with the narrowest command that answers your question: a type check
+  (`cargo check -p <crate> --tests`, `go vet ./<pkg>/...`, `tsc --noEmit`) for
+  compile errors, then only the tests for what you touched (a test-name filter,
+  one package). Run the wider suite once at the end, not after every edit.
 Finish with notes: files changed, the design in a few sentences, and anything a
 test writer must know about observable behaviour (not internals).
 """
@@ -340,6 +376,10 @@ test.sh at the repo root (write it with write_repo):
 - writes JUnit XML to --output_path; no fail-fast flags; no `set -e`; exit non-zero
   when any test fails.
 You may only write test files and test.sh; the solution files are off limits.
+- Iterate with the narrowest command that answers your question: a type check
+  (`cargo check -p <crate> --tests`, `go vet ./<pkg>/...`, `tsc --noEmit`) for
+  compile errors, then only the tests for what you touched (a test-name filter,
+  one package). Run test.sh base and new at the end, not after every edit.
 Run `./test.sh --output_path /tmp/new.xml new` and `... base` in the container:
 both must pass with the solution in place. Finish with the list of tests and the
 requirement each one checks.

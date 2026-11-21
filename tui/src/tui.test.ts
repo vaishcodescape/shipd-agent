@@ -52,6 +52,18 @@ test("step clears the detail; finish marks the row and keeps the message", () =>
   assert.equal(row?.detail, "content not ready: build failed");
 });
 
+test("a step change restarts the step timer, not the row timer", () => {
+  let s = reduce(initialState, { type: "board", title: "Today's batch", steps: STEPS }, 0);
+  s = reduce(s, { type: "add", key: "c1", label: "gleam-lang/gleam", step: "idea" }, 0);
+  s = reduce(s, { type: "log", key: "c1", message: "✓ Pick idea (2m00s)\n− Task prompt (skipped)" }, 120_000);
+  s = reduce(s, { type: "step", key: "c1", step: "env" }, 120_000);
+  s = reduce(s, { type: "step", key: "c1", step: "env" }, 200_000); // repeated: keeps the timer
+  const row = text(renderBoard(s.board!, 140, 0, 312_000)[1]!);
+  assert.match(row, /2\/3 Docker env\s+3m12s {2}of {2}5m12s/);
+  const tones = s.log.filter((i) => i.kind === "line").map((i) => (i.kind === "line" ? i.tone : ""));
+  assert.deepEqual(tones, ["ok", "dim"]);
+});
+
 test("stop moves the final board into the scrollback", () => {
   const s = run([
     { type: "board", title: "Today's batch", steps: STEPS },

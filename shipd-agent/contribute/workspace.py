@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +32,7 @@ from contribute.state import Contribution
 
 READ_MAX_CHARS = 16_000
 OUTPUT_MAX_CHARS = 8_000
+MIN_RUN_TIMEOUT = 60
 DEFAULT_COMMAND_TIMEOUT = 900
 
 # Paths only the test phase may write: test.sh at the root, test files and
@@ -235,6 +238,8 @@ class Workspace:
         # can recompile every dependency under amd64 emulation.
         if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
             return "docker build exit 0\n(reused the existing image for this Dockerfile)"
+        # The /app/target volume survives a rebuild: cargo's fingerprints include
+        # the compiler and RUSTFLAGS, so only what the change affects recompiles.
         code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=3600)
         tail = out[-OUTPUT_MAX_CHARS:]
         return f"docker build exit {code}\n{tail}"
@@ -243,22 +248,47 @@ class Workspace:
         """build_image, reusing an image built from this exact Dockerfile."""
         return self.build_image()
 
+    @property
+    def target_volume(self) -> str:
+        return f"{self.dev_tag}-target"
+
     def run_in_container(self, command: str, timeout_sec: int = 600) -> str:
+        # The image only downloads dependencies, and each call is a fresh container,
+        # so /app/target (cargo, maven) lives in a named volume: the first compile
+        # is paid once and a timed-out compile resumes on the next call. The command
+        # is timed out inside the container so it exits on its own; a host timeout
+        # alone would leave it compiling next to the agent's retry.
+        # Copying the tree in and starting an emulated container alone takes
+        # several seconds; shorter limits only waste a call.
+        timeout_sec = max(timeout_sec, MIN_RUN_TIMEOUT)
+        inner = timeout_sec - 20
+        name = f"{self.dev_tag}-run-{uuid.uuid4().hex[:8]}"
         script = (
-            "tar -C /src --exclude=.git -cf - . | tar -C /app -xf - && cd /app && " + command
+            "tar -C /src --exclude=.git -cf - . | tar -C /app -xf - && cd /app && "
+            f"timeout -k 10 {inner} bash -c {shlex.quote(command)}; rc=$?; "
+            f'[ "$rc" = 124 ] && echo "timed out after {inner}s; build output in /app/target '
+            'is kept, so rerunning continues the compile"; exit "$rc"'
         )
         argv = [
-            "docker", "run", "--rm", "--platform", PLATFORM, "--network", "none",
+            "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--network", "none",
             "-v", f"{self.repo.resolve()}:/src:ro",
+            "-v", f"{self.target_volume}:/app/target",
+            # The agents rebuild the same crate many times: incremental builds
+            # (off in most of our Dockerfiles, which suit one-shot gate runs) and
+            # Go's build cache, kept in the persisted volume, make that fast.
+            "-e", "CARGO_INCREMENTAL=1", "-e", "GOCACHE=/app/target/.gocache",
             self.dev_tag, "/bin/bash", "-c", script,
         ]
         code, out = self.run_cmd(argv, cwd=self.repo, timeout=timeout_sec)
+        if code == 124:
+            self.run_cmd(["docker", "rm", "-f", name], timeout=60)
         if "Unable to find image" in out or "No such image" in out:
             return "Error: no dev image yet; call build_image first."
         return f"exit {code}\n" + (out[-OUTPUT_MAX_CHARS:] if len(out) > OUTPUT_MAX_CHARS else out)
 
     def remove_image(self) -> None:
         self.run_cmd(["docker", "rmi", "-f", self.dev_tag], timeout=120)
+        self.run_cmd(["docker", "volume", "rm", "-f", self.target_volume], timeout=120)
 
     # --- git ----------------------------------------------------------------------
 
@@ -330,7 +360,9 @@ class Workspace:
             StructuredTool.from_function(
                 self.run_in_container, name="run_in_container",
                 description="Run a shell command in /app inside the offline dev container "
-                "(the current repo files are copied in first).",
+                "(the current repo files are copied in first). Allow at least 60 s; a first "
+                "compile of a large Rust/C++/Java project can take 15–20 min, so give builds "
+                "timeout_sec=1800. Build output in /app/target is kept between calls.",
                 args_schema=RunInput,
             )
         ]
