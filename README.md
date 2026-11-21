@@ -214,6 +214,8 @@ Only **TypeScript and Python** repos are used (GitHub's primary language): their
 
 Agent commands run inside one long-lived dev container per contribution (`docker exec`), with `--network none` and the repo mounted read-only. Only files changed since the clean commit are synced into `/app`. The gate runs `test.sh` in fresh containers. Docker builds, gate containers, and agent commands share two concurrent Docker slots across the batch by default (`SHIPD_GATE_PARALLEL`). Progress is saved per phase in `notes.json`. You can also write the seven content files in `artifacts/` yourself and skip `create`.
 
+Docker builds report progress while running. The local gate checks all four base/new combinations once before starting flakiness repeats. During creation, Docker uses the remaining creation budget. Standalone local gates have a 30-minute Docker budget. Timed-out attempts can resume with their saved artifacts and any completed image build.
+
 `batch --auto` uses two contribution workers by default (`--parallel`). If a repo fails eligibility, cloning, content creation, or local validation before reaching Shipd, its worker can try up to two replacement repos (`--repo-retries`, set to `0` to disable). Discovery looks for unused repos as needed. Supply spare repos in `--repos` to limit selection to your list. Replacements share the original batch budget and target. Failed work stays on disk for a manual retry with `create <id>`. Existing Shipd drafts stay attached to their contributions and can be resumed by ID.
 
 `discover` finds work on GitHub that can reach the difficulty bar, using GitHub API calls only (no LLM tokens):

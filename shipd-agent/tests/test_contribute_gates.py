@@ -273,8 +273,21 @@ class MechanicalGateTests(GateFixture):
         self.assertEqual(result.status, "PASS", self.findings(result))
 
     def test_new_passing_without_solution_blocks(self) -> None:
-        result = self.run_gate({**GOOD_RUNS, ("new", False): [(0, {"distinct": "passed"})]})
+        runner = FakeRunner({**GOOD_RUNS, ("new", False): [(0, {"distinct": "passed"})]})
+        with patch.object(runner, "run", wraps=runner.run) as run:
+            result = mechanical_gate(self.c, runner=runner, repeats=3)
         self.assertIn("new without solution exited 0", self.findings(result))
+        self.assertEqual(run.call_count, 4)
+
+    def test_pass_exit_with_failed_junit_report_blocks(self) -> None:
+        result = self.run_gate({**GOOD_RUNS, ("new", True): [(0, {"distinct": "failed"})]})
+        self.assertIn("exited 0 without a passing test suite", self.findings(result))
+
+    def test_test_timeout_is_resumable_and_skips_repeats(self) -> None:
+        result = self.run_gate({**GOOD_RUNS, ("new", False): [(124, {"distinct": "failed"})]})
+        self.assertTrue(result.infrastructure_error)
+        self.assertIn("did not complete (exit 124)", self.findings(result))
+        self.assertNotIn("#2:", result.log)
 
     def test_flaky_test_blocks(self) -> None:
         flaky = [(0, {"distinct": "passed"}), (1, {"distinct": "failed"})]
@@ -411,10 +424,8 @@ class ImageReuseTests(GateFixture):
         self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
         self.assertIn(f"contrib.dockerfile={dockerfile_digest(self.c)}", argv)
         self.assertFalse(docker.slot_free_during_build)
-        # The replaced image's layers do not pile up in BuildKit's cache, but
-        # the recent ones stay warm for the next rebuild.
-        self.assertEqual(docker.ran("docker", "builder", "prune"),
-                         [["docker", "builder", "prune", "-f", "--max-used-space", "8gb"]])
+        self.assertEqual(docker.ran("docker", "builder", "prune"), [])
+        self.assertEqual(docker.ran("docker", "image", "prune"), [])
 
     def test_gate_keeps_an_image_the_workspace_already_had(self) -> None:
         docker = FakeDocker(label="whatever")

@@ -9,11 +9,9 @@
 
 from __future__ import annotations
 
-import math
 import re
 import shlex
 import subprocess
-import time
 from pathlib import Path
 from typing import Callable
 
@@ -29,10 +27,12 @@ from contribute.gates import (
     QUEST_WORD_RE,
     built_dockerfile,
     docker_build,
+    docker_seconds,
     dockerfile_digest,
     dockerfile_gate,
     format_gates,
     image_tag,
+    run_build_with_progress,
 )
 from contribute.state import ARTIFACT_FILES, Contribution
 
@@ -101,10 +101,14 @@ class GithubSearchInput(BaseModel):
 
 
 class Workspace:
-    def __init__(self, c: Contribution, *, run_cmd: Callable | None = None) -> None:
+    def __init__(self, c: Contribution, *, run_cmd: Callable | None = None, log=None) -> None:
         self.c = c
         self.repo = c.repo_dir
         self.run_cmd = run_cmd or _default_run_cmd
+        self.run_build = self.run_cmd
+        if run_cmd is None and log is not None:
+            self.run_build = lambda argv, **kwargs: run_build_with_progress(argv, log=log, **kwargs)
+        self.log = log
         self.dev_tag = image_tag(c)
         # Write policy for the current phase: None = any path.
         self.write_policy: Callable[[str], str | None] | None = None
@@ -264,12 +268,17 @@ class Workspace:
             return "Error: write the Dockerfile first (write_artifact)."
         # Source edits do not need a rebuild: run_in_container syncs the tree
         # into /app. Rebuilding the same Dockerfile re-uploads the context.
-        if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
+        timeout = docker_seconds(self.deadline, 30)
+        if not timeout:
+            return "docker build exit 124\nThe creation budget expired before the image check."
+        if built_dockerfile(self.run_cmd, self.dev_tag, timeout=timeout) == dockerfile_digest(self.c):
+            if self.log is not None:
+                self.log("Reusing the existing Docker image.")
             return "docker build exit 0\n(reused the existing image for this Dockerfile)"
-        timeout = 3600 if self.deadline is None else min(3600, math.ceil(self.deadline - time.monotonic()))
+        timeout = docker_seconds(self.deadline, 3600)
         if timeout <= 0:
             return "docker build exit 124\nThe creation budget expired before the build could start."
-        code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=timeout)
+        code, out = docker_build(self.run_build, self.c, self.dev_tag, timeout=timeout, log=self.log)
         if code == 0:
             self._stop_container()  # it runs the old image
         tail = out[-OUTPUT_MAX_CHARS:]
@@ -289,7 +298,7 @@ class Workspace:
         return f"{self.dev_tag}-dev"
 
     def _stop_container(self) -> None:
-        self.run_cmd(["docker", "rm", "-f", self.container_name], timeout=60)
+        self.run_cmd(["docker", "rm", "-f", self.container_name], timeout=10)
         self._live = False
         self._synced = set()
 
@@ -300,12 +309,17 @@ class Workspace:
     def _start_container(self) -> tuple[int, str]:
         # One left by an earlier process may hold stale files or an old image.
         self._stop_container()
+        timeout = docker_seconds(self.deadline, 60)
+        if not timeout:
+            return 124, "The creation budget expired before the dev container could start."
         code, out = self.run_cmd([
-            "docker", "run", "-d", "--name", self.container_name, "--platform", PLATFORM,
+            "docker", "run", "-d", "--name", self.container_name, "--platform", PLATFORM, "--pull", "never",
             "--network", "none", "-v", f"{self.repo.resolve()}:/src:ro",
             "--entrypoint", "tail", self.dev_tag, "-f", "/dev/null",
-        ], cwd=self.repo, timeout=300)
+        ], cwd=self.repo, timeout=timeout)
         self._live = code == 0
+        if code == 124:
+            self._stop_container()
         return code, out
 
     def _sync_script(self) -> str:
@@ -325,7 +339,9 @@ class Workspace:
         # The command is timed out inside the container so it exits on its own;
         # a host timeout alone would leave it running next to the agent's retry.
         timeout_sec = max(timeout_sec, MIN_RUN_TIMEOUT)
-        inner = timeout_sec - 20
+        expired = "exit 124\nThe creation budget expired before the Docker command could start."
+        if not docker_seconds(self.deadline, timeout_sec):
+            return expired
         if not self._live:
             code, out = self._start_container()
             if code != 0:
@@ -340,15 +356,23 @@ class Workspace:
                     return "Error: no dev image yet; call build_image first."
                 return f"Error: the dev container did not start.\n{out[-OUTPUT_MAX_CHARS:]}"
         sync = self._sync_script()
-        script = (
-            (f"{sync} && " if sync else "") + "cd /app && "
-            f"timeout -k 10 {inner} bash -c {shlex.quote(command)}; rc=$?; "
-            f'[ "$rc" = 124 ] && echo "timed out after {inner}s"; exit "$rc"'
-        )
-        with DOCKER_WORK_SLOTS:
+        if not DOCKER_WORK_SLOTS.acquire(timeout=docker_seconds(self.deadline, timeout_sec)):
+            return "exit 124\nTimed out waiting for a Docker command slot."
+        try:
+            timeout_sec = docker_seconds(self.deadline, timeout_sec)
+            if not timeout_sec:
+                return expired
+            inner = max(1, timeout_sec - 20)
+            script = (
+                (f"{sync} && " if sync else "") + "cd /app && "
+                f"timeout -k 10 {inner} bash -c {shlex.quote(command)}; rc=$?; "
+                f'[ "$rc" = 124 ] && echo "timed out after {inner}s"; exit "$rc"'
+            )
             code, out = self.run_cmd(
                 ["docker", "exec", self.container_name, "/bin/bash", "-c", script], cwd=self.repo, timeout=timeout_sec,
             )
+        finally:
+            DOCKER_WORK_SLOTS.release()
         if code == 124 or "is not running" in out or "No such container" in out:
             # Stragglers die with the container; the next call starts a fresh one.
             self._stop_container()

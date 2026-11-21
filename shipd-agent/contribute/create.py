@@ -173,14 +173,14 @@ class Creator:
         llm: LLM,
         workspace: Workspace | None = None,
         pick: Callable[[list[dict]], int | None],
-        gates: Callable[[Contribution], list[GateResult]] = run_local_gates,
+        gates: Callable[..., list[GateResult]] = run_local_gates,
         critic_rounds: int = DEFAULT_CRITIC_ROUNDS,
         log: Callable[[str], None] = print,
         progress: Callable[[str], None] = lambda step: None,
     ) -> None:
         self.c = c
         self.llm = llm
-        self.ws = workspace or Workspace(c)
+        self.ws = workspace or Workspace(c, log=log)
         self.pick = pick
         self.gates = gates
         self.critic_rounds = critic_rounds
@@ -472,7 +472,8 @@ class Creator:
             if exit_code not in {124, 137} and not infrastructure_error:
                 self.notes.pop("environment", None)
                 self.save_notes()
-            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:],
+            headline = "Docker build interrupted; resume to retry:" if infrastructure_error else "The Dockerfile does not build:"
+            return CreateResult(False, headline + "\n" + build[-1500:],
                                 retry_repo=not infrastructure_error)
         c.reach("building", "environment ready")
         c.save()
@@ -531,9 +532,9 @@ class Creator:
         self.progress("self_check")
         for round_no in range(self.critic_rounds + 1):
             self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
-            results = self.gates(c)
+            results = self.gates(c, deadline=self.deadline, log=self.log)
             if not gates_passed(results) and any(r.infrastructure_error for r in results):
-                return CreateResult(False, "Local Docker unavailable:\n" + format_gates(results))
+                return CreateResult(False, "Local Docker checks interrupted; resume to retry:\n" + format_gates(results))
             critique = self.critique(results)
             by_gate = {
                 r.name: [f"[{r.name}] {f.finding} — {f.evidence}. {f.suggested_fix}".strip() for f in r.blocking]

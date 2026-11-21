@@ -13,9 +13,10 @@ import subprocess
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 from contribute.cleanup import free_disk_warning, release_disk
-from contribute.gates import format_gates, gates_passed, prefetch_base_images, run_local_gates
+from contribute.gates import format_gates, gates_passed, run_local_gates
 from review.docker_tests import docker_env
 from contribute.pipeline import Outcome, Pipeline, SharedBudget, SpendGate, artifacts_hash
 from contribute.run_rules import (
@@ -465,9 +466,9 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
     return 0 if outcome.ok else 1
 
 
-def _gate_runner(args: argparse.Namespace):
-    return lambda c: run_local_gates(
-        c, require_docker=not args.skip_docker_gate, repeats=args.flaky_repeats
+def _gate_runner(args: argparse.Namespace, *, log=_print):
+    return partial(
+        run_local_gates, require_docker=not args.skip_docker_gate, repeats=args.flaky_repeats, log=log,
     )
 
 
@@ -601,9 +602,6 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         if error:
             _print(f"✗ The content agents need the LLM: {error}")
             return 1
-        # The first Dockerfile build waits on the base image: pull both while
-        # repos are discovered and ideas written.
-        threading.Thread(target=prefetch_base_images, name="prefetch-base-images", daemon=True).start()
     repos = args.repos
     if len(chosen) < count and not repos and not args.auto:
         repos = ask(
@@ -710,7 +708,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 gate,
                 auto_submit=args.auto_submit,
                 token_saver=args.token_saver,
-                gates=_gate_runner(args),
+                gates=_gate_runner(args, log=log),
                 run_reviewer=hooks[0],
                 reviser=hooks[1],
                 cleanup=lambda c: release_disk(c, log=log, prune_build_cache=False),

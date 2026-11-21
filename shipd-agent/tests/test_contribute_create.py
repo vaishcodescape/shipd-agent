@@ -265,7 +265,7 @@ FAIL = Critique(
 class CreatorTests(Fixture):
     def make(self, llm, **kwargs) -> Creator:
         return Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
-                       gates=lambda c: [], log=lambda m: None, **kwargs)
+                       gates=lambda c, **kwargs: [], log=lambda m: None, **kwargs)
 
     def test_full_creation_splits_patches(self) -> None:
         llm = FakeLLM(self.ws, [PASS])
@@ -331,7 +331,7 @@ class CreatorTests(Fixture):
         with patch("contribute.create.github_search", return_value=""), \
                 patch("contribute.create.fetch_opportunities", return_value=[]):
             creator = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: None,
-                              gates=lambda c: [], log=lambda m: None)
+                              gates=lambda c, **kwargs: [], log=lambda m: None)
             result = creator.run()
         self.assertFalse(result.ok)
         self.assertEqual(json.loads((self.c.root / "notes.json").read_text())["ideas"][0]["title"],

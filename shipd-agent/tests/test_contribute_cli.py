@@ -178,7 +178,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.make_creator", side_effect=creator), \
                 patch("contribute.cli.Pipeline") as pipeline:
@@ -196,7 +195,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.start_contribution", side_effect=[clone_error, None]) as start:
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--repos", "a/broken,b/fine")
         self.assertEqual(start.call_count, 2)  # kept going after the failed clone
@@ -225,7 +223,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.discovered_repos", side_effect=[
                     ["a/broken", "a/slow"], ["a/spare"],
@@ -246,7 +243,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.discovered_repos") as discover, \
                 patch("contribute.cli.start_contribution", return_value=Contribution(id="one", repo="a/one")) as start, \
@@ -267,7 +263,6 @@ class OfflineCommandTests(unittest.TestCase):
                 with patch("contribute.cli.ShipdCli.available", return_value=True), \
                         patch("contribute.cli.follow_up_submitted", return_value=[]), \
                         patch("contribute.cli.llm_setup_error", return_value=None), \
-                        patch("contribute.cli.prefetch_base_images"), \
                         patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                         patch("contribute.cli.start_contribution", return_value=c) as start, \
                         patch("contribute.cli.make_creator") as creator:
