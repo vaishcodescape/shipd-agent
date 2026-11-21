@@ -181,6 +181,7 @@ Builds Olympus submissions and drives them through Shipd with the official [Ship
 
 ```bash
 npm install -g @shipd-ai/cli@0.4.0 && shipd login        # once (token lasts 7 days)
+./run.sh --mode contributor                               # asks how many submissions, then runs everything unattended (submits too)
 ./run.sh --mode contributor doctor                        # Shipd CLI, gh and Docker ready?
 ./run.sh --mode contributor discover                      # rank repos deep enough for Olympus difficulty
 ./run.sh --mode contributor new owner/repo                # blocklist + eligibility, clone at HEAD
@@ -224,7 +225,7 @@ Token saving is on by default:
 - **No accidental stale rollouts.** Content is never pushed while runs are in flight, and auto mode never pushes an edit that would make finished rollouts stale.
 - **Budgets.** Auto mode stops at `--token-budget`, which defaults to one clean attempt (~195 tokens). `batch` shares a single budget across all its parallel workers.
 
-Submitting is irreversible, so it always asks unless you pass `--auto-submit`. `--fast` launches rollouts in groups, which is quicker but saves fewer tokens on early stops. Rules and costs live in `shipd-agent/contribute/run_rules.py`. Blocked repos are listed in `shipd-agent/contribute/olympus_blocked_repos.txt`.
+Submitting is irreversible, so commands ask before each submit unless you pass `--auto-submit`. The bare `./run.sh --mode contributor` is the exception: after the count it runs with `--auto --auto-submit`. `--fast` launches rollouts in groups, which is quicker but saves fewer tokens on early stops. Rules and costs live in `shipd-agent/contribute/run_rules.py`. Blocked repos are listed in `shipd-agent/contribute/olympus_blocked_repos.txt`.
 
 ## Everyday commands
 

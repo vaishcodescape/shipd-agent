@@ -671,21 +671,16 @@ def cmd_record_run(args: argparse.Namespace, cli: ShipdCli) -> int:
 
 
 def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
-    """No command: start today's batch in auto mode after two questions."""
-    if list_contributions():
-        _print(tui.paint("Your contributions", tui.BOLD))
-        cmd_list(args, cli)
-        _print()
-    batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto"])
+    """No command: ask how many submissions, then run the whole workflow unattended.
+
+    Discovery, ideas, paid steps and submitting all run without further
+    questions (`batch --auto` without --auto-submit still asks before each submit).
+    """
+    batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto", "--auto-submit"])
     batch.count = ask_submission_count()
     if not batch.count:
         _print("✗ No submission count (pass `batch --count N` when there is no terminal).")
         return 1
-    # Submitting accepts and pays at once, so it stays a choice made up front.
-    batch.auto_submit = confirm(
-        "Submit each one automatically once Shipd allows it? (irreversible; "
-        "No asks before each submit)"
-    )
     return cmd_batch(batch, cli)
 
 
