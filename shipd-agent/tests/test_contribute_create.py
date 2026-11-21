@@ -209,7 +209,10 @@ class WorkspaceTests(Fixture):
 
     def test_a_search_that_keeps_failing_is_not_a_clean_duplicate_check(self) -> None:
         workspace_module._search_cache.clear()
-        runner = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "HTTP 403: API rate limit exceeded")
+
+        def runner(argv, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 403: API rate limit exceeded")
+
         out = github_search("acme/db", "always limited", runner=runner, sleep=lambda s: None)
         self.assertTrue(search_failed(out))
         unchecked = {"effective_difficulty": 5, "duplicate_check_failed": True}
