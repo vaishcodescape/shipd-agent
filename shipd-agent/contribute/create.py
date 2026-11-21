@@ -1,0 +1,450 @@
+# Create a submission's content with LLM agents, then self-check it:
+#
+#   ideas → pick → environment (Dockerfile) → description → solution → tests
+#   → package patches → local gates + Trial-QA-style critic → fix rounds
+#
+# Each phase saves its result in contributions/<id>/notes.json, so a stopped
+# run resumes at the phase it was in instead of paying for earlier LLM work.
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from contribute.agents import (
+    CRITIC_SYSTEM,
+    DIFFICULTY_CALIBRATION,
+    DESCRIPTION_SYSTEM,
+    ENVIRONMENT_SYSTEM,
+    IDEATION_SYSTEM,
+    LLM,
+    SOLUTION_SYSTEM,
+    TESTS_SYSTEM,
+    Critique,
+    IdeaList,
+    TaskDescription,
+    TaskIdea,
+    REVISION_SYSTEM,
+    step_budget,
+)
+from contribute.discover import fetch_opportunities
+from contribute.gates import GateResult, format_gates, gates_passed, run_local_gates
+from contribute.scout import ALLOWED_LANGUAGES
+from contribute.state import Contribution
+from contribute.workspace import Workspace, github_search, is_test_path
+
+PATCH_EXCERPT_CHARS = 40_000
+DEFAULT_CRITIC_ROUNDS = 2
+# Auto mode never builds an idea below this checked difficulty (1–5): a task
+# Nova solves on its first run wastes every token spent before it.
+DEFAULT_MIN_DIFFICULTY = 4
+SEED_COUNT = 8
+
+
+def min_difficulty() -> int:
+    raw = os.getenv("CONTRIB_MIN_DIFFICULTY", "").strip()
+    return int(raw) if raw else DEFAULT_MIN_DIFFICULTY
+
+
+def assess_idea(repo_dir: Path, idea: dict) -> dict:
+    """Check an idea's difficulty claims against the clone; adjust its rating.
+
+    Claimed paths must exist, span at least two areas of the codebase, and the
+    solution must touch enough files — otherwise the idea is rated down.
+    """
+    claimed = [str(p).strip().strip("/") for p in idea.get("subsystems", []) if str(p).strip()]
+    existing = [p for p in claimed if p and (repo_dir / p).exists()]
+    areas = {p.split("/")[0] for p in existing}
+    if len(areas) <= 1:
+        # Single-root layouts (src/, pkg/, lib/): areas are second-level dirs.
+        areas = {"/".join(p.split("/")[:2]) for p in existing}
+    rating = int(idea.get("difficulty", 3))
+    notes = []
+    missing = len(claimed) - len(existing)
+    if missing:
+        notes.append(f"{missing} of {len(claimed)} claimed path(s) don't exist")
+        if missing * 2 > len(claimed):
+            rating -= 1
+    if len(areas) < 2:
+        notes.append("touches only one area of the codebase")
+        rating -= 1
+    if int(idea.get("files_touched", 0)) < 5:
+        notes.append(f"estimated {idea.get('files_touched', 0)} files touched (< 5)")
+        rating -= 1
+    return {
+        **idea,
+        "verified_paths": existing,
+        "areas": sorted(areas),
+        "effective_difficulty": max(1, min(5, rating)),
+        "difficulty_notes": notes,
+    }
+
+
+def rank_ideas(ideas: list[dict]) -> list[dict]:
+    """Hardest (checked) first; fewer existing PRs/issues breaks ties."""
+    return sorted(ideas, key=lambda i: (-i["effective_difficulty"], i["duplicate_hits"]))
+
+
+def auto_pick(ideas: list[dict]) -> int | None:
+    """The top-ranked idea, only if it reaches the difficulty bar."""
+    if ideas and ideas[0]["effective_difficulty"] >= min_difficulty():
+        return 0
+    return None
+
+
+def format_seeds(opportunities: list) -> str:
+    if not opportunities:
+        return "(no open feature requests without PRs were found; find your own)"
+    lines = []
+    for o in opportunities[:SEED_COUNT]:
+        body = " ".join(o.body.split())[:400]
+        lines.append(f"- #{o.number} {o.title} ({o.url}; {o.reactions} reactions, {o.comments} comments)\n  {body}")
+    return "\n".join(lines)
+
+
+@dataclass
+class CreateResult:
+    ok: bool
+    message: str
+
+
+def _count_hits(search_output: str) -> int:
+    return sum(1 for line in search_output.splitlines() if line.startswith(("pr #", "issue #")))
+
+
+def _excerpt(text: str, limit: int = PATCH_EXCERPT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n… [{len(text) - limit:,} chars omitted] …\n{text[-half:]}"
+
+
+def solution_loc(patch: str) -> int:
+    """Added non-blank lines in a patch (a rough estimatedLOC)."""
+    return sum(
+        1
+        for line in patch.splitlines()
+        if line.startswith("+") and not line.startswith("+++") and line[1:].strip()
+    )
+
+
+class Creator:
+    def __init__(
+        self,
+        c: Contribution,
+        *,
+        llm: LLM,
+        workspace: Workspace | None = None,
+        pick: Callable[[list[dict]], int | None],
+        gates: Callable[[Contribution], list[GateResult]] = run_local_gates,
+        critic_rounds: int = DEFAULT_CRITIC_ROUNDS,
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self.c = c
+        self.llm = llm
+        self.ws = workspace or Workspace(c)
+        self.pick = pick
+        self.gates = gates
+        self.critic_rounds = critic_rounds
+        self.log = log
+        self.notes_path = c.root / "notes.json"
+        self.notes: dict = (
+            json.loads(self.notes_path.read_text(encoding="utf-8")) if self.notes_path.is_file() else {}
+        )
+
+    # --- persistence ----------------------------------------------------------
+
+    def save_notes(self) -> None:
+        self.notes_path.write_text(json.dumps(self.notes, indent=2) + "\n", encoding="utf-8")
+
+    def task(self) -> dict:
+        return json.loads(self.c.artifact("task.json").read_text(encoding="utf-8"))
+
+    def update_task(self, **fields) -> None:
+        task = self.task()
+        task.update(fields)
+        self.c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
+
+    @property
+    def language(self) -> str:
+        return str(self.task().get("language") or "")
+
+    @property
+    def idea(self) -> TaskIdea:
+        return TaskIdea(**{k: v for k, v in self.notes["idea"].items() if k in TaskIdea.model_fields})
+
+    def description(self) -> str:
+        return self.c.artifact("description.md").read_text(encoding="utf-8")
+
+    # --- phases ----------------------------------------------------------------
+
+    def ideate(self) -> list[dict]:
+        try:
+            seeds = fetch_opportunities(self.c.repo)
+        except RuntimeError as exc:
+            self.log(f"Could not load feature requests ({exc}); scouting without seeds.")
+            seeds = []
+        notes = self.llm.agent(
+            "ideas",
+            self.ws.read_tools() + self.ws.github_tools(),
+            IDEATION_SYSTEM,
+            f"Repository {self.c.repo} at commit {self.c.base_commit} "
+            f"(primary language {self.language}). It is checked out at the working "
+            "directory root.\n\nSeed feature requests (open, no PR references them, "
+            f"not declined):\n{format_seeds(seeds)}",
+            max_steps=step_budget("ideation"),
+        )
+        ideas = self.llm.structured(
+            IdeaList,
+            "Turn scouting notes into exactly 3 Olympus task ideas, hardest first. Keep only "
+            "ideas the notes found no PR (any state) or declined issue for. Rate difficulty "
+            "honestly against the calibration:\n" + DIFFICULTY_CALIBRATION,
+            notes,
+        ).ideas
+        issue_re = re.compile(rf"^https://github\.com/{re.escape(self.c.repo)}/issues/\d+$", re.I)
+        ranked = []
+        for idea in ideas:
+            searches = {term: github_search(self.c.repo, term) for term in idea.search_terms[:3]}
+            hits = sum(_count_hits(out) for out in searches.values())
+            data = idea.model_dump()
+            if not issue_re.match(data.get("issue_url", "").strip()):
+                data["issue_url"] = ""
+            ranked.append(assess_idea(self.ws.repo, {**data, "duplicate_hits": hits, "searches": searches}))
+        return rank_ideas(ranked)
+
+    def environment(self) -> str:
+        base = ALLOWED_LANGUAGES.get(self.language, "")
+        system = ENVIRONMENT_SYSTEM.replace("{language}", base or "<language>")
+        notes = self.llm.agent(
+            "environment",
+            self.ws.read_tools() + self.ws.container_tools(with_build=True),
+            system,
+            f"Task: {self.idea.ask}\nSubsystems: {', '.join(self.idea.subsystems)}\n"
+            f"Base image: olympus-base-{base}.",
+            max_steps=step_budget("environment"),
+        )
+        return notes
+
+    def write_description(self, feedback: str = "") -> None:
+        idea = self.idea
+        user = (
+            f"Repository: {self.c.repo}\nIdea title: {idea.title}\nAsk: {idea.ask}\n"
+            "Behaviours the tests will check:\n- " + "\n- ".join(idea.behaviours)
+        )
+        if feedback:
+            user += f"\n\nCurrent prompt:\n{self.description()}\n\nFix these review findings:\n{feedback}"
+        result: TaskDescription = self.llm.structured(TaskDescription, DESCRIPTION_SYSTEM, user)
+        self.c.artifact("description.md").write_text(result.description.strip() + "\n", encoding="utf-8")
+        self.update_task(title=result.title.strip())
+
+    def implement(self) -> str:
+        self.ws.write_policy = lambda path: (
+            f"Refused: {path} is a test path; tests are written in a later step." if is_test_path(path) else None
+        )
+        try:
+            return self.llm.agent(
+                "solution",
+                self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(),
+                SOLUTION_SYSTEM,
+                f"Task prompt:\n{self.description()}\n\nSubsystems: {', '.join(self.idea.subsystems)}\n\n"
+                f"Environment notes:\n{self.notes.get('environment', '')}",
+                max_steps=step_budget("solution"),
+            )
+        finally:
+            self.ws.write_policy = None
+
+    def write_tests(self, solution_files: list[str]) -> str:
+        off_limits = set(solution_files)
+        self.ws.write_policy = lambda path: (
+            f"Refused: {path} is part of the solution." if path in off_limits
+            else None if is_test_path(path)
+            else f"Refused: {path} is not a test path (tests, fixtures and test.sh only)."
+        )
+        try:
+            return self.llm.agent(
+                "tests",
+                self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(),
+                TESTS_SYSTEM,
+                f"Task prompt:\n{self.description()}\n\nBehaviours to cover:\n- "
+                + "\n- ".join(self.idea.behaviours)
+                + f"\n\nEnvironment notes:\n{self.notes.get('environment', '')}\n\n"
+                f"Solution files (off limits): {', '.join(solution_files)}\n"
+                f"Observable behaviour notes from the implementer:\n{self.notes.get('solution', '')}",
+                max_steps=step_budget("tests"),
+            )
+        finally:
+            self.ws.write_policy = None
+
+    def package(self) -> None:
+        """Split the tree's changes into the two patches, then reset the clone."""
+        changed = self.ws.changed_files()
+        known_tests = set(self.notes.get("test_files", []))
+        test_files = [f for f in changed if f in known_tests or is_test_path(f)]
+        solution_files = [f for f in changed if f not in test_files]
+        test_patch = self.ws.diff(test_files)
+        solution_patch = self.ws.diff(solution_files)
+        self.c.artifact("test.patch").write_text(test_patch, encoding="utf-8")
+        self.c.artifact("solution.patch").write_text(solution_patch, encoding="utf-8")
+        self.update_task(testOutputMode="junit_xml", estimatedLOC=solution_loc(solution_patch))
+        self.notes.update(test_files=test_files, solution_files=solution_files, packaged=True)
+        self.save_notes()
+        self.ws.reset_clean()
+
+    def critique(self, gate_results: list[GateResult]) -> Critique:
+        user = (
+            f"Task prompt:\n{self.description()}\n\n"
+            f"Local gate results:\n{format_gates(gate_results)}\n\n"
+            f"test.patch:\n{_excerpt(self.c.artifact('test.patch').read_text(encoding='utf-8'))}\n\n"
+            f"solution.patch:\n{_excerpt(self.c.artifact('solution.patch').read_text(encoding='utf-8'))}"
+        )
+        return self.llm.structured(Critique, CRITIC_SYSTEM, user)
+
+    def fix(self, issues: list[str]) -> None:
+        self.ws.apply_patch(self.c.artifact("test.patch"))
+        self.ws.apply_patch(self.c.artifact("solution.patch"))
+        self.llm.agent(
+            "fix",
+            self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(),
+            SOLUTION_SYSTEM + "\nThis round you fix review findings; you may edit tests "
+            "and test.sh as well as the solution.\n" + TESTS_SYSTEM,
+            f"Task prompt:\n{self.description()}\n\nFix every one of these findings:\n- "
+            + "\n- ".join(issues)
+            + "\n\nRun ./test.sh base and new in the container when done; both must pass.",
+            max_steps=step_budget("fix"),
+        )
+        self.package()
+
+    # --- driver ------------------------------------------------------------------
+
+    def run(self) -> CreateResult:
+        c = self.c
+        if "idea" not in self.notes:
+            self.log("Scouting the repo for task ideas…")
+            ideas = self.notes.get("ideas") or self.ideate()
+            self.notes["ideas"] = ideas
+            self.save_notes()
+            choice = self.pick(ideas)
+            if choice is None:
+                return CreateResult(False, "No idea picked; ideas are saved in notes.json.")
+            self.notes["idea"] = ideas[choice]
+            self.save_notes()
+            if ideas[choice].get("issue_url"):
+                self.update_task(githubIssueUrl=ideas[choice]["issue_url"])
+            c.task_title = ideas[choice]["title"]
+            c.reach("task_approved", ideas[choice]["title"])
+            c.save()
+
+        if "environment" not in self.notes:
+            self.log("Setting up the Docker environment…")
+            self.notes["environment"] = self.environment()
+            self.save_notes()
+        build = self.ws.build_image()
+        if not build.startswith("docker build exit 0"):
+            del self.notes["environment"]
+            self.save_notes()
+            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
+        c.reach("building", "environment ready")
+        c.save()
+
+        if not self.c.artifact("description.md").is_file():
+            self.log("Writing the task prompt…")
+            self.write_description()
+
+        if "solution_files" not in self.notes:
+            self.log("Implementing the solution…")
+            self.notes["solution"] = self.implement()
+            files = [f for f in self.ws.changed_files() if not is_test_path(f)]
+            if not files:
+                return CreateResult(False, "The solution agent changed no files.")
+            self.notes["solution_files"] = files
+            self.save_notes()
+
+        if "packaged" not in self.notes:
+            if "tests" not in self.notes:
+                self.log("Writing the tests and test.sh…")
+                self.notes["tests"] = self.write_tests(self.notes["solution_files"])
+                self.save_notes()
+            if "test.sh" not in self.ws.changed_files():
+                return CreateResult(False, "The tests agent did not write test.sh.")
+            self.package()
+
+        return self.self_check()
+
+    def self_check(self) -> CreateResult:
+        """Local gates + Trial-QA critic, with up to ``critic_rounds`` fix rounds."""
+        c = self.c
+        gate_issues: list[str] = []
+        prompt_issues: list[str] = []
+        code_issues: list[str] = []
+        for round_no in range(self.critic_rounds + 1):
+            self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
+            results = self.gates(c)
+            critique = self.critique(results)
+            gate_issues = [
+                f"[{r.name}] {f.finding} — {f.evidence}. {f.suggested_fix}".strip()
+                for r in results for f in r.blocking
+            ]
+            prompt_issues = [f"{i.problem} → {i.fix}" for i in critique.blocking if i.area == "prompt"]
+            code_issues = gate_issues + [
+                f"[{i.area}] {i.problem} → {i.fix}" for i in critique.blocking if i.area != "prompt"
+            ]
+            self.notes["last_critique"] = critique.model_dump()
+            self.save_notes()
+            if gates_passed(results) and not critique.blocking:
+                from contribute.pipeline import artifacts_hash
+
+                # Same shape the pipeline checks, so it skips re-running gates.
+                c.gates = {
+                    "content": artifacts_hash(c),
+                    "ok": True,
+                    "results": {r.name: r.status for r in results},
+                }
+                c.reach("self_reviewed", "local gates and critic passed")
+                c.save()
+                self.ws.remove_image()
+                return CreateResult(True, f"Content ready: {critique.summary}")
+            if round_no == self.critic_rounds:
+                break
+            if prompt_issues:
+                self.log("Rewriting the task prompt from the critic's findings…")
+                self.write_description("\n".join(prompt_issues))
+            if code_issues:
+                self.log(f"Fixing {len(code_issues)} finding(s)…")
+                self.fix(code_issues)
+
+        remaining = gate_issues + prompt_issues + [i for i in code_issues if i not in gate_issues]
+        return CreateResult(
+            False,
+            "Still failing after the fix rounds:\n- " + "\n- ".join(remaining[:15]),
+        )
+
+    def revise(self, feedback: str) -> CreateResult:
+        """Rework the content after a revert / change request, then self-check."""
+        build = self.ws.build_image()
+        if not build.startswith("docker build exit 0"):
+            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
+        plan: Critique = self.llm.structured(
+            Critique,
+            REVISION_SYSTEM,
+            f"Reviewer feedback:\n{feedback}\n\nTask prompt:\n{self.description()}\n\n"
+            f"test.patch:\n{_excerpt(self.c.artifact('test.patch').read_text(encoding='utf-8'))}\n\n"
+            f"solution.patch:\n{_excerpt(self.c.artifact('solution.patch').read_text(encoding='utf-8'))}",
+        )
+        # Everything the reviewer asked for is required, blocking or not.
+        prompt_issues = [f"{i.problem} → {i.fix}" for i in plan.issues if i.area == "prompt"]
+        code_issues = [f"[{i.area}] {i.problem} → {i.fix}" for i in plan.issues if i.area != "prompt"]
+        self.notes.setdefault("revisions", []).append({"feedback": feedback, "plan": plan.model_dump()})
+        self.save_notes()
+        if prompt_issues:
+            self.log("Rewriting the task prompt for the reviewer's feedback…")
+            self.write_description("\n".join(prompt_issues))
+        if code_issues:
+            self.log(f"Fixing {len(code_issues)} reviewer finding(s)…")
+            self.fix(code_issues)
+        if not (prompt_issues or code_issues):
+            return CreateResult(False, "Could not turn the feedback into changes:\n" + plan.summary)
+        return self.self_check()

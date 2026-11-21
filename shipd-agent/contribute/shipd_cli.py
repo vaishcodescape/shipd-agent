@@ -1,0 +1,521 @@
+# Thin wrapper over the official Shipd author CLI (`shipd`, npm @shipd-ai/cli).
+#
+# Every command runs with --json. Commands that spend Shipd tokens refuse to
+# run unless the caller passes confirmed=True, and `problems submit` (the one
+# irreversible step) needs its own confirm_submit=True.
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+DEFAULT_QUEST = "olympus"
+DEFAULT_TIMEOUT_SEC = 300
+# `checks wait` blocks until builds, checks and agent runs finish.
+DEFAULT_WAIT_TIMEOUT_MIN = 180
+
+INSTALL_HINT = (
+    "Install the Shipd CLI with `npm install -g @shipd-ai/cli@0.4.0`, then run "
+    "`shipd login` (it opens the token page; the token is stored in ~/.shipd)."
+)
+
+EXIT_MEANINGS = {
+    1: "a check failed or the quest refused the command",
+    2: "usage, auth or bundle error (nothing was dispatched)",
+    3: "cancelled",
+}
+
+# Quality checks `checks run-check` accepts, in Shipd's check order.
+QUALITY_CHECKS: tuple[str, ...] = (
+    "verifyTests",
+    "verifySolution",
+    "verifyFlakiness",
+    "descriptionQuality",
+    "solutionQuality",
+    "rewardHacking",
+    "verifyFairness",
+)
+
+# Content files `problems pull/push/create` read and write, as the editor
+# names its fields.
+CONTENT_FILES: tuple[str, ...] = (
+    "task.json",
+    "description.md",
+    "Dockerfile",
+    "test.patch",
+    "solution.patch",
+    "approach.md",
+    "environment.md",
+    "hint.md",
+    "hint-justification.md",
+)
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+_CHALLENGE_ID_RE = re.compile(r"^[a-z0-9]{32}$")
+
+
+class ShipdCliError(RuntimeError):
+    def __init__(self, args: list[str], exit_code: int, output: str) -> None:
+        meaning = EXIT_MEANINGS.get(exit_code, "unexpected error")
+        super().__init__(
+            f"shipd {' '.join(args)} → exit {exit_code} ({meaning})"
+            + (f": {output.strip()}" if output.strip() else "")
+        )
+        self.args_list = args
+        self.exit_code = exit_code
+        self.output = output
+
+
+class ShipdCliMissing(ShipdCliError):
+    def __init__(self, binary: str) -> None:
+        RuntimeError.__init__(self, f"Shipd CLI {binary!r} not found. {INSTALL_HINT}")
+        self.args_list = []
+        self.exit_code = 127
+        self.output = ""
+
+
+class UnconfirmedSpend(RuntimeError):
+    """A token-spending or irreversible command was called without confirmation."""
+
+
+@dataclass(frozen=True)
+class PaidStep:
+    name: str
+    # Known token cost, or None when Shipd prices it dynamically/unpublished.
+    tokens: float | None
+
+
+SCOPE_GATE = PaidStep("scope gate", 4)
+IMAGE_BUILD = PaidStep("image build", 0.5)
+QUALITY_CHECKS_STEP = PaidStep("quality checks", None)
+AGENT_RUNS = PaidStep("agent runs", None)
+TRIAL_QA = PaidStep("Trial QA", None)
+
+
+@dataclass(frozen=True)
+class Criterion:
+    id: str
+    label: str
+    status: str
+    detail: str = ""
+    stale: bool = False
+
+
+def readiness_criteria(checks_view: Mapping[str, Any]) -> list[Criterion]:
+    """Shipd's own submission-readiness verdicts from `checks view --json`.
+
+    Ids seen 2026-11-21: prechecks, scopeGate, dynamicChecks, agentFair,
+    agentSolvable, agentCodenameCoverage, agentNovaPassRate, agentPassStructure,
+    agentVegaPassRate, agentPassSequenceLength, agentNoCheating,
+    agentNoEnvBlocker, plus image rebuild checks.
+    """
+    readiness = checks_view.get("readiness") or {}
+    return [
+        Criterion(
+            id=str(raw.get("id", "")),
+            label=str(raw.get("label", "")),
+            status=str(raw.get("status", "")),
+            detail=str(raw.get("detail") or ""),
+            stale=bool(raw.get("stale", False)),
+        )
+        for raw in readiness.get("criteria") or []
+    ]
+
+
+def can_submit(checks_view: Mapping[str, Any]) -> bool:
+    return bool((checks_view.get("readiness") or {}).get("canSubmit"))
+
+
+# Status words normalised to pass / fail / active / pending. Only "pending"
+# and "not_run" were seen live (2026-11-21); the rest are tolerant guesses.
+_PASS_WORDS = {"pass", "passed", "met", "ok", "success", "succeeded", "done", "complete", "completed", "ready", "built"}
+_FAIL_WORDS = {"fail", "failed", "error", "errored", "unmet", "blocked", "rejected"}
+_ACTIVE_WORDS = {"running", "in_progress", "queued", "building", "starting", "waiting", "active", "dispatched"}
+
+
+def normalize_status(raw: Any) -> str:
+    word = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if word in _PASS_WORDS:
+        return "pass"
+    if word in _FAIL_WORDS:
+        return "fail"
+    if word in _ACTIVE_WORDS:
+        return "active"
+    return "pending"
+
+
+def criterion_status(checks_view: Mapping[str, Any], criterion_id: str) -> str:
+    """pass | fail | active | pending (stale verdicts count as pending)."""
+    for criterion in readiness_criteria(checks_view):
+        if criterion.id == criterion_id:
+            return "pending" if criterion.stale else normalize_status(criterion.status)
+    return "pending"
+
+
+def trial_qa_status(checks_view: Mapping[str, Any]) -> str:
+    trial = checks_view.get("trialQa") or {}
+    return normalize_status(trial.get("state"))
+
+
+def _find_status_value(payload: Any, depth: int = 0) -> Any:
+    if depth > 4:
+        return None
+    if isinstance(payload, Mapping):
+        for key in ("state", "status", "buildState", "buildStatus"):
+            value = payload.get(key)
+            if isinstance(value, str):
+                return value
+        for value in payload.values():
+            found = _find_status_value(value, depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def image_status_word(payload: Any) -> str:
+    """pass (image ready) | active (building) | fail | pending (no image)."""
+    return normalize_status(_find_status_value(payload))
+
+
+def _first(raw: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if raw.get(key) not in (None, ""):
+            return raw[key]
+    return None
+
+
+def _flag_words(raw: Mapping[str, Any]) -> list[str]:
+    flags = raw.get("flags")
+    words: list[str] = []
+    if isinstance(flags, list):
+        for flag in flags:
+            words.append(json.dumps(flag).lower() if not isinstance(flag, str) else flag.lower())
+    elif isinstance(flags, Mapping):
+        words.extend(str(k).lower() for k, v in flags.items() if v)
+    elif isinstance(flags, str):
+        words.append(flags.lower())
+    return words
+
+
+@dataclass
+class ParsedRuns:
+    runs: list  # list[RolloutRun]
+    in_flight: int = 0
+    # Finished runs the parser could not read (agent or verdict unknown).
+    unreadable: int = 0
+    # Run ids, parallel to ``runs`` ("" when the payload had none).
+    ids: list = field(default_factory=list)
+
+
+def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns:
+    """Finished agent runs from `runs list --json`, as RolloutRuns.
+
+    The JSON shape has not been seen yet; this reads the fields the page lists
+    (codename, status, verdict, flags) under several likely key names.
+    """
+    from contribute.run_rules import RolloutRun, rule_for
+
+    if isinstance(payload, Mapping):
+        items = _first(payload, "runs", "agentRuns", "items", "data") or []
+    else:
+        items = payload or []
+    parsed = ParsedRuns(runs=[])
+    for raw in items:
+        if not isinstance(raw, Mapping):
+            parsed.unreadable += 1
+            continue
+        status = str(_first(raw, "status", "state") or "").lower()
+        if normalize_status(status) == "active" or status == "pending":
+            parsed.in_flight += 1
+            continue
+        if status in {"cancelled", "canceled", "stale"}:
+            continue
+        # Editing content stales every run; stale runs stop counting.
+        if raw.get("stale") or raw.get("isStale") or raw.get("hinted") or raw.get("isHinted"):
+            continue
+        run_version = _first(raw, "version", "problemVersion", "versionNumber")
+        if current_version is not None and run_version is not None and run_version != current_version:
+            continue
+        try:
+            agent = rule_for(str(_first(raw, "codename", "agentCodename", "agent", "solver") or "")).name
+        except ValueError:
+            parsed.unreadable += 1
+            continue
+        if isinstance(raw.get("passed"), bool):
+            passed = raw["passed"]
+        else:
+            verdict = str(_first(raw, "verdict", "result", "outcome") or "").lower()
+            if not verdict:
+                parsed.unreadable += 1
+                continue
+            passed = verdict in {"pass", "passed", "solved", "success", "resolved"}
+        sequence = None
+        for key, value in raw.items():
+            if "sequence" in str(key).lower() and isinstance(value, (int, float)):
+                sequence = int(value)
+                break
+        flags = _flag_words(raw)
+        parsed.ids.append(str(_first(raw, "runId", "id", "_id") or ""))
+        parsed.runs.append(
+            RolloutRun(
+                agent=agent,
+                passed=passed,
+                sequence_tokens=sequence,
+                cheated=any("cheat" in f or "reward" in f for f in flags),
+                unfair=any("unfair" in f or "broken" in f for f in flags),
+                env_blocked=any("env" in f or "blocker" in f or "verifier" in f for f in flags),
+            )
+        )
+    return parsed
+
+
+def find_challenge_id(payload: Any) -> str | None:
+    """Pull the new challenge id out of `problems create --json` output."""
+    if isinstance(payload, str):
+        return payload if _CHALLENGE_ID_RE.match(payload) else None
+    if isinstance(payload, dict):
+        for key in ("challengeId", "problemId", "id"):
+            found = find_challenge_id(payload.get(key))
+            if found:
+                return found
+        for value in payload.values():
+            found = find_challenge_id(value)
+            if found:
+                return found
+    if isinstance(payload, list):
+        for value in payload:
+            found = find_challenge_id(value)
+            if found:
+                return found
+    return None
+
+
+def format_mix(mix: Mapping[str, int]) -> str:
+    """{"Nova": 1, "Orion": 4} → "Nova:1,Orion:4" (the --mix syntax)."""
+    parts = []
+    for agent, count in mix.items():
+        if count < 1:
+            raise ValueError(f"Run count for {agent} must be ≥ 1 (got {count}).")
+        parts.append(f"{agent}:{int(count)}")
+    if not parts:
+        raise ValueError("Empty run mix.")
+    return ",".join(parts)
+
+
+class ShipdCli:
+    def __init__(
+        self,
+        *,
+        binary: str | None = None,
+        quest: str = DEFAULT_QUEST,
+        runner: Runner = subprocess.run,
+        timeout: int = DEFAULT_TIMEOUT_SEC,
+    ) -> None:
+        self.binary = binary or os.getenv("SHIPD_CLI", "").strip() or "shipd"
+        self.quest = quest
+        self.runner = runner
+        self.timeout = timeout
+
+    # --- plumbing ---------------------------------------------------------
+
+    def available(self) -> bool:
+        return shutil.which(self.binary) is not None
+
+    def _run(
+        self,
+        args: list[str],
+        *,
+        json_output: bool = True,
+        timeout: int | None = None,
+    ) -> Any:
+        argv = [self.binary, *args, "--quest", self.quest]
+        if json_output:
+            argv.append("--json")
+        try:
+            result = self.runner(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout or self.timeout,
+                env={**os.environ, "SHIPD_NO_UPDATE_CHECK": "1"},
+            )
+        except FileNotFoundError as exc:
+            raise ShipdCliMissing(self.binary) from exc
+        if result.returncode != 0:
+            raise ShipdCliError(args, result.returncode, result.stderr or result.stdout)
+        if not json_output:
+            return result.stdout
+        text = (result.stdout or "").strip()
+        return json.loads(text) if text else None
+
+    @staticmethod
+    def _require(confirmed: bool, step: PaidStep) -> None:
+        if not confirmed:
+            cost = f"{step.tokens:g} tokens" if step.tokens is not None else "Shipd tokens"
+            raise UnconfirmedSpend(f"{step.name} spends {cost}; pass confirmed=True after asking the user.")
+
+    # --- read-only ----------------------------------------------------------
+
+    def whoami(self) -> Any:
+        return self._run(["whoami"])
+
+    def problems_list(self, *, status: str | None = None, limit: int | None = None) -> Any:
+        args = ["problems", "list"]
+        if status:
+            args += ["--status", status]
+        if limit:
+            args += ["--limit", str(limit)]
+        return self._run(args)
+
+    def problems_view(self, challenge_id: str) -> Any:
+        return self._run(["problems", "view", challenge_id])
+
+    def checks_view(self, challenge_id: str) -> Any:
+        return self._run(["checks", "view", challenge_id])
+
+    def image_status(self, challenge_id: str) -> Any:
+        return self._run(["image", "status", challenge_id])
+
+    def runs_presets(self, challenge_id: str) -> Any:
+        return self._run(["runs", "presets", challenge_id])
+
+    def runs_list(self, challenge_id: str) -> Any:
+        return self._run(["runs", "list", challenge_id])
+
+    def runs_download(self, challenge_id: str, run_id: str, dest: Path) -> Any:
+        return self._run(
+            ["runs", "download", challenge_id, "--run", run_id, "--all-artifacts", "-d", str(dest)]
+        )
+
+    def pull(self, challenge_id: str, dest: Path) -> Any:
+        return self._run(["problems", "pull", challenge_id, "-d", str(dest)])
+
+    def wait(self, challenge_id: str, *, timeout_min: int = DEFAULT_WAIT_TIMEOUT_MIN) -> Any:
+        return self._run(
+            ["checks", "wait", challenge_id, "--timeout", str(timeout_min)],
+            timeout=timeout_min * 60 + 60,
+        )
+
+    # --- draft content (free, reversible) -----------------------------------
+
+    def create(self, content_dir: Path) -> Any:
+        return self._run(["problems", "create", "-d", str(content_dir)])
+
+    def push(self, challenge_id: str, content_dir: Path) -> Any:
+        return self._run(["problems", "push", challenge_id, "-d", str(content_dir)])
+
+    def run_prechecks(self, challenge_id: str) -> Any:
+        return self._run(["checks", "run-prechecks", challenge_id])
+
+    # --- token-spending ------------------------------------------------------
+
+    def run_scope_gate(self, challenge_id: str, *, confirmed: bool = False) -> Any:
+        self._require(confirmed, SCOPE_GATE)
+        return self._run(["checks", "run-scope-gate", challenge_id])
+
+    def image_build(self, challenge_id: str, *, confirmed: bool = False) -> Any:
+        self._require(confirmed, IMAGE_BUILD)
+        return self._run(["image", "build", challenge_id])
+
+    def run_all_checks(self, challenge_id: str, *, confirmed: bool = False) -> Any:
+        self._require(confirmed, QUALITY_CHECKS_STEP)
+        return self._run(["checks", "run-all", challenge_id])
+
+    def run_check(self, challenge_id: str, check: str, *, confirmed: bool = False) -> Any:
+        if check not in QUALITY_CHECKS:
+            raise ValueError(f"Unknown check {check!r} (expected one of {', '.join(QUALITY_CHECKS)})")
+        self._require(confirmed, QUALITY_CHECKS_STEP)
+        return self._run(["checks", "run-check", challenge_id, "--check", check])
+
+    def runs_start(
+        self,
+        challenge_id: str,
+        mix: Mapping[str, int],
+        *,
+        batch_name: str | None = None,
+        confirmed: bool = False,
+    ) -> Any:
+        self._require(confirmed, AGENT_RUNS)
+        args = ["runs", "start", challenge_id, "--mix", format_mix(mix)]
+        if batch_name:
+            args += ["--batch-name", batch_name]
+        return self._run(args)
+
+    def run_trial_qa(self, challenge_id: str, *, confirmed: bool = False) -> Any:
+        self._require(confirmed, TRIAL_QA)
+        return self._run(["checks", "run-trial-qa", challenge_id])
+
+    def submit(
+        self,
+        challenge_id: str,
+        *,
+        as_quest: str | None = None,
+        confirm_submit: bool = False,
+    ) -> Any:
+        if not confirm_submit:
+            raise UnconfirmedSpend(
+                "problems submit is irreversible; pass confirm_submit=True after the user confirms."
+            )
+        args = ["problems", "submit", challenge_id, "--yes"]
+        if as_quest:
+            args += ["--as", as_quest]
+        return self._run(args)
+
+
+# Challenge lifecycle words. Only "draft" was seen live (2026-11-21); the rest
+# are tolerant guesses at how Shipd names a submitted / returned challenge.
+_ACCEPTED_STATUS_RE = re.compile(r"accept|approved|paid|complete", re.I)
+_RETURNED_STATUS_RE = re.compile(r"revert|return|changes?.?request|request.?changes|reject|needs?.?(work|changes)|rework", re.I)
+_PENDING_STATUS_RE = re.compile(r"submit|review|verif|pending|queued|in.?progress", re.I)
+_FEEDBACK_KEY_RE = re.compile(r"feedback|review|reason|note|comment|finding|message|revert", re.I)
+
+
+def challenge_status(problem_view: Any) -> str:
+    """accepted | returned | pending | draft | unknown, from `problems view --json`."""
+    raw = ""
+    if isinstance(problem_view, Mapping):
+        for key in ("status", "state", "reviewStatus"):
+            value = problem_view.get(key)
+            if isinstance(value, str):
+                raw = value
+                break
+        if not raw:
+            raw = str(_find_status_value(problem_view) or "")
+    if _RETURNED_STATUS_RE.search(raw):
+        return "returned"
+    if _ACCEPTED_STATUS_RE.search(raw):
+        return "accepted"
+    if re.search(r"draft", raw, re.I):
+        return "draft"
+    if _PENDING_STATUS_RE.search(raw):
+        return "pending"
+    return "unknown"
+
+
+def extract_feedback(payload: Any, *, depth: int = 0, limit: int = 12_000) -> str:
+    """Reviewer/revert text from a JSON payload: strings under feedback-like keys."""
+    found: list[str] = []
+
+    def walk(node: Any, level: int, under_feedback: bool) -> None:
+        if level > 6 or sum(len(f) for f in found) > limit:
+            return
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                walk(value, level + 1, under_feedback or bool(_FEEDBACK_KEY_RE.search(str(key))))
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, level + 1, under_feedback)
+        elif isinstance(node, str) and under_feedback and len(node.strip()) > 20:
+            text = node.strip()
+            if text not in found:
+                found.append(text)
+
+    walk(payload, depth, False)
+    return "\n\n".join(found)[:limit]

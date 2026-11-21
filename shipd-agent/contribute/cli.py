@@ -1,0 +1,811 @@
+# Contributor mode entry point: `./run.sh --mode contributor <command>`.
+#
+# Shipd is driven through the official Shipd CLI (contribute/shipd_cli.py);
+# nothing here touches the browser. Commands that spend Shipd tokens ask on
+# the terminal first, unless `run --auto` is given a token budget.
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from contribute.gates import format_gates, gates_passed, run_local_gates
+from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
+from contribute.run_rules import (
+    RolloutRun,
+    format_tally,
+    minimum_attempt_cost,
+    plan_next_rollout,
+    rule_for,
+    tokens_spent_on_runs,
+)
+from contribute.scout import check_repo_eligibility, is_blocked, normalize_repo
+from contribute.shipd_cli import (
+    INSTALL_HINT,
+    ShipdCli,
+    ShipdCliError,
+    can_submit,
+    find_challenge_id,
+    readiness_criteria,
+)
+from contribute.state import (
+    Contribution,
+    list_contributions,
+    load_contribution,
+    make_contribution_id,
+)
+
+STATUS_MARKS = {"pass": "✓", "passed": "✓", "fail": "✗", "failed": "✗", "pending": "○"}
+
+
+def _print(message: str = "") -> None:
+    print(message, flush=True)
+
+
+def ask(question: str) -> str:
+    """Read one answer from the terminal ('' when there is none)."""
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(question)
+            tty.flush()
+            return tty.readline().strip()
+    except OSError:
+        return ""
+
+
+def confirm(question: str) -> bool:
+    return ask(f"{question} [y/N] ").lower() in {"y", "yes"}
+
+
+# --- commands ---------------------------------------------------------------
+
+
+def cmd_doctor(args: argparse.Namespace, cli: ShipdCli) -> int:
+    ok = True
+    if not cli.available():
+        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        ok = False
+    else:
+        try:
+            who = cli.whoami() or {}
+            _print(
+                f"✓ Shipd CLI signed in as @{who.get('username', '?')} "
+                f"({who.get('edition', '?')} edition, token expires in "
+                f"{who.get('daysLeft', '?')} days)"
+            )
+        except ShipdCliError as exc:
+            _print(f"✗ Shipd CLI: {exc}\n  Run `shipd login` to sign in again.")
+            ok = False
+    for name, argv in (("GitHub CLI", ["gh", "auth", "status"]), ("Docker", ["docker", "info"])):
+        try:
+            code = subprocess.run(argv, capture_output=True, timeout=30).returncode
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            code = 1
+        _print(f"{'✓' if code == 0 else '✗'} {name}")
+        ok = ok and code == 0
+    _print(f"\nA clean attempt costs at least {minimum_attempt_cost():g} Shipd tokens.")
+    return 0 if ok else 1
+
+
+def cmd_check_repo(args: argparse.Namespace, cli: ShipdCli) -> int:
+    result = check_repo_eligibility(args.repo)
+    _print(result.format())
+    return 0 if result.eligible else 1
+
+
+def start_contribution(repo: str, *, log=_print) -> Contribution | None:
+    """Check ``repo``, clone it at HEAD and create the contribution (or None)."""
+    eligibility = check_repo_eligibility(repo)
+    log(eligibility.format())
+    if not eligibility.eligible:
+        return None
+
+    c = Contribution(
+        id=make_contribution_id(eligibility.repo),
+        repo=eligibility.repo,
+        default_branch=eligibility.default_branch or "",
+    )
+    c.root.mkdir(parents=True, exist_ok=True)
+    clone_url = eligibility.clone_url or f"https://github.com/{eligibility.repo}.git"
+    log(f"Cloning {clone_url} → {c.repo_dir}")
+    # Single branch, no tags: the clone holds no commits after the base, so
+    # nothing in .git can leak a later upstream solution.
+    subprocess.run(
+        ["git", "clone", "--single-branch", "--no-tags", clone_url, str(c.repo_dir)],
+        check=True,
+    )
+    c.base_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=c.repo_dir,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    c.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    task = {
+        "title": "",
+        "githubRepoUrl": f"https://github.com/{eligibility.repo}",
+        "githubCommitHash": c.base_commit,
+        "language": eligibility.language,
+        "testOutputMode": "junit_xml",
+    }
+    c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
+    c.advance("created", f"cloned at {c.base_commit[:12]}")
+    c.save()
+    log(f"Created contribution {c.id} (base {c.base_commit[:12]}).")
+    return c
+
+
+def cmd_new(args: argparse.Namespace, cli: ShipdCli) -> int:
+    c = start_contribution(args.repo)
+    if c is None:
+        return 1
+    _print(f"Next: ./run.sh --mode contributor create {c.id}   (agents write the content)")
+    _print(f"  or write it yourself in {c.artifacts_dir} (Shipd CLI file names).")
+    return 0
+
+
+def _interactive_pick(ideas: list[dict]) -> int | None:
+    _print("\nTask ideas (hardest checked difficulty first):")
+    for i, idea in enumerate(ideas, start=1):
+        _print(
+            f"\n  {i}) {idea['title']}  [difficulty {idea['effective_difficulty']}/5, "
+            f"{idea['duplicate_hits']} PR/issue hits]"
+        )
+        if idea.get("difficulty_notes"):
+            _print(f"     rated down: {'; '.join(idea['difficulty_notes'])}")
+        if idea.get("issue_url"):
+            _print(f"     from {idea['issue_url']}")
+        _print(f"     {idea['ask']}")
+        _print(f"     crosses: {', '.join(idea['subsystems'][:6])}")
+        _print(f"     why hard: {idea['why_hard']}")
+        if idea.get("risks"):
+            _print(f"     risks: {idea['risks']}")
+    answer = ask(f"\nPick an idea (1-{len(ideas)}), or Enter to stop: ")
+    if answer.isdigit() and 1 <= int(answer) <= len(ideas):
+        return int(answer) - 1
+    return None
+
+
+def _auto_pick(ideas: list[dict]) -> int | None:
+    from contribute.create import auto_pick, min_difficulty
+
+    choice = auto_pick(ideas)
+    if choice is None and ideas:
+        _print(
+            f"No idea reached difficulty {min_difficulty()}/5 (best: "
+            f"{ideas[0]['effective_difficulty']}); not building a task Nova would likely solve."
+        )
+    return choice
+
+
+def make_creator(c: Contribution, *, auto: bool, critic_rounds: int, gates, log=_print, pick=None):
+    from contribute.agents import LLM
+    from contribute.create import Creator
+
+    return Creator(
+        c,
+        llm=LLM(log=log),
+        pick=pick or (_auto_pick if auto else _interactive_pick),
+        gates=gates,
+        critic_rounds=critic_rounds,
+        log=log,
+    )
+
+
+def llm_hooks(args: argparse.Namespace, *, log=_print):
+    """(run_reviewer, reviser) for the pipeline, or (None, None) without an LLM key."""
+    from contribute.agents import LLM, contributor_config
+    from review.llm import llm_config_error
+
+    error = llm_config_error(contributor_config())
+    if error:
+        log(f"Review LLM not configured ({error.split(':')[0]}): rollout review and "
+            "auto-revision are off. Set it up with ./run.sh --configure-llm.")
+        return None, None
+
+    def run_reviewer(c: Contribution, parsed):
+        from contribute.run_review import review_runs
+
+        return review_runs(c, ShipdCli(quest=args.quest), parsed, LLM(log=log))
+
+    def reviser(c: Contribution, feedback: str):
+        return make_creator(
+            c, auto=True, critic_rounds=getattr(args, "critic_rounds", 2),
+            gates=_gate_runner(args), log=log,
+        ).revise(feedback)
+
+    return run_reviewer, reviser
+
+
+def cmd_revise(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Rework a returned submission from the reviewer's feedback."""
+    from contribute.shipd_cli import extract_feedback
+
+    c = load_contribution(args.id)
+    if args.feedback_file:
+        feedback = open(args.feedback_file, encoding="utf-8").read().strip()
+    elif c.challenge_id:
+        feedback = extract_feedback(cli.problems_view(c.challenge_id)) or extract_feedback(
+            cli.checks_view(c.challenge_id)
+        )
+    else:
+        feedback = ""
+    if not feedback:
+        _print("✗ No feedback found on Shipd; pass --feedback-file with the reviewer's notes.")
+        return 1
+    if c.stage != "revising":
+        c.revisions.append({"status": "manual", "feedback": feedback})
+        c.advance("revising", "revision requested")
+        c.save()
+    result = make_creator(
+        c, auto=True, critic_rounds=args.critic_rounds, gates=_gate_runner(args)
+    ).revise(feedback)
+    _print(f"\n{'✓' if result.ok else '✗'} {result.message}")
+    if result.ok:
+        _print(f"Next: ./run.sh --mode contributor run {c.id}   (pushes the revision, re-runs checks and rollouts)")
+    return 0 if result.ok else 1
+
+
+def follow_up_submitted(cli: ShipdCli) -> list[Contribution]:
+    """Mark accepted submissions; return the ones sent back for changes."""
+    from contribute.shipd_cli import challenge_status
+
+    returned = []
+    for c in list_contributions():
+        if c.stage != "submitted" or not c.challenge_id:
+            continue
+        status = challenge_status(cli.problems_view(c.challenge_id))
+        if status == "accepted":
+            c.reach("accepted", "accepted on Shipd")
+            c.save()
+            _print(f"✓ {c.id} was accepted.")
+        elif status in ("returned", "draft"):
+            _print(f"↺ {c.id} came back for changes; it goes first today.")
+            returned.append(c)
+    return returned
+
+
+def cmd_create(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Agents write the content (idea → Dockerfile → prompt → solution → tests)."""
+    c = load_contribution(args.id)
+    if is_blocked(c.repo):
+        _print(f"✗ {c.repo} is on Shipd's blocklist.")
+        return 1
+    result = make_creator(
+        c, auto=args.auto, critic_rounds=args.critic_rounds, gates=_gate_runner(args)
+    ).run()
+    _print(f"\n{'✓' if result.ok else '✗'} {result.message}")
+    if result.ok:
+        _print(f"Next: ./run.sh --mode contributor run {c.id} --auto")
+    return 0 if result.ok else 1
+
+
+def cmd_list(args: argparse.Namespace, cli: ShipdCli) -> int:
+    contributions = list_contributions()
+    if not contributions:
+        _print("No contributions yet. Start one: ./run.sh --mode contributor new owner/name")
+        return 0
+    for c in contributions:
+        flag = "  [repo now BLOCKED]" if is_blocked(c.repo) else ""
+        challenge = c.challenge_id or "not on Shipd yet"
+        _print(
+            f"{c.id}  {c.stage:<14} {c.tokens_spent():>5g} tokens  {challenge}{flag}"
+        )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace, cli: ShipdCli) -> int:
+    c = load_contribution(args.id)
+    _print(f"{c.id}: {c.repo} @ {c.base_commit[:12]}  stage={c.stage}")
+    if is_blocked(c.repo):
+        _print(
+            "  ! This repo is now on Shipd's blocklist. Only a task worked on in "
+            "the past 30 days can still be accepted, within 21 days of the notice."
+        )
+    missing = c.missing_artifacts()
+    _print(f"  content: {'complete' if not missing else 'missing ' + ', '.join(missing)}")
+    _print(f"  Shipd tokens spent: {c.tokens_spent():g}")
+    if c.rollouts:
+        _print("  rollouts:\n    " + format_tally(c.rollout_runs()).replace("\n", "\n    "))
+    if not c.challenge_id:
+        return 0
+    view = cli.checks_view(c.challenge_id)
+    _print(f"\n  Shipd readiness for {c.challenge_id}:")
+    for criterion in readiness_criteria(view):
+        mark = STATUS_MARKS.get(criterion.status.lower(), "·")
+        detail = f"  ({criterion.detail})" if criterion.detail else ""
+        stale = "  [stale]" if criterion.stale else ""
+        _print(f"    {mark} {criterion.label}{detail}{stale}")
+    _print(f"  can submit: {'yes' if can_submit(view) else 'no'}")
+    return 0
+
+
+def cmd_push(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Create the Shipd draft from artifacts/, or save edits to it (free)."""
+    c = load_contribution(args.id)
+    if is_blocked(c.repo):
+        _print(f"✗ {c.repo} is on Shipd's blocklist; new submissions are not accepted.")
+        return 1
+    missing = c.missing_artifacts()
+    if missing:
+        _print(f"✗ Missing content files in {c.artifacts_dir}: {', '.join(missing)}")
+        return 1
+    if c.challenge_id:
+        cli.push(c.challenge_id, c.artifacts_dir)
+        c.pushed_hash = artifacts_hash(c)
+        _print(f"Saved content to Shipd draft {c.challenge_id}.")
+    else:
+        payload = cli.create(c.artifacts_dir)
+        challenge_id = find_challenge_id(payload)
+        if not challenge_id:
+            _print(f"✗ Draft created but its id was not found in: {json.dumps(payload)}")
+            return 1
+        c.challenge_id = challenge_id
+        c.pushed_hash = artifacts_hash(c)
+        c.reach("drafted", f"draft {challenge_id} created")
+        _print(f"Created Shipd draft {challenge_id}.")
+    c.save()
+    return 0
+
+
+def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Drive the contribution through Shipd until it is submitted or must stop."""
+    c = load_contribution(args.id)
+    if not cli.available():
+        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        return 1
+    budget = args.token_budget
+    if args.auto and budget is None:
+        # Token saver default: one clean attempt, never more.
+        budget = minimum_attempt_cost()
+    if budget is not None:
+        _print(f"Token budget: {budget:g} (spent so far {c.tokens_spent():g}).")
+    mode = "auto" if args.auto else "confirm each paid step"
+    saver = "one rollout at a time" if not args.fast else "rollouts in groups"
+    _print(f"Mode: {mode}, {saver}, submit {'automatic' if args.auto_submit else 'asks first'}.")
+
+    gate = SpendGate(c, auto=args.auto, budget=budget, confirm=confirm, log=_print)
+    run_reviewer, reviser = llm_hooks(args)
+    pipeline = Pipeline(
+        c,
+        cli,
+        gate,
+        auto_submit=args.auto_submit,
+        token_saver=not args.fast,
+        gates=_gate_runner(args),
+        run_reviewer=run_reviewer,
+        reviser=reviser,
+        wait_timeout_min=args.wait_timeout,
+        confirm=confirm,
+        log=_print,
+    )
+    outcome = pipeline.run()
+    _print(f"\n{'✓' if outcome.ok else '■'} {outcome.message}")
+    for option in outcome.options:
+        _print(f"  - {option}")
+    _print(f"Shipd tokens spent on this contribution: {c.tokens_spent():g}")
+    return 0 if outcome.ok else 1
+
+
+def _gate_runner(args: argparse.Namespace):
+    return lambda c: run_local_gates(
+        c, require_docker=not args.skip_docker_gate, repeats=args.flaky_repeats
+    )
+
+
+def cmd_gates(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Run the free local gates without touching Shipd."""
+    c = load_contribution(args.id)
+    results = _gate_runner(args)(c)
+    _print(format_gates(results))
+    ok = gates_passed(results)
+    c.gates = {
+        "content": artifacts_hash(c),
+        "ok": ok,
+        "results": {r.name: r.status for r in results},
+    }
+    if ok:
+        c.reach("gates_passed", "local gates passed")
+    c.save()
+    _print(f"\n{'✓ Ready to push' if ok else '✗ Fix the findings above before spending tokens'}.")
+    return 0 if ok else 1
+
+
+FINISHED_STAGES = {"submitted", "accepted", "abandoned"}
+ALL_LANGUAGES = ["Go", "Rust", "TypeScript", "Python", "Java", "C++", "JavaScript"]
+
+
+def cmd_discover(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Rank eligible repos by depth and list their open, PR-free feature requests."""
+    from contribute.discover import discover, format_candidates, save_discovery
+
+    languages = args.language or ALL_LANGUAGES
+    used = {c.repo for c in list_contributions()}
+    candidates = discover(
+        languages,
+        per_language=args.per_language,
+        min_stars=args.min_stars,
+        max_stars=args.max_stars,
+        exclude=used,
+        log=_print,
+    )
+    save_discovery(candidates, languages)
+    _print("\n" + format_candidates(candidates, top=args.top))
+    _print("\nStart one: ./run.sh --mode contributor new owner/name")
+    return 0 if any(not c.rejected for c in candidates) else 1
+
+
+def discovered_repos(need: int, *, used: set[str]) -> list[str]:
+    """The top ``need`` discovered repos not used yet (cached for a day)."""
+    from contribute.discover import cached_repo_ranking, discover, save_discovery
+
+    ranking = cached_repo_ranking()
+    if ranking is None:
+        _print("Discovering repos deep enough for Olympus difficulty…")
+        candidates = discover(ALL_LANGUAGES, per_language=8, exclude=used, log=_print)
+        save_discovery(candidates, ALL_LANGUAGES)
+        ranking = [c.repo for c in candidates if not c.rejected]
+    return [repo for repo in ranking if repo not in used][:need]
+
+
+def ready_contributions() -> list[Contribution]:
+    """Unfinished contributions whose content is complete, oldest first."""
+    return [
+        c
+        for c in list_contributions()
+        if c.stage not in FINISHED_STAGES and not c.missing_artifacts() and not is_blocked(c.repo)
+    ]
+
+
+def ask_submission_count() -> int | None:
+    for _ in range(3):
+        answer = ask("How many submissions would you like to make today? ")
+        if answer.isdigit() and int(answer) > 0:
+            return int(answer)
+        if not answer:
+            return None
+        _print("Please enter a whole number greater than 0.")
+    return None
+
+
+def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Run several contributions through Shipd in parallel on one shared budget."""
+    count = args.count or ask_submission_count()
+    if not count:
+        _print("✗ No submission count (pass --count N when there is no terminal).")
+        return 1
+    if not cli.available():
+        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        return 1
+
+    # Returned submissions first: rework of a near-accepted task beats a new one.
+    chosen = follow_up_submitted(cli)[:count]
+    chosen += [
+        c
+        for c in list_contributions()
+        if c.stage not in FINISHED_STAGES and not is_blocked(c.repo) and c.id not in {x.id for x in chosen}
+    ][: count - len(chosen)]
+    if len(chosen) < count:
+        need = count - len(chosen)
+        repos = args.repos
+        if not repos and not args.auto:
+            repos = ask(
+                f"{need} more needed. Repos to build them from (owner/name, comma separated), "
+                "or Enter to discover deep repos automatically: "
+            )
+        repo_list = [r.strip() for r in repos.split(",") if r.strip()]
+        if not repo_list:
+            used = {c.repo for c in list_contributions()}
+            repo_list = discovered_repos(need, used=used)
+            _print("Using discovered repos: " + (", ".join(repo_list) or "none found"))
+        for repo in repo_list:
+            if len(chosen) >= count:
+                break
+            c = start_contribution(repo)
+            if c is not None:
+                chosen.append(c)
+    if not chosen:
+        _print("✗ Nothing to work on.")
+        return 1
+
+    per_contribution = args.token_budget_each or minimum_attempt_cost()
+    total = args.token_budget or per_contribution * len(chosen)
+    shared = SharedBudget(total)
+    workers = max(1, min(args.parallel or len(chosen), len(chosen)))
+    _print(
+        f"Plan for today: {len(chosen)} submission(s), {workers} in parallel; "
+        f"shared budget {total:g} tokens (≤ {per_contribution:g} each); "
+        f"{'auto' if args.auto else 'confirm each paid step'}."
+    )
+
+    # One question on the terminal at a time across workers.
+    confirm_lock = threading.Lock()
+
+    def locked_confirm(question: str) -> bool:
+        with confirm_lock:
+            return confirm(question)
+
+    def _locked_pick(ideas: list[dict]) -> int | None:
+        with confirm_lock:
+            return _interactive_pick(ideas)
+
+    def work(c: Contribution):
+        def log(message: str) -> None:
+            _print(f"[{c.id}] {message}")
+
+        hooks = llm_hooks(args, log=log)
+
+        if c.missing_artifacts() or c.stage in {"created", "task_approved", "building"}:
+            # Content first (LLM agents), then the Shipd side.
+            created = make_creator(
+                c, auto=args.auto, critic_rounds=args.critic_rounds, gates=_gate_runner(args),
+                log=log, pick=_auto_pick if args.auto else lambda ideas: _locked_pick(ideas),
+            ).run()
+            if not created.ok:
+                from contribute.pipeline import Outcome
+
+                return c, Outcome(done=True, message=f"content not ready: {created.message}")
+
+        gate = SpendGate(
+            c,
+            auto=args.auto,
+            budget=per_contribution if args.auto else args.token_budget_each,
+            confirm=locked_confirm,
+            log=log,
+            shared=shared,
+        )
+        pipeline = Pipeline(
+            c,
+            ShipdCli(quest=args.quest),
+            gate,
+            auto_submit=args.auto_submit,
+            token_saver=not args.fast,
+            gates=_gate_runner(args),
+            run_reviewer=hooks[0],
+            reviser=hooks[1],
+            wait_timeout_min=args.wait_timeout,
+            confirm=locked_confirm,
+            log=log,
+        )
+        return c, pipeline.run()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(work, chosen))
+
+    _print("\nToday's results:")
+    submitted = 0
+    for c, outcome in results:
+        submitted += outcome.ok
+        _print(f"  {'✓' if outcome.ok else '■'} {c.id}: {outcome.message}  ({c.tokens_spent():g} tokens)")
+    _print(f"{submitted}/{len(results)} submitted; {shared.spent:g} of {total:g} shared tokens used.")
+    return 0 if submitted == len(results) else 1
+
+
+def cmd_rollout_plan(args: argparse.Namespace, cli: ShipdCli) -> int:
+    c = load_contribution(args.id)
+    runs = c.rollout_runs()
+    _print(format_tally(runs))
+    _print(f"Tokens spent on runs so far: {tokens_spent_on_runs(runs)}")
+    decision = plan_next_rollout(runs)
+    if decision.action == "run":
+        cost = rule_for(decision.agent).cost  # type: ignore[arg-type]
+        _print(f"\nNext: 1 {decision.agent} run ({cost} tokens).")
+    elif decision.action == "trial_qa":
+        _print(f"\nNext: Trial QA. {decision.reason}")
+    else:
+        _print(f"\nStop ({decision.outcome}): {decision.reason}")
+        for option in decision.options:
+            _print(f"  - {option}")
+    return 0
+
+
+def cmd_record_run(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Log a rollout result by hand until `runs list` parsing is wired in."""
+    c = load_contribution(args.id)
+    run = RolloutRun(
+        agent=rule_for(args.agent).name,
+        passed=args.result == "pass",
+        sequence_tokens=args.sequence,
+        cheated=args.cheated,
+        unfair=args.unfair,
+        env_blocked=args.env_blocked,
+    )
+    c.record_rollout(run)
+    c.save()
+    _print(f"Recorded {run.agent} {'pass' if run.passed else 'fail'}.")
+    return cmd_rollout_plan(args, cli)
+
+
+def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
+    cmd_list(args, cli)
+    if ready_contributions():
+        if confirm("\nRun today's batch of submissions now?"):
+            args.count = None
+            args.auto = confirm("Auto mode (token-saving; no question per paid step)?")
+            args.token_budget = args.token_budget_each = args.parallel = None
+            args.auto_submit = False
+            args.fast = False
+            args.wait_timeout = 180
+            args.skip_docker_gate = False
+            args.flaky_repeats = 3
+            args.repos = ""
+            args.critic_rounds = 2
+            return cmd_batch(args, cli)
+    answer = ask("\nRepo to start (owner/name or URL), or a contribution id to open: ")
+    if not answer:
+        return 0
+    try:
+        load_contribution(answer)
+    except FileNotFoundError:
+        try:
+            normalize_repo(answer)
+        except ValueError as exc:
+            _print(str(exc))
+            return 1
+        args.repo = answer
+        return cmd_new(args, cli)
+    args.id = answer
+    return cmd_status(args, cli)
+
+
+# --- argument parsing ---------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="./run.sh --mode contributor",
+        description="Build Olympus submissions from GitHub repos and drive them through Shipd.",
+    )
+    parser.add_argument("--quest", default="olympus")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("doctor", help="Check the Shipd CLI login, gh and Docker")
+
+    p = sub.add_parser(
+        "discover",
+        help="Find repos deep enough for Olympus difficulty, with open feature requests no PR touches",
+    )
+    p.add_argument("--language", action="append", choices=ALL_LANGUAGES,
+                   help="Repeatable; default: every allowed language")
+    p.add_argument("--per-language", type=int, default=15)
+    p.add_argument("--min-stars", type=int, default=500)
+    p.add_argument("--max-stars", type=int, default=60_000,
+                   help="Skip the most-used repos (harder to clear duplicates and the Scope Gate)")
+    p.add_argument("--top", type=int, default=15)
+
+    p = sub.add_parser("check-repo", help="Check a repo against the blocklist and Olympus bars")
+    p.add_argument("repo")
+
+    p = sub.add_parser("new", help="Start a contribution: check the repo and clone it")
+    p.add_argument("repo")
+
+    sub.add_parser("list", help="List contributions")
+
+    p = sub.add_parser("status", help="Local state plus Shipd's readiness criteria")
+    p.add_argument("id")
+
+    p = sub.add_parser("push", help="Create or update the Shipd draft from artifacts/ (free)")
+    p.add_argument("id")
+
+    p = sub.add_parser(
+        "run",
+        help="Drive a contribution through Shipd (prechecks → … → submit), resumable",
+    )
+    p.add_argument("id")
+    p.add_argument(
+        "--auto",
+        action="store_true",
+        help="Approve paid steps without asking, within --token-budget "
+        "(default: the cost of one clean attempt)",
+    )
+    p.add_argument("--token-budget", type=float, default=None,
+                   help="Never let this contribution's Shipd spend exceed N tokens")
+    p.add_argument("--auto-submit", action="store_true",
+                   help="Also submit without asking once Shipd allows it (irreversible)")
+    p.add_argument("--fast", action="store_true",
+                   help="Launch rollouts in groups instead of one run at a time "
+                   "(faster, but early stops save fewer tokens)")
+    p.add_argument("--wait-timeout", type=int, default=180,
+                   help="Minutes to wait for Shipd jobs per step (default 180)")
+
+    p = sub.add_parser(
+        "batch",
+        help="Asks how many submissions to make today, then runs them in parallel",
+    )
+    p.add_argument("--count", type=int, default=None, help="Submissions to make (asked if omitted)")
+    p.add_argument("--parallel", type=int, default=None,
+                   help="Workers at once (default: one per submission)")
+    p.add_argument("--auto", action="store_true",
+                   help="Approve paid steps without asking, within the budgets")
+    p.add_argument("--token-budget", type=float, default=None,
+                   help="Shared Shipd budget for the whole batch "
+                   "(default: one clean attempt per submission)")
+    p.add_argument("--token-budget-each", type=float, default=None,
+                   help="Cap per submission (default in auto: one clean attempt)")
+    p.add_argument("--auto-submit", action="store_true",
+                   help="Also submit without asking (irreversible)")
+    p.add_argument("--fast", action="store_true", help="Launch rollouts in groups")
+    p.add_argument("--wait-timeout", type=int, default=180)
+    p.add_argument("--repos", default="",
+                   help="owner/name,… to start new contributions from when more are needed")
+
+    p = sub.add_parser(
+        "create",
+        help="Agents write the content: idea → Dockerfile → prompt → solution → tests, then self-check",
+    )
+    p.add_argument("id")
+    p.add_argument("--auto", action="store_true", help="Take the top-ranked idea without asking")
+
+    p = sub.add_parser("revise", help="Rework a returned submission from the reviewer's feedback")
+    p.add_argument("id")
+    p.add_argument("--feedback-file", default="",
+                   help="Reviewer notes (default: read them from Shipd)")
+
+    p = sub.add_parser("gates", help="Run the free local gates (prechecks + Docker test runs)")
+    p.add_argument("id")
+
+    p = sub.add_parser("rollout-plan", help="Show the next rollout step and its cost")
+    p.add_argument("id")
+
+    p = sub.add_parser("record-run", help="Log a rollout result by hand")
+    p.add_argument("id")
+    p.add_argument("--agent", required=True, choices=["Nova", "Orion", "Vega", "nova", "orion", "vega"])
+    p.add_argument("--result", required=True, choices=["pass", "fail"])
+    p.add_argument("--sequence", type=int, default=None, help="Sequence length in tokens")
+    p.add_argument("--cheated", action="store_true")
+    p.add_argument("--unfair", action="store_true")
+    p.add_argument("--env-blocked", action="store_true")
+    for name in ("create", "batch", "revise"):
+        sub.choices[name].add_argument(
+            "--critic-rounds", type=int, default=2,
+            help="Fix rounds after the Trial-QA-style self-check (default 2)",
+        )
+    for name in ("run", "batch", "gates", "create", "revise"):
+        sp = sub.choices[name]
+        sp.add_argument("--skip-docker-gate", action="store_true",
+                        help="Allow pushing without the local Docker test run")
+        sp.add_argument("--flaky-repeats", type=int, default=3,
+                        help="Identical runs per test mode in the flakiness check (default 3)")
+
+    return parser
+
+
+COMMANDS = {
+    "doctor": cmd_doctor,
+    "check-repo": cmd_check_repo,
+    "discover": cmd_discover,
+    "new": cmd_new,
+    "list": cmd_list,
+    "status": cmd_status,
+    "push": cmd_push,
+    "run": cmd_run,
+    "batch": cmd_batch,
+    "gates": cmd_gates,
+    "create": cmd_create,
+    "revise": cmd_revise,
+    "rollout-plan": cmd_rollout_plan,
+    "record-run": cmd_record_run,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cli = ShipdCli(quest=args.quest)
+    handler = COMMANDS.get(args.command or "", cmd_interactive)
+    try:
+        return handler(args, cli)
+    except (ShipdCliError, FileNotFoundError, RuntimeError, ValueError) as exc:
+        _print(f"✗ {exc}")
+        return 1
+    except subprocess.CalledProcessError as exc:
+        _print(f"✗ {' '.join(map(str, exc.cmd))} failed (exit {exc.returncode})")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,93 @@
+# Contributor CLI parsing and offline commands (no Shipd, no network).
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+from contribute.cli import build_parser, find_challenge_id, main
+from contribute.state import Contribution
+
+
+class ParserTests(unittest.TestCase):
+    def test_every_command_parses(self) -> None:
+        parser = build_parser()
+        for argv in (
+            ["doctor"],
+            ["check-repo", "acme/widgets"],
+            ["new", "acme/widgets"],
+            ["list"],
+            ["status", "x"],
+            ["push", "x"],
+            ["gates", "x", "--skip-docker-gate", "--flaky-repeats", "2"],
+            ["run", "x", "--auto", "--token-budget", "200", "--fast", "--skip-docker-gate"],
+            ["batch", "--count", "3", "--parallel", "2", "--auto", "--auto-submit"],
+            ["batch", "--count", "2", "--repos", "a/b,c/d", "--critic-rounds", "1"],
+            ["create", "x", "--auto", "--critic-rounds", "3", "--skip-docker-gate"],
+            ["discover", "--language", "Go", "--language", "Rust", "--per-language", "5", "--max-stars", "20000"],
+            ["revise", "x", "--feedback-file", "notes.txt", "--critic-rounds", "1"],
+            ["rollout-plan", "x"],
+            ["record-run", "x", "--agent", "orion", "--result", "pass", "--sequence", "300000"],
+        ):
+            parser.parse_args(argv)
+
+    def test_run_defaults_are_token_saving(self) -> None:
+        args = build_parser().parse_args(["run", "x"])
+        self.assertFalse(args.auto)
+        self.assertFalse(args.fast)
+        self.assertFalse(args.auto_submit)
+        self.assertFalse(args.skip_docker_gate)
+        self.assertIsNone(args.token_budget)
+
+    def test_find_challenge_id(self) -> None:
+        cid = "kh7b08cv3dvbrctshpd7d0cbq98jm3dp"
+        self.assertEqual(find_challenge_id({"challengeId": cid}), cid)
+        self.assertEqual(find_challenge_id({"data": [{"x": 1}, {"problem": {"id": cid}}]}), cid)
+        self.assertIsNone(find_challenge_id({"id": "short"}))
+
+
+class OfflineCommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {"CONTRIBUTIONS_DIR": self.tmp.name})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv: str) -> tuple[int, str]:
+        out = StringIO()
+        with redirect_stdout(out):
+            code = main(list(argv))
+        return code, out.getvalue()
+
+    def test_blocked_repo_rejected_offline(self) -> None:
+        code, out = self.run_cli("check-repo", "https://github.com/apache/kafka")
+        self.assertEqual(code, 1)
+        self.assertIn("blocklist", out)
+
+    def test_record_run_then_plan(self) -> None:
+        Contribution(id="c1", repo="acme/widgets").save()
+        code, out = self.run_cli("record-run", "c1", "--agent", "nova", "--result", "fail")
+        self.assertEqual(code, 0)
+        self.assertIn("Next: 1 Orion run (16 tokens)", out)
+
+    def test_batch_without_count_or_terminal_fails_cleanly(self) -> None:
+        with patch("contribute.cli.ask", return_value=""):
+            code, out = self.run_cli("batch")
+        self.assertEqual(code, 1)
+        self.assertIn("--count", out)
+
+    def test_missing_contribution_is_an_error_not_a_crash(self) -> None:
+        code, out = self.run_cli("status", "nope")
+        self.assertEqual(code, 1)
+        self.assertIn("No contribution", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

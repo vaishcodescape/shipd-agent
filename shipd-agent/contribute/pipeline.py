@@ -1,0 +1,564 @@
+# Drive a contribution through Shipd with the Shipd CLI, one step at a time.
+#
+# Every round re-reads Shipd's own state (`checks view --json`) and takes the
+# single next step, so a stopped or crashed run resumes by running it again:
+#
+#   push content → prechecks → Scope Gate → image build → quality checks
+#   → rollouts (one launch group at a time, see run_rules) → Trial QA → submit
+#
+# Paid steps go through SpendGate: interactive confirmation by default, or
+# auto mode capped by a token budget. Submitting needs its own opt-in.
+
+from __future__ import annotations
+
+import hashlib
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Callable
+
+from contribute.run_rules import (
+    CHECK_STAGES,
+    RolloutRun,
+    format_tally,
+    plan_next_rollout,
+    rule_for,
+    tokens_spent_on_runs,
+    trial_qa_cost,
+)
+from contribute.gates import GateResult, format_gates, gates_passed, run_local_gates
+from contribute.scout import is_blocked
+from contribute.shipd_cli import (
+    IMAGE_BUILD,
+    SCOPE_GATE,
+    ShipdCli,
+    ParsedRuns,
+    ShipdCliError,
+    can_submit,
+    challenge_status,
+    extract_feedback,
+    criterion_status,
+    find_challenge_id,
+    image_status_word,
+    normalize_status,
+    parse_agent_runs,
+    readiness_criteria,
+    trial_qa_status,
+)
+from contribute.state import Contribution
+
+if TYPE_CHECKING:
+    from contribute.create import CreateResult
+    from contribute.run_review import RunReview
+
+# Quality checks are not priced as one step; budget them as solution quality
+# plus test quality (12 + 12), the two charged stages.
+QUALITY_CHECKS_ESTIMATE = sum(
+    cost or 0 for name, cost in CHECK_STAGES if name in {"solution quality", "test quality"}
+)
+
+# Readiness criteria that judge the rollouts; any of them failing on Shipd
+# stops the run even if the local run parser disagrees.
+ROLLOUT_CRITERIA = (
+    "agentFair",
+    "agentNovaPassRate",
+    "agentPassStructure",
+    "agentVegaPassRate",
+    "agentPassSequenceLength",
+    "agentNoCheating",
+    "agentNoEnvBlocker",
+)
+
+DEFAULT_MAX_ROUNDS = 40
+
+
+def artifacts_hash(contribution: Contribution) -> str:
+    digest = hashlib.sha256()
+    if contribution.artifacts_dir.is_dir():
+        for path in sorted(contribution.artifacts_dir.iterdir()):
+            if path.is_file():
+                digest.update(path.name.encode())
+                digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+class SharedBudget:
+    """One Shipd token budget shared by parallel workers (one account balance)."""
+
+    def __init__(self, total: float) -> None:
+        self.total = total
+        self.spent = 0.0
+        self._lock = threading.Lock()
+
+    def try_reserve(self, tokens: float) -> bool:
+        """Atomically reserve ``tokens``; False when that would exceed the total."""
+        with self._lock:
+            if self.spent + tokens > self.total:
+                return False
+            self.spent += tokens
+            return True
+
+    def release(self, tokens: float) -> None:
+        with self._lock:
+            self.spent = max(0.0, self.spent - tokens)
+
+
+class SpendGate:
+    """Approves Shipd token spends: ask on the terminal, or auto within a budget."""
+
+    def __init__(
+        self,
+        contribution: Contribution,
+        *,
+        auto: bool,
+        budget: float | None,
+        confirm: Callable[[str], bool],
+        log: Callable[[str], None],
+        shared: SharedBudget | None = None,
+    ) -> None:
+        if auto and budget is None:
+            raise ValueError("Auto mode needs a token budget (--token-budget N).")
+        self.contribution = contribution
+        self.auto = auto
+        self.budget = budget
+        self.confirm = confirm
+        self.log = log
+        self.shared = shared
+
+    def approve(self, step: str, tokens: float) -> bool:
+        spent = self.contribution.tokens_spent()
+        if self.budget is not None and spent + tokens > self.budget:
+            self.log(
+                f"Budget stop: {step} needs {tokens:g} tokens; {spent:g} of "
+                f"{self.budget:g} already spent."
+            )
+            return False
+        if not self.auto and not self.confirm(
+            f"{step} costs {tokens:g} Shipd tokens (spent so far {spent:g}). Run it?"
+        ):
+            return False
+        if self.shared is not None and not self.shared.try_reserve(tokens):
+            self.log(
+                f"Shared budget stop: {step} needs {tokens:g} tokens; "
+                f"{self.shared.spent:g} of {self.shared.total:g} used across all workers."
+            )
+            return False
+        if self.auto:
+            self.log(f"Auto-approved {step}: {tokens:g} tokens (spent {spent + tokens:g}/{self.budget:g}).")
+        return True
+
+    def refund(self, tokens: float) -> None:
+        """Give back a reservation whose Shipd command failed before charging."""
+        if self.shared is not None:
+            self.shared.release(tokens)
+
+    def record(self, step: str, tokens: float) -> None:
+        self.contribution.record_spend(step, tokens, content=self.contribution.pushed_hash)
+        self.contribution.save()
+
+    def already_paid(self, step: str) -> bool:
+        """Whether ``step`` was already paid for on the current content."""
+        content = self.contribution.pushed_hash
+        return any(
+            s.get("step") == step and s.get("content") == content
+            for s in self.contribution.spends
+        )
+
+
+@dataclass
+class Outcome:
+    # done: stop the loop. ok: finished successfully (submitted).
+    done: bool
+    ok: bool = False
+    message: str = ""
+    options: list[str] = field(default_factory=list)
+
+
+CONTINUE = Outcome(done=False)
+
+
+class Pipeline:
+    def __init__(
+        self,
+        contribution: Contribution,
+        cli: ShipdCli,
+        gate: SpendGate,
+        *,
+        auto_submit: bool = False,
+        token_saver: bool = True,
+        gates: Callable[[Contribution], list[GateResult]] | None = None,
+        run_reviewer: Callable[[Contribution, ParsedRuns], "RunReview"] | None = None,
+        reviser: Callable[[Contribution, str], "CreateResult"] | None = None,
+        wait_timeout_min: int = 180,
+        confirm: Callable[[str], bool],
+        log: Callable[[str], None] = print,
+    ) -> None:
+        self.c = contribution
+        self.cli = cli
+        self.gate = gate
+        self.auto_submit = auto_submit
+        # Token saver: launch rollouts one run at a time (each early stop saves
+        # the runs not yet launched) and never pay twice for the same check on
+        # unchanged content.
+        self.token_saver = token_saver
+        self.gates = gates or run_local_gates
+        # Pre-Trial-QA rollout review and post-submit revision (both need the
+        # LLM; without them the pipeline stops and says what to run).
+        self.run_reviewer = run_reviewer
+        self.reviser = reviser
+        self.wait_timeout_min = wait_timeout_min
+        self.confirm = confirm
+        self.log = log
+
+    # --- helpers ------------------------------------------------------------
+
+    def _wait(self) -> None:
+        self.log(f"Waiting for Shipd (up to {self.wait_timeout_min} min)…")
+        self.cli.wait(self.c.challenge_id, timeout_min=self.wait_timeout_min)
+
+    def _paid(
+        self,
+        step: str,
+        tokens: float,
+        action: Callable[[], object],
+        *,
+        once_per_content: bool = True,
+    ) -> Outcome:
+        # A check that already ran on this exact content would give the same
+        # verdict: paying again only happens when a status was misread, so stop.
+        if once_per_content and self.gate.already_paid(step):
+            return Outcome(
+                done=True,
+                message=(
+                    f"{step} was already paid for on this content and Shipd shows no "
+                    "result for it; not paying again."
+                ),
+                options=[
+                    f"Check it on Shipd: shipd checks view {self.c.challenge_id}",
+                    "Change the content in artifacts/ to run it again.",
+                ],
+            )
+        if not self.gate.approve(step, tokens):
+            return Outcome(done=True, message=f"Stopped before {step} (not approved).")
+        try:
+            action()
+        except ShipdCliError as exc:
+            # Exit 2 = nothing was dispatched; exit 1 = the quest refused it
+            # (refusals print the page's message and charge nothing).
+            if exc.exit_code in (1, 2):
+                self.gate.refund(tokens)
+            raise
+        self.gate.record(step, tokens)
+        self.log(f"Started {step}.")
+        return CONTINUE
+
+    def _failed(self, view: dict, criterion_id: str, what: str) -> Outcome:
+        detail = next(
+            (c.detail for c in readiness_criteria(view) if c.id == criterion_id), ""
+        )
+        return Outcome(
+            done=True,
+            message=f"{what} failed on Shipd{': ' + detail if detail else ''}.",
+            options=[
+                f"Read the findings: shipd checks view {self.c.challenge_id}",
+                "Fix the content in artifacts/, then run again (it pushes the changes).",
+            ],
+        )
+
+    # --- one round ----------------------------------------------------------
+
+    def step(self) -> Outcome:
+        c = self.c
+        if c.stage == "submitted" and c.challenge_id:
+            return self._after_submit()
+        if is_blocked(c.repo) and c.stage != "revising":
+            return Outcome(done=True, message=f"{c.repo} is on Shipd's blocklist.")
+
+        missing = c.missing_artifacts()
+        if missing:
+            return Outcome(done=True, message=f"Content incomplete: {', '.join(missing)}.")
+
+        current = artifacts_hash(c)
+        # Free local gates, once per content version, before anything is pushed.
+        if c.gates.get("content") != current:
+            self.log("Running local gates (free) on the current content…")
+            results = self.gates(c)
+            c.gates = {
+                "content": current,
+                "ok": gates_passed(results),
+                "results": {r.name: r.status for r in results},
+            }
+            c.save()
+            if not c.gates["ok"]:
+                return Outcome(
+                    done=True,
+                    message="Local gates failed; nothing was pushed or spent.\n" + format_gates(results),
+                    options=["Fix artifacts/ and run again."],
+                )
+            c.reach("gates_passed", "local gates passed")
+            c.save()
+        elif not c.gates.get("ok"):
+            return Outcome(
+                done=True,
+                message="Local gates failed on this content; nothing was pushed or spent.",
+                options=["Fix artifacts/ and run again."],
+            )
+        if not c.challenge_id:
+            payload = self.cli.create(c.artifacts_dir)
+            challenge_id = find_challenge_id(payload)
+            if not challenge_id:
+                return Outcome(done=True, message=f"Draft created but no id in {payload!r}.")
+            c.challenge_id = challenge_id
+            c.pushed_hash = current
+            c.reach("drafted", f"draft {challenge_id} created")
+            c.save()
+            self.log(f"Created Shipd draft {challenge_id}.")
+            return CONTINUE
+        if c.pushed_hash != current:
+            # Editing any field stales every finished rollout (their tokens are
+            # lost) and an edit during a batch stales it all. Results first,
+            # edits second.
+            parsed = parse_agent_runs(self.cli.runs_list(c.challenge_id))
+            if parsed.in_flight:
+                self.log(
+                    f"Content changed, but {parsed.in_flight} agent run(s) are in flight; "
+                    "waiting for them before pushing."
+                )
+                self._wait()
+                return CONTINUE
+            if parsed.runs and c.stage != "revising":
+                lost = tokens_spent_on_runs(parsed.runs)
+                question = (
+                    f"Pushing the changed content makes {len(parsed.runs)} finished "
+                    f"rollout(s) stale ({lost} tokens of runs stop counting). Push?"
+                )
+                if self.gate.auto or not self.confirm(question):
+                    return Outcome(
+                        done=True,
+                        message=(
+                            f"Content changed after {len(parsed.runs)} rollout(s); not "
+                            f"pushed, since it would stale {lost} tokens of runs."
+                        ),
+                        options=[
+                            "Revert artifacts/ to keep the runs, or",
+                            f"run without --auto to confirm the push: run {c.id}",
+                        ],
+                    )
+            self.cli.push(c.challenge_id, c.artifacts_dir)
+            c.pushed_hash = current
+            c.save()
+            self.log("Pushed changed content to the Shipd draft.")
+            return CONTINUE
+
+        view = self.cli.checks_view(c.challenge_id)
+
+        status = criterion_status(view, "prechecks")
+        if status == "fail":
+            return self._failed(view, "prechecks", "Prechecks")
+        if status != "pass":
+            self.log("Running prechecks (free).")
+            self.cli.run_prechecks(c.challenge_id)
+            view = self.cli.checks_view(c.challenge_id)
+            if criterion_status(view, "prechecks") == "fail":
+                return self._failed(view, "prechecks", "Prechecks")
+            return CONTINUE
+
+        status = criterion_status(view, "scopeGate")
+        if status == "fail":
+            return self._failed(view, "scopeGate", "Scope Gate")
+        if status == "active":
+            self._wait()
+            return CONTINUE
+        if status != "pass":
+            outcome = self._paid(
+                "Scope Gate", SCOPE_GATE.tokens, lambda: self.cli.run_scope_gate(c.challenge_id, confirmed=True)
+            )
+            if not outcome.done:
+                self._wait()
+            return outcome
+
+        quality = criterion_status(view, "dynamicChecks")
+        if quality == "fail":
+            return self._failed(view, "dynamicChecks", "Quality checks")
+        if quality == "active":
+            self._wait()
+            return CONTINUE
+        if quality != "pass":
+            image = image_status_word(self.cli.image_status(c.challenge_id))
+            if image == "active":
+                self._wait()
+                return CONTINUE
+            if image != "pass":
+                outcome = self._paid(
+                    "image build", IMAGE_BUILD.tokens, lambda: self.cli.image_build(c.challenge_id, confirmed=True)
+                )
+                if not outcome.done:
+                    self._wait()
+                return outcome
+            outcome = self._paid(
+                "quality checks",
+                QUALITY_CHECKS_ESTIMATE,
+                lambda: self.cli.run_all_checks(c.challenge_id, confirmed=True),
+            )
+            if not outcome.done:
+                self._wait()
+            return outcome
+
+        c.reach("checks_passed", "Shipd prechecks, Scope Gate and quality checks passed")
+        c.save()
+
+        return self._rollouts(view)
+
+    def _rollouts(self, view: dict) -> Outcome:
+        c = self.c
+        parsed = parse_agent_runs(self.cli.runs_list(c.challenge_id), current_version=view.get("version"))
+        if parsed.in_flight:
+            self.log(f"{parsed.in_flight} agent run(s) still in flight.")
+            self._wait()
+            return CONTINUE
+        if parsed.unreadable:
+            self.log(
+                f"WARNING: {parsed.unreadable} finished run(s) could not be read; "
+                "Shipd's criteria below still decide."
+            )
+        c.rollouts = [run.to_dict() for run in parsed.runs]
+        c.save()
+        runs: list[RolloutRun] = parsed.runs
+        if runs:
+            self.log(format_tally(runs))
+
+        failed = [cid for cid in ROLLOUT_CRITERIA if criterion_status(view, cid) == "fail"]
+        if failed:
+            labels = [x.label for x in readiness_criteria(view) if x.id in failed]
+            return Outcome(
+                done=True,
+                message="Shipd rollout criteria failed: " + ", ".join(labels) + ".",
+                options=[f"Inspect the runs: shipd runs list {c.challenge_id}"],
+            )
+
+        decision = plan_next_rollout(runs)
+        if decision.action == "run":
+            rule = rule_for(decision.agent)  # type: ignore[arg-type]
+            count = 1 if self.token_saver else decision.count
+            mix = {rule.name: count}
+            outcome = self._paid(
+                f"{count} {rule.name} run(s)",
+                count * rule.cost,
+                lambda: self.cli.runs_start(c.challenge_id, mix, confirmed=True),
+                once_per_content=False,
+            )
+            if not outcome.done:
+                self._wait()
+            return outcome
+        if decision.action == "stop":
+            return Outcome(done=True, message=decision.reason, options=decision.options)
+
+        c.reach("rollouts_done", "rollout rules met")
+        c.save()
+
+        trial = trial_qa_status(view)
+        if trial not in ("pass", "active"):
+            blocked = self._review_rollouts(parsed)
+            if blocked is not None:
+                return blocked
+        if trial == "fail":
+            return Outcome(
+                done=True,
+                message="Trial QA failed.",
+                options=[f"Read its findings: shipd checks view {c.challenge_id}"],
+            )
+        if trial == "active":
+            self._wait()
+            return CONTINUE
+        if trial != "pass":
+            outcome = self._paid(
+                "Trial QA", trial_qa_cost(runs), lambda: self.cli.run_trial_qa(c.challenge_id, confirmed=True)
+            )
+            if not outcome.done:
+                self._wait()
+            return outcome
+
+        if not can_submit(view):
+            pending = [
+                x.label for x in readiness_criteria(view) if normalize_status(x.status) != "pass"
+            ]
+            return Outcome(
+                done=True,
+                message="Shipd does not allow submitting yet: " + (", ".join(pending) or "see checks view") + ".",
+            )
+        if not (self.auto_submit or self.confirm(f"Submit {c.challenge_id} to Olympus? This cannot be undone.")):
+            return Outcome(done=True, message="Ready to submit; not submitted (not confirmed).")
+        self.cli.submit(c.challenge_id, as_quest="olympus", confirm_submit=True)
+        c.reach("submitted", "submitted on Shipd")
+        c.save()
+        return Outcome(done=True, ok=True, message=f"Submitted {c.challenge_id}.")
+
+    def _review_rollouts(self, parsed: ParsedRuns) -> Outcome | None:
+        """Judge every grade ourselves before Trial QA; stop on a misgraded run."""
+        c = self.c
+        if self.run_reviewer is None:
+            self.log("Skipping the pre-Trial-QA rollout review (no review LLM configured).")
+            return None
+        key = ",".join(sorted(i for i in parsed.ids if i))
+        if c.run_review.get("key") != key:
+            self.log(f"Reviewing {len(parsed.runs)} rollout(s) before Trial QA…")
+            review = self.run_reviewer(c, parsed)
+            c.run_review = {
+                "key": key,
+                "ok": not review.misgraded,
+                "summary": review.summary,
+                "issues": [f"[{v.verdict}] run {v.run}: {v.explanation} → {v.fix}" for v in review.misgraded],
+            }
+            c.save()
+        if c.run_review["ok"]:
+            return None
+        return Outcome(
+            done=True,
+            message=(
+                "Our own review of the rollouts found misgraded runs, which Trial QA "
+                "would fail; not paying for Trial QA yet."
+            ),
+            options=c.run_review["issues"]
+            + ["Fix the prompt/tests in artifacts/, then run again (the edit stales the runs)."],
+        )
+
+    def _after_submit(self) -> Outcome:
+        """Follow a submitted challenge: accepted, still processing, or returned."""
+        c = self.c
+        view = self.cli.problems_view(c.challenge_id)
+        status = challenge_status(view)
+        if status == "accepted":
+            c.reach("accepted", "accepted on Shipd")
+            c.save()
+            return Outcome(done=True, ok=True, message=f"{c.challenge_id} is accepted.")
+        if status not in ("returned", "draft"):
+            return Outcome(
+                done=True,
+                message=f"Submitted; Shipd is still processing it (status: {status}). Run again later.",
+            )
+        feedback = extract_feedback(view) or extract_feedback(self.cli.checks_view(c.challenge_id))
+        c.revisions.append({"status": status, "feedback": feedback})
+        c.advance("revising", "returned after submit")
+        c.save()
+        self.log("The submission came back from review" + (":\n" + feedback[:1500] if feedback else "."))
+        if self.reviser is None or not feedback:
+            return Outcome(
+                done=True,
+                message="Returned for changes. Revise it, then run again.",
+                options=[f"./run.sh --mode contributor revise {c.id} --feedback-file <file with the reviewer's notes>"],
+            )
+        result = self.reviser(c, feedback)
+        if not result.ok:
+            return Outcome(done=True, message=f"Revision did not pass the self-check: {result.message}")
+        self.log("Revision ready; re-running the Shipd steps on the new content.")
+        return CONTINUE
+
+    def run(self, *, max_rounds: int = DEFAULT_MAX_ROUNDS) -> Outcome:
+        for _ in range(max_rounds):
+            try:
+                outcome = self.step()
+            except ShipdCliError as exc:
+                hint = ["Sign in again: shipd login"] if exc.exit_code == 2 else []
+                return Outcome(done=True, message=str(exc), options=hint)
+            if outcome.done:
+                return outcome
+        return Outcome(done=True, message=f"Stopped after {max_rounds} rounds without finishing.")

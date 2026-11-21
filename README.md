@@ -175,6 +175,57 @@ Each phase report must cite successful reads of its required artifacts. Citation
 
 See the [integration validation report](docs/deep-agents-validation.md) for tested behavior, coverage, and sandbox limitations.
 
+## Contributor mode
+
+Builds Olympus submissions and drives them through Shipd with the official [Shipd CLI](https://www.npmjs.com/package/@shipd-ai/cli). It never uses the browser. A bare `./run.sh` on a terminal asks whether you are reviewing or contributing. Any other flag keeps the reviewer default, so existing scripts and cron jobs are unchanged.
+
+```bash
+npm install -g @shipd-ai/cli@0.4.0 && shipd login        # once (token lasts 7 days)
+./run.sh --mode contributor doctor                        # Shipd CLI, gh and Docker ready?
+./run.sh --mode contributor discover                      # rank repos deep enough for Olympus difficulty
+./run.sh --mode contributor new owner/repo                # blocklist + eligibility, clone at HEAD
+./run.sh --mode contributor create <id>                   # agents write the content, then self-check it
+./run.sh --mode contributor gates <id>                    # free local prechecks + Docker test runs
+./run.sh --mode contributor run <id> --auto               # token-saving auto mode, resumable
+./run.sh --mode contributor batch --auto                  # asks how many submissions today, runs them in parallel
+```
+
+`create` writes the content with LLM agents on the review LLM provider. Each agent runs in its own short conversation with a step budget:
+
+1. Ideas, checked for duplicates against the repo's PRs and issues with `gh`. You pick one, or `--auto` takes the top-ranked idea.
+2. The Dockerfile.
+3. The task prompt.
+4. The solution. This agent can't touch test files.
+5. The tests and `test.sh`. This agent can't touch solution files.
+6. The patches, split by which phase changed which files.
+7. The local gates and a Trial-QA-style critic (untested requirements, unfair tests, prescriptive prompts), with fix rounds.
+
+Agent commands only run inside the dev container with `--network none` and the repo mounted read-only. Progress is saved per phase in `notes.json`, so a stopped run resumes where it was. You can also write the five content files in `artifacts/` yourself and skip `create`.
+
+`discover` finds work on GitHub that can reach the difficulty bar, using GitHub API calls only (no LLM tokens):
+
+- It searches each allowed language for repos with permissive licenses, active in the last year, with 500–60,000 stars. The most-used repos make it harder to pass the duplicate check.
+- It measures each repo's depth from its file tree: source files, packages, subsystems and test suite. Thin repos are rejected.
+- It lists open feature requests that no PR in **any** state references and maintainers haven't declined. It skips work that can't be graded offline in one container (platforms, VMs, GPUs, UI, CI, performance).
+- Ideation gets these requests as seeds and is calibrated against the guide's accepted example. Each idea's difficulty is checked against the real clone: its paths must exist, it must cross several areas and touch enough files.
+- In auto mode, ideas below difficulty 4/5 are never built (`CONTRIB_MIN_DIFFICULTY`). `batch` picks discovered repos itself when you don't name any.
+
+To get accepted on the first try, `run` downloads every finished rollout and reviews its grade the way Trial QA does (wrong passes, unfair fails, environment blocks, cheating) **before** paying for Trial QA. It stops with the fixes if any run looks misgraded.
+
+After submitting, `run` follows the challenge. An accepted challenge is marked accepted. If it was reverted or changes were requested, the reviewer's feedback is turned into fixes, self-checked, pushed (stale runs are expected here) and taken through the pipeline again. `revise <id> --feedback-file notes.txt` does the same with notes you got elsewhere. `batch` checks submitted contributions first and puts returned ones at the front of the queue.
+
+`run` re-reads Shipd's own readiness criteria each round and takes the next step: local gates, push, prechecks, Scope Gate, image build, quality checks, rollouts, Trial QA, then submit.
+
+Token saving is on by default:
+
+- **Local gates first.** The guide's precheck rules and the base/new test contract (repeated to catch flaky tests) run in Docker before anything is pushed.
+- **One rollout at a time.** Nova goes first, and the run stops as soon as the result is decided: too easy, Orion unsolved, or Orion's solves too short.
+- **No paying twice.** The same check is never paid for twice on unchanged content.
+- **No accidental stale rollouts.** Content is never pushed while runs are in flight, and auto mode never pushes an edit that would make finished rollouts stale.
+- **Budgets.** Auto mode stops at `--token-budget`, which defaults to one clean attempt (~195 tokens). `batch` shares a single budget across all its parallel workers.
+
+Submitting is irreversible, so it always asks unless you pass `--auto-submit`. `--fast` launches rollouts in groups, which is quicker but saves fewer tokens on early stops. Rules and costs live in `shipd-agent/contribute/run_rules.py`. Blocked repos are listed in `shipd-agent/contribute/olympus_blocked_repos.txt`.
+
 ## Everyday commands
 
 ```bash

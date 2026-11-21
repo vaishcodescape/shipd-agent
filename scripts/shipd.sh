@@ -49,6 +49,9 @@ CLI_MODEL=""
 CLI_EXPLORE_MODEL=""
 CLI_AUTO_REVIEW_MODEL=""
 CLI_AUTO_REVIEW=""
+# reviewer | contributor (asked on a bare interactive ./run.sh).
+MODE=""
+CONTRIB_ARGS=()
 
 # Terminal UX state (colors/spinners when stdout is a TTY; plain otherwise).
 USE_TTY_UI=0
@@ -60,6 +63,14 @@ Shipd Agent — autonomous Olympus/Mars review automation for Shipd.ai
 
 Usage:
   ./run.sh [options]
+
+Mode:
+  --mode reviewer      Review queue automation (default for any other flag)
+  --mode contributor [command] [options]
+                       Build Olympus submissions and drive them through Shipd
+                       with the Shipd CLI. Everything after it goes to the
+                       contributor CLI (try: --mode contributor --help).
+                       A bare ./run.sh on a terminal asks which mode to use.
 
 Setup & diagnostics:
   --setup              Create venv, install deps, install Playwright Chromium
@@ -652,8 +663,18 @@ cooldown_interruptible() {
     fi
 }
 
+ORIG_ARGC=$#
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --mode)
+            MODE="${2:?--mode requires a value (reviewer or contributor)}"
+            shift 2
+            if [[ "${MODE}" == "contributor" ]]; then
+                # The rest belongs to the contributor CLI (contribute/cli.py).
+                CONTRIB_ARGS=("$@")
+                break
+            fi
+            ;;
         --once)
             ONCE=1
             MAX_RUNS=1
@@ -1571,7 +1592,49 @@ run_once() {
     fi
 }
 
+# Bare interactive ./run.sh asks; any flag or no terminal keeps the reviewer
+# default so existing cron jobs and scripts behave exactly as before.
+choose_mode() {
+    if [[ -n "${MODE}" ]]; then
+        case "${MODE}" in
+            reviewer|contributor) return 0 ;;
+            *) die "--mode must be reviewer or contributor (got: ${MODE})" ;;
+        esac
+    fi
+    if [[ "${ORIG_ARGC}" -gt 0 ]] || [[ ! -t 0 ]]; then
+        MODE="reviewer"
+        return 0
+    fi
+    local choice=""
+    printf '%b' "${C_BOLD}What are you doing today?${C_RESET}\n  1) Reviewer    — review the Shipd queue\n  2) Contributor — create Olympus submissions\nChoose 1 or 2: " >/dev/tty
+    read -r choice </dev/tty
+    case "${choice}" in
+        2|c|C|contributor) MODE="contributor" ;;
+        *) MODE="reviewer" ;;
+    esac
+}
+
+run_contributor() {
+    resolve_python
+    activate_venv
+    load_env_file "${ENV_FILE}"
+    apply_llm_overrides
+    ui_header "Shipd Agent — Contributor"
+    local rc=0
+    # bash 3.2 (macOS) treats an empty "${arr[@]}" as unbound under set -u.
+    (
+        cd "${AGENT_DIR}" && PYTHONUNBUFFERED=1 PYTHONPATH="${AGENT_DIR}" \
+            "${PYTHON}" -m contribute.cli ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"}
+    ) || rc=$?
+    exit "${rc}"
+}
+
 main() {
+    choose_mode
+    if [[ "${MODE}" == "contributor" ]]; then
+        run_contributor
+    fi
+
     if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
         case "${EXTRA_ARGS[0]}" in
             setup)
