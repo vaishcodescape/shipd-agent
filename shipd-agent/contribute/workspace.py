@@ -17,7 +17,15 @@ from pydantic import BaseModel, Field
 
 from review.docker_tests import _default_run_cmd
 from review.token_budget import truncate_text
-from contribute.gates import PLATFORM, QUEST_PATH_RE, QUEST_WORD_RE
+from contribute.gates import (
+    PLATFORM,
+    QUEST_PATH_RE,
+    QUEST_WORD_RE,
+    built_dockerfile,
+    docker_build,
+    dockerfile_digest,
+    image_tag,
+)
 from contribute.state import Contribution
 
 READ_MAX_CHARS = 16_000
@@ -88,7 +96,7 @@ class Workspace:
         self.c = c
         self.repo = c.repo_dir
         self.run_cmd = run_cmd or _default_run_cmd
-        self.dev_tag = "contrib-dev-" + re.sub(r"[^a-z0-9-]", "-", c.id.lower())[:48]
+        self.dev_tag = image_tag(c)
         # Write policy for the current phase: None = any path.
         self.write_policy: Callable[[str], str | None] | None = None
 
@@ -222,12 +230,22 @@ class Workspace:
     def build_image(self) -> str:
         if not self.c.artifact("Dockerfile").is_file():
             return "Error: write the Dockerfile first (write_artifact)."
-        code, out = self.run_cmd(
-            ["docker", "build", "--platform", PLATFORM, "-t", self.dev_tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.repo)],
-            cwd=self.repo, timeout=3600,
-        )
+        code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=3600)
         tail = out[-OUTPUT_MAX_CHARS:]
         return f"docker build exit {code}\n{tail}"
+
+    def ensure_image(self) -> str:
+        """build_image, unless an image from this exact Dockerfile already exists.
+
+        Commands copy the working tree over /app, so the image only has to match
+        the Dockerfile; rebuilding for source changes would redo the dependency
+        pre-compile for nothing.
+        """
+        if not self.c.artifact("Dockerfile").is_file():
+            return self.build_image()
+        if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
+            return "docker build exit 0\n(reused the existing image for this Dockerfile)"
+        return self.build_image()
 
     def run_in_container(self, command: str, timeout_sec: int = 600) -> str:
         script = (

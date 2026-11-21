@@ -276,7 +276,11 @@ def follow_up_submitted(cli: ShipdCli) -> list[Contribution]:
     for c in list_contributions():
         if c.stage != "submitted" or not c.challenge_id:
             continue
-        status = challenge_status(cli.problems_view(c.challenge_id))
+        try:
+            status = challenge_status(cli.problems_view(c.challenge_id))
+        except ShipdCliError as exc:
+            _print(f"! Could not check {c.id} on Shipd ({exc}); skipping it today.")
+            continue
         if status == "accepted":
             c.reach("accepted", "accepted on Shipd")
             c.save()
@@ -380,8 +384,9 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
         return 1
     budget = args.token_budget
     if args.auto and budget is None:
-        # Token saver default: one clean attempt, never more.
-        budget = minimum_attempt_cost()
+        # Token saver default: one more clean attempt, never more. Lifetime
+        # spend counts earlier attempts, so a revision gets its own.
+        budget = c.tokens_spent() + minimum_attempt_cost()
     if budget is not None:
         _print(f"Token budget: {budget:g} (spent so far {c.tokens_spent():g}).")
     mode = "auto" if args.auto else "confirm each paid step"
@@ -531,7 +536,11 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         for repo in repo_list:
             if len(chosen) >= count:
                 break
-            c = start_contribution(repo)
+            try:
+                c = start_contribution(repo)
+            except (subprocess.CalledProcessError, RuntimeError, OSError) as exc:
+                _print(f"! Skipping {repo}: {exc}")
+                continue
             if c is not None:
                 chosen.append(c)
     if not chosen:
@@ -592,10 +601,13 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                     board.finish(c.id, False, outcome.message)
                     return c, outcome
 
+            # Caps are on today's spend: a returned submission already spent
+            # its first attempt.
+            each = per_contribution if args.auto else args.token_budget_each
             gate = SpendGate(
                 c,
                 auto=args.auto,
-                budget=per_contribution if args.auto else args.token_budget_each,
+                budget=None if each is None else c.tokens_spent() + each,
                 confirm=locked_confirm,
                 log=log,
                 shared=shared,

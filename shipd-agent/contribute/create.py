@@ -307,11 +307,14 @@ class Creator:
         return self.llm.structured(Critique, CRITIC_SYSTEM, user)
 
     def fix(self, issues: list[str]) -> None:
+        # The patches hold all the work; leftovers from a crashed round would
+        # make them fail to apply.
+        self.ws.reset_clean()
         self.ws.apply_patch(self.c.artifact("test.patch"))
         self.ws.apply_patch(self.c.artifact("solution.patch"))
         self.llm.agent(
             "fix",
-            self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(),
+            self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(with_build=True),
             SOLUTION_SYSTEM + "\nThis round you fix review findings; you may edit tests "
             "and test.sh as well as the solution.\n" + TESTS_SYSTEM,
             f"Task prompt:\n{self.description()}\n\nFix every one of these findings:\n- "
@@ -347,7 +350,7 @@ class Creator:
             self.log("Setting up the Docker environment…")
             self.notes["environment"] = self.environment()
             self.save_notes()
-        build = self.ws.build_image()
+        build = self.ws.ensure_image()
         if not build.startswith("docker build exit 0"):
             del self.notes["environment"]
             self.save_notes()
@@ -434,7 +437,7 @@ class Creator:
     def revise(self, feedback: str) -> CreateResult:
         """Rework the content after a revert / change request, then self-check."""
         self.progress("self_check")
-        build = self.ws.build_image()
+        build = self.ws.ensure_image()
         if not build.startswith("docker build exit 0"):
             return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
         plan: Critique = self.llm.structured(

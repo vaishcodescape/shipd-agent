@@ -418,6 +418,87 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("push", shipd.names())  # revision pushed despite earlier finished runs
         self.assertTrue(shipd.submitted)
 
+    def test_wait_exit_1_reads_the_verdicts_instead_of_stopping(self) -> None:
+        class FailingWait(FakeShipd):
+            # `checks wait` exits 1 when a run finishes as failed.
+            def wait(self, challenge_id, *, timeout_min=180):
+                super().wait(challenge_id, timeout_min=timeout_min)
+                if any(r.get("verdict") == "fail" for r in self.runs):
+                    raise ShipdCliError(["checks", "wait"], 1, "1 run failed")
+
+        shipd = FailingWait(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertTrue(shipd.submitted)
+
+    def test_wait_auth_error_still_stops(self) -> None:
+        class BrokenWait(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                raise ShipdCliError(["checks", "wait"], 2, "not signed in")
+
+        outcome = self.make(BrokenWait()).run()
+        self.assertIn("exit 2", outcome.message)
+
+    def test_running_prechecks_are_waited_for_not_rerun(self) -> None:
+        class AsyncPrechecks(FakeShipd):
+            def run_prechecks(self, challenge_id):
+                self.calls.append(("prechecks",))
+                self.criteria["prechecks"] = "running"
+
+            def wait(self, challenge_id, *, timeout_min=180):
+                if self.criteria["prechecks"] == "running":
+                    self.criteria["prechecks"] = "passed"
+                super().wait(challenge_id, timeout_min=timeout_min)
+
+        shipd = AsyncPrechecks(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.names().count("prechecks"), 1)
+
+    def test_failed_trial_qa_is_not_reviewed_again(self) -> None:
+        from contribute.run_review import RunReview
+
+        class FailingTrial(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                trial_ran = self.trial == "running"
+                super().wait(challenge_id, timeout_min=timeout_min)
+                if trial_ran:
+                    self.trial = "failed"
+
+        reviews = []
+
+        def reviewer(c, parsed):
+            reviews.append(parsed.ids)
+            return RunReview(verdicts=[], summary="all fair")
+
+        shipd = FailingTrial(run_script=GOOD_SCRIPT)
+        self.make(shipd, run_reviewer=reviewer).run()
+        self.assertEqual(len(reviews), 1)  # before paying for Trial QA
+        self.c.run_review = {}
+        outcome = self.make(shipd, run_reviewer=reviewer).run()
+        self.assertEqual(outcome.message, "Trial QA failed.")
+        self.assertEqual(len(reviews), 1)  # a known failure costs no LLM review
+
+    def test_revision_round_trip_fits_in_one_run(self) -> None:
+        # Accepted flow, then returned → revised → full re-run → resubmitted.
+        from contribute.create import CreateResult
+
+        shipd = FakeShipd(run_script={"Orion": [True, False, False, False] * 2})
+
+        def reviser(c, feedback):
+            c.artifact("description.md").write_text("Revised prompt.\n")
+            shipd.runs = []
+            shipd.criteria = {"prechecks": "pending", "scopeGate": "pending", "dynamicChecks": "pending"}
+            shipd.image, shipd.trial, shipd.status, shipd.submitted = "none", "not_run", "draft", False
+            return CreateResult(True, "revised")
+
+        outcome = self.make(shipd, auto_submit=True, budget=1000).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        shipd.status, shipd.feedback = "changes_requested", "State how empty groups behave in the prompt."
+        outcome = self.make(shipd, auto_submit=True, budget=1000, reviser=reviser).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertTrue(shipd.submitted)
+
     def test_auto_requires_budget(self) -> None:
         with self.assertRaises(ValueError):
             SpendGate(self.c, auto=True, budget=None, confirm=lambda q: True, log=print)

@@ -222,12 +222,27 @@ Dockerfile rules (all mandatory):
 - FROM public.ecr.aws/d3j8x8q7/olympus-base-{language}:latest
 - WORKDIR /app, then COPY . .
 - Install every dependency at build time: containers run with --network none.
-- No test commands in any RUN step. No references to test.patch/solution.patch.
+- No test commands in any RUN step (cargo test/nextest, pytest, go test, npm test,
+  jest, …). No references to test.patch/solution.patch.
 - It must build from the clean repo (no patches applied).
 - End with CMD ["/bin/bash"].
 - Install a JUnit XML reporter if the test framework lacks one (e.g. go-junit-report,
   jest-junit, pytest has --junitxml).
 - Never mention Shipd, Olympus, challenge or quest.
+
+Build speed (the image is built for linux/amd64, usually emulated on a laptop
+whose Docker VM has ~4 GB of memory, and every command you run starts from it):
+- Install system packages and tools BEFORE `COPY . .` so they stay cached when the
+  source changes.
+- Never compile tools from source; use release binaries. cargo-nextest:
+  `curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin`
+- After `COPY . .`, fetch dependencies and pre-compile what the task's tests need,
+  so later test runs only compile changed code: Rust `cargo build --tests -p <the
+  crates under test>` (never a whole large workspace); Go `go mod download && go
+  build ./...`; JS `npm ci` (or the repo's lockfile manager); Python install the
+  package and its test extras; JVM resolve dependencies and compile.
+- If the build is killed (exit 137) or runs out of memory, lower parallelism (e.g.
+  ENV CARGO_BUILD_JOBS=2) instead of dropping the pre-compile.
 
 Steps: read the build/test config, write the Dockerfile with write_artifact, call
 build_image and fix it until it builds, then use run_in_container to run the

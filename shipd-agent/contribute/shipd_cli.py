@@ -29,6 +29,7 @@ EXIT_MEANINGS = {
     1: "a check failed or the quest refused the command",
     2: "usage, auth or bundle error (nothing was dispatched)",
     3: "cancelled",
+    124: "timed out",
 }
 
 # Quality checks `checks run-check` accepts, in Shipd's check order.
@@ -348,6 +349,8 @@ class ShipdCli:
             )
         except FileNotFoundError as exc:
             raise ShipdCliMissing(self.binary) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise ShipdCliError(args, 124, f"no answer after {exc.timeout:g}s") from exc
         if result.returncode != 0:
             raise ShipdCliError(args, result.returncode, result.stderr or result.stdout)
         if not json_output:

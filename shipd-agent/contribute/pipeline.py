@@ -69,6 +69,7 @@ ROLLOUT_CRITERIA = (
 )
 
 DEFAULT_MAX_ROUNDS = 40
+EXIT_WAIT_NOTES = {1: "something finished as failed", 124: "timed out"}
 
 
 def artifacts_hash(contribution: Contribution) -> str:
@@ -216,7 +217,15 @@ class Pipeline:
 
     def _wait(self) -> None:
         self.log(f"Waiting for Shipd (up to {self.wait_timeout_min} min)…")
-        self.cli.wait(self.c.challenge_id, timeout_min=self.wait_timeout_min)
+        try:
+            self.cli.wait(self.c.challenge_id, timeout_min=self.wait_timeout_min)
+        except ShipdCliError as exc:
+            # 1: a check or run finished as failed (a failed rollout is often
+            # the goal); 124: still running. Either way the next round reads
+            # Shipd's verdicts instead of stopping on the exit code.
+            if exc.exit_code not in (1, 124):
+                raise
+            self.log(f"Wait ended ({EXIT_WAIT_NOTES[exc.exit_code]}); reading Shipd's verdicts.")
 
     def _paid(
         self,
@@ -365,8 +374,11 @@ class Pipeline:
             self.log("Running prechecks (free).")
             self.cli.run_prechecks(c.challenge_id)
             view = self.cli.checks_view(c.challenge_id)
-            if criterion_status(view, "prechecks") == "fail":
+            status = criterion_status(view, "prechecks")
+            if status == "fail":
                 return self._failed(view, "prechecks", "Prechecks")
+            if status != "pass":
+                self._wait()
             return CONTINUE
 
         status = criterion_status(view, "scopeGate")
@@ -465,10 +477,6 @@ class Pipeline:
 
         self.progress("trial_qa")
         trial = trial_qa_status(view)
-        if trial not in ("pass", "active"):
-            blocked = self._review_rollouts(parsed)
-            if blocked is not None:
-                return blocked
         if trial == "fail":
             return Outcome(
                 done=True,
@@ -479,6 +487,9 @@ class Pipeline:
             self._wait()
             return CONTINUE
         if trial != "pass":
+            blocked = self._review_rollouts(parsed)
+            if blocked is not None:
+                return blocked
             outcome = self._paid(
                 "Trial QA", trial_qa_cost(runs), lambda: self.cli.run_trial_qa(c.challenge_id, confirmed=True)
             )
