@@ -152,5 +152,15 @@ class ShipdCliTests(unittest.TestCase):
             format_mix({})
 
 
+class TimeoutTests(unittest.TestCase):
+    def test_timeout_is_a_shipd_error(self) -> None:
+        def slow(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 1))
+
+        with self.assertRaises(ShipdCliError) as caught:
+            ShipdCli(runner=slow).wait("ch1", timeout_min=1)
+        self.assertEqual(caught.exception.exit_code, 124)
+
+
 if __name__ == "__main__":
     unittest.main()

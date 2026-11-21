@@ -12,7 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from contribute.gates import (
+    BUILD_SLOTS,
     PatchedImageRunner,
+    dockerfile_digest,
+    image_tag,
     description_gate,
     dockerfile_gate,
     gates_passed,
@@ -25,6 +28,7 @@ from contribute.gates import (
     extract_test_sh,
 )
 from contribute.state import Contribution
+from contribute.workspace import Workspace
 
 SHA = "9e5cfe0171adff531d30a9df3e111686996f4a9f"
 
@@ -128,6 +132,13 @@ class StaticGateTests(GateFixture):
         for needle in ("Olympus base image", "WORKDIR must be /app", 'CMD ["/bin/bash"]',
                        "Tests run during the build", "references the patches"):
             self.assertIn(needle, text)
+
+    def test_nextest_from_source_is_flagged_but_not_blocking(self) -> None:
+        self.write({"Dockerfile": GOOD_DOCKERFILE.replace(
+            "RUN go build ./...", "RUN cargo +nightly install --locked cargo-nextest")})
+        result = dockerfile_gate(self.c)
+        self.assertIn("MINOR cargo-nextest is compiled from source", self.findings(result))
+        self.assertEqual(result.status, "PASS")
 
     def test_description_rules(self) -> None:
         self.write(
@@ -280,6 +291,72 @@ class RunnerCommandTests(GateFixture):
         self.assertIn("/patches/solution.patch", script)
         self.assertTrue(script.endswith("new"))
         self.assertNotIn(f"{self.c.repo_dir}:/app", " ".join(argv))  # repo never mounted over /app
+
+
+class FakeDocker:
+    """run_cmd stand-in: remembers argv and answers `docker image inspect`."""
+
+    def __init__(self, label: str | None = None) -> None:
+        self.label = label  # None = no image
+        self.calls: list[list[str]] = []
+        self.slot_free_during_build: bool | None = None
+
+    def __call__(self, argv, **kw):
+        self.calls.append(argv)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            if self.label is None:
+                return 1, "Error: No such image"
+            return 0, f"{' '.join(argv)} → exit 0\n{self.label}"
+        if argv[:2] == ["docker", "build"]:
+            # Probe the semaphore without blocking: a held slot means serialized.
+            free = BUILD_SLOTS.acquire(blocking=False)
+            if free:
+                BUILD_SLOTS.release()
+            self.slot_free_during_build = free
+        return 0, ""
+
+    def ran(self, *prefix: str) -> list[list[str]]:
+        return [a for a in self.calls if a[: len(prefix)] == list(prefix)]
+
+
+class ImageReuseTests(GateFixture):
+    def test_gate_shares_the_workspace_image(self) -> None:
+        self.assertEqual(PatchedImageRunner(self.c).tag, Workspace(self.c).dev_tag)
+        self.assertEqual(image_tag(self.c), Workspace(self.c).dev_tag)
+
+    def test_build_is_labelled_amd64_and_serialized(self) -> None:
+        docker = FakeDocker()
+        PatchedImageRunner(self.c, run_cmd=docker).build()
+        argv = docker.ran("docker", "build")[0]
+        self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
+        self.assertIn(f"contrib.dockerfile={dockerfile_digest(self.c)}", argv)
+        self.assertFalse(docker.slot_free_during_build)
+
+    def test_gate_keeps_an_image_the_workspace_already_had(self) -> None:
+        docker = FakeDocker(label="whatever")
+        runner = PatchedImageRunner(self.c, run_cmd=docker)
+        runner.build()
+        runner.cleanup()
+        self.assertEqual(docker.ran("docker", "rmi"), [])
+
+    def test_gate_removes_an_image_it_created(self) -> None:
+        docker = FakeDocker()
+        runner = PatchedImageRunner(self.c, run_cmd=docker)
+        runner.build()
+        runner.cleanup()
+        self.assertEqual(len(docker.ran("docker", "rmi")), 1)
+
+    def test_ensure_image_reuses_same_dockerfile(self) -> None:
+        docker = FakeDocker(label=dockerfile_digest(self.c))
+        out = Workspace(self.c, run_cmd=docker).ensure_image()
+        self.assertTrue(out.startswith("docker build exit 0"))
+        self.assertEqual(docker.ran("docker", "build"), [])
+
+    def test_ensure_image_rebuilds_on_changed_or_missing_image(self) -> None:
+        for label in ("stale-digest", "", None):
+            docker = FakeDocker(label=label)
+            Workspace(self.c, run_cmd=docker).ensure_image()
+            self.assertEqual(len(docker.ran("docker", "build")), 1, label)
 
 
 class JunitTests(unittest.TestCase):

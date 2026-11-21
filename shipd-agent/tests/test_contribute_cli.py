@@ -9,6 +9,8 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
+import subprocess
+
 from contribute.cli import build_parser, find_challenge_id, main
 from contribute.state import Contribution
 
@@ -114,6 +116,30 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("need the LLM", out)
         discover.assert_not_called()
+
+    def test_auto_budget_is_one_more_attempt_after_earlier_spend(self) -> None:
+        c = Contribution(id="acme-widgets-1", repo="acme/widgets")
+        c.record_spend("first attempt", 194.5)
+        c.save()
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.Pipeline") as pipeline:
+            pipeline.return_value.run.return_value.ok = True
+            pipeline.return_value.run.return_value.options = []
+            self.run_cli("run", c.id, "--auto")
+        gate = pipeline.call_args.args[2]
+        self.assertEqual(gate.budget, 389.0)
+
+    def test_batch_skips_a_repo_that_fails_to_clone(self) -> None:
+        clone_error = subprocess.CalledProcessError(128, ["git", "clone", "x"])
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.start_contribution", side_effect=[clone_error, None]) as start:
+            code, out = self.run_cli("batch", "--count", "2", "--auto", "--repos", "a/broken,b/fine")
+        self.assertEqual(start.call_count, 2)  # kept going after the failed clone
+        self.assertIn("Skipping a/broken", out)
+        self.assertEqual(code, 1)
 
     def test_missing_contribution_is_an_error_not_a_crash(self) -> None:
         code, out = self.run_cli("status", "nope")

@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,11 +28,28 @@ BASE_IMAGE_RE = re.compile(
 # The olympus-base-* images are published for amd64 only, which is also what
 # Shipd runs; without this, docker on Apple Silicon finds no arm64 manifest.
 PLATFORM = "linux/amd64"
+DOCKERFILE_LABEL = "contrib.dockerfile"
+
+
+def _build_slots() -> int:
+    try:
+        return max(1, int(os.environ.get("SHIPD_DOCKER_BUILDS", "1")))
+    except ValueError:
+        return 1
+
+
+# Parallel batch workers building at once fight over the Docker VM's few GB of
+# memory (one Rust workspace build can use all of it) and all slow down or get
+# OOM-killed, so builds take turns. SHIPD_DOCKER_BUILDS raises the limit.
+BUILD_SLOTS = threading.BoundedSemaphore(_build_slots())
 TEST_COMMAND_RE = re.compile(
     r"\b(pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
     r"jest|vitest|mocha|mvn\s+(?:\S+\s+)*test|gradle\w*\s+(?:\S+\s+)*test|ctest|\./test\.sh|tox)\b",
     re.I,
 )
+# Compiling a test tool from source adds many minutes to every uncached build
+# under amd64 emulation; the release binaries install in seconds.
+SOURCE_TOOL_INSTALL_RE = re.compile(r"\bcargo\s+(?:\+\S+\s+)?install\b.*\bcargo-nextest\b")
 PATCH_IN_BUILD_RE = re.compile(r"(test|solution)\.patch|git\s+apply|\bpatch\s+-p", re.I)
 FAIL_FAST_RE = re.compile(
     r"(?<![\w-])(-x|--exitfirst|--bail|-failfast|--fail-fast|--maxfail(?:=|\s+)1)(?![\w-])"
@@ -175,6 +195,9 @@ def dockerfile_gate(c: Contribution) -> GateResult:
     for line in instructions:
         if line.upper().startswith("RUN") and TEST_COMMAND_RE.search(line):
             gate.add("BLOCKER", "Tests run during the build", line, "Remove test commands from RUN steps.")
+        if line.upper().startswith("RUN") and SOURCE_TOOL_INSTALL_RE.search(line):
+            gate.add("MINOR", "cargo-nextest is compiled from source (slow build)", line,
+                     "curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin")
         if PATCH_IN_BUILD_RE.search(line):
             gate.add("BLOCKER", "Build references the patches", line,
                      "The image must build without test.patch or solution.patch; Shipd applies them later.")
@@ -294,21 +317,59 @@ def junit_outcomes(path: Path) -> dict[str, str] | None:
     return outcomes
 
 
-class PatchedImageRunner:
-    """Build the clean image once; run test.sh with patches applied inside it."""
+def image_tag(c: Contribution) -> str:
+    """One image per contribution, shared by the agents' workspace and the gates."""
+    return "contrib-dev-" + re.sub(r"[^a-z0-9-]", "-", c.id.lower())[:48]
 
-    def __init__(self, c: Contribution, *, run_cmd=None, build_timeout: int = 1800, run_timeout: int = 1800) -> None:
+
+def dockerfile_digest(c: Contribution) -> str:
+    return hashlib.sha256(c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
+
+
+def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[int, str]:
+    argv = [
+        "docker", "build", "--platform", PLATFORM,
+        "--label", f"{DOCKERFILE_LABEL}={dockerfile_digest(c)}",
+        "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()), str(c.repo_dir),
+    ]
+    with BUILD_SLOTS:
+        return run_cmd(argv, cwd=c.repo_dir, timeout=timeout)
+
+
+def built_dockerfile(run_cmd, tag: str) -> str | None:
+    """Dockerfile digest the image was built from: None if there is no image."""
+    code, out = run_cmd(
+        ["docker", "image", "inspect", "--format", f'{{{{ index .Config.Labels "{DOCKERFILE_LABEL}" }}}}', tag],
+        timeout=60,
+    )
+    if code != 0:
+        return None
+    lines = out.strip().splitlines()
+    # _default_run_cmd puts an "argv → exit N" header before the output.
+    return lines[-1].strip() if len(lines) > 1 else ""
+
+
+class PatchedImageRunner:
+    """Build the clean image once; run test.sh with patches applied inside it.
+
+    It shares the workspace's image tag: building from the clean repo is then a
+    cache hit, and an image the workspace already had is left in place for the
+    next fix round instead of being removed and exported again.
+    """
+
+    def __init__(self, c: Contribution, *, run_cmd=None, build_timeout: int = 3600, run_timeout: int = 1800) -> None:
         from review.docker_tests import _default_run_cmd
 
         self.c = c
         self.run_cmd = run_cmd or _default_run_cmd
         self.build_timeout = build_timeout
         self.run_timeout = run_timeout
-        self.tag = f"contrib-{re.sub(r'[^a-z0-9-]', '-', c.id.lower())[:48]}"
+        self.tag = image_tag(c)
+        self.had_image = False
 
     def build(self) -> tuple[int, str]:
-        argv = ["docker", "build", "--platform", PLATFORM, "-t", self.tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.c.repo_dir)]
-        return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.build_timeout)
+        self.had_image = built_dockerfile(self.run_cmd, self.tag) is not None
+        return docker_build(self.run_cmd, self.c, self.tag, timeout=self.build_timeout)
 
     def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -327,7 +388,8 @@ class PatchedImageRunner:
         return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
 
     def cleanup(self) -> None:
-        self.run_cmd(["docker", "rmi", "-f", self.tag], timeout=120)
+        if not self.had_image:
+            self.run_cmd(["docker", "rmi", "-f", self.tag], timeout=120)
 
 
 def mechanical_gate(
