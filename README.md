@@ -227,6 +227,10 @@ Token saving is on by default:
 
 Submitting is irreversible, so commands ask before each submit unless you pass `--auto-submit`. The bare `./run.sh --mode contributor` is the exception: after the count it runs with `--auto --auto-submit`. `--fast` launches rollouts in groups, which is quicker but saves fewer tokens on early stops. Rules and costs live in `shipd-agent/contribute/run_rules.py`. Blocked repos are listed in `shipd-agent/contribute/olympus_blocked_repos.txt`.
 
+On a terminal, the live batch board is drawn by a TypeScript UI in `tui/` (Ink). `./run.sh` builds it the first time it's needed if Node is installed; `./run.sh --setup` builds it too. The Python CLI sends board events to it as JSON lines over a pipe, and the UI writes your answers back. Without Node, with `SHIPD_PLAIN=1` or with `SHIPD_TUI=python`, the Python-drawn board is used instead. To work on the UI: `cd tui && npm ci && npm test`.
+
+Local Docker builds use `--platform linux/amd64`, because the `olympus-base-*` images are amd64-only (Apple Silicon runs them under emulation). Docker is run with Docker Desktop's credential-helper directory on `PATH`, so a Homebrew `docker` with `"credsStore": "desktop"` can still pull images. If the helper is missing entirely, a copy of the Docker config without it is used.
+
 ## Everyday commands
 
 ```bash

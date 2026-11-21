@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,7 @@ from review.docker_tests import (
     DockerLayout,
     discover_docker_layout,
     docker_cli_available,
+    docker_env,
     parse_dockerfile_workdir,
     plan_docker_build,
     plan_docker_run_test_sh,
@@ -275,6 +278,47 @@ ENTRYPOINT ["python", "app.py"]
             "Test patch contains solution code",
         ):
             self.assertIn(title, harness_names)
+
+
+class DockerEnvTests(unittest.TestCase):
+    """`credsStore: desktop` with Docker Desktop's helper dir missing from PATH."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "docker"
+        (self.config / "contexts").mkdir(parents=True)
+        (self.config / "config.json").write_text(
+            json.dumps({"credsStore": "desktop", "currentContext": "desktop-linux"}), encoding="utf-8"
+        )
+        self.helpers = self.root / "helpers"
+        self.helpers.mkdir()
+        self.home = self.root / "home"
+
+    def env(self, helper_dirs) -> dict[str, str]:
+        with patch("review.docker_tests.DOCKER_HELPER_DIRS", helper_dirs), \
+                patch("review.docker_tests.Path.home", return_value=self.home):
+            return docker_env({"PATH": "/usr/bin", "DOCKER_CONFIG": str(self.config)})
+
+    def test_adds_the_helper_dir_to_path(self) -> None:
+        helper = self.helpers / "docker-credential-desktop"
+        helper.write_text("#!/bin/sh\n")
+        helper.chmod(0o755)
+        env = self.env((self.helpers, self.root / "missing"))
+        self.assertEqual(env["PATH"], f"/usr/bin{os.pathsep}{self.helpers}")
+        self.assertEqual(env["DOCKER_CONFIG"], str(self.config))
+
+    def test_drops_a_helper_that_cannot_run(self) -> None:
+        env = self.env((self.helpers,))
+        copy = Path(env["DOCKER_CONFIG"])
+        self.assertNotEqual(copy, self.config)
+        config = json.loads((copy / "config.json").read_text(encoding="utf-8"))
+        self.assertNotIn("credsStore", config)
+        self.assertEqual(config["currentContext"], "desktop-linux")
+        self.assertTrue((copy / "contexts").is_symlink())
+        # The user's own config is untouched.
+        self.assertIn("credsStore", json.loads((self.config / "config.json").read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":

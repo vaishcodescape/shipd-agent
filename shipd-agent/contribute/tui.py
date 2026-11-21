@@ -5,9 +5,14 @@
 # every second; without one (pipes, cron, SHIPD_PLAIN=1) every step change is
 # printed as a plain line instead. SHIPD_NO_COLOR=1 / NO_COLOR drop colours,
 # matching scripts/shipd.sh.
+#
+# Under the TypeScript TUI (tui/, started by scripts/shipd.sh) the board is
+# drawn by Node instead: SHIPD_TUI_FD names a pipe that gets one JSON event per
+# line (see tui/src/protocol.ts), and questions are answered on stdin.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -58,6 +63,47 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN = (f"\033[{n}m" for n in (31, 32, 33, 34, 35, 36))
+
+
+_events_lock = threading.Lock()
+_events_stream: TextIO | None = None
+
+
+def event_stream() -> TextIO | None:
+    """The TypeScript TUI's event pipe, or None when Python draws the board."""
+    global _events_stream
+    fd = os.getenv("SHIPD_TUI_FD", "").strip()
+    if not fd.isdigit():
+        return None
+    with _events_lock:
+        if _events_stream is None:
+            try:
+                _events_stream = os.fdopen(int(fd), "w", encoding="utf-8", buffering=1)
+            except OSError:
+                return None
+        return _events_stream
+
+
+def emit(event: dict, stream: TextIO | None = None) -> None:
+    stream = stream or event_stream()
+    if stream is None:
+        return
+    with _events_lock:
+        try:
+            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+            stream.flush()
+        except (OSError, ValueError):
+            pass  # the TUI went away; keep working, just undrawn
+
+
+_ask_ids = iter(range(1, 1 << 62))
+
+
+def ask_via_events(prompt: str, stream: TextIO | None = None, answers: TextIO | None = None) -> str:
+    """Ask the TypeScript TUI a question; it writes the answer to our stdin."""
+    emit({"type": "ask", "id": next(_ask_ids), "prompt": ANSI.sub("", prompt).strip()}, stream)
+    line = (answers or sys.stdin).readline()
+    return line.strip()
 
 
 def _env_on(name: str) -> bool:
@@ -366,3 +412,91 @@ def _fit(segments: list[tuple[str, tuple[str, ...]]], width: int, *, color: bool
         out.append(paint(text, *styles, color=color))
         used += len(text)
     return "".join(out)
+
+
+class EventBoard(Board):
+    """Board updates sent to the TypeScript TUI instead of drawn here.
+
+    Same interface as Board, so cmd_batch does not care which one it has.
+    """
+
+    def __init__(self, title: str = "", *, stream: TextIO, budget=None, tick: float = 1.0) -> None:
+        super().__init__(title, stream=stream, budget=budget, live=False, tick=tick)
+        self._last_stats: dict | None = None
+
+    def _send(self, event: dict) -> None:
+        emit(event, self.stream)
+
+    def start(self) -> None:
+        if self._ticker is not None:
+            return
+        self._send({"type": "board", "title": self.title or "Today's batch", "steps": [list(s) for s in STEPS]})
+        for row in self.rows.values():
+            self._send({"type": "add", "key": row.key, "label": row.label, "step": row.step})
+        self._send_stats()
+        self._ticker = threading.Thread(target=self._run_ticker, daemon=True)
+        self._ticker.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._ticker is not None:
+            self._ticker.join(timeout=2)
+            self._ticker = None
+        self._send_stats()
+        self._send({"type": "stop"})
+
+    def _run_ticker(self) -> None:
+        while not self._stop.wait(self._tick):
+            self._send_stats()
+
+    def _send_stats(self) -> None:
+        with self._lock:
+            stats: dict = {"type": "stats", "tokens": {k: r.tokens() for k, r in self.rows.items()}}
+            if self.budget is not None:
+                stats["spent"], stats["total"] = self.budget()
+            if stats == self._last_stats:
+                return
+            self._last_stats = stats
+        self._send(stats)
+
+    def add(self, key: str, label: str, *, stage: str = "", tokens: Callable[[], float] | None = None) -> None:
+        with self._lock:
+            step = STAGE_STEPS.get(stage, STEP_IDS[0])
+            self.rows[key] = Row(key=key, label=label, step=step, tokens=tokens or (lambda: 0.0))
+        if self._ticker is not None:
+            self._send({"type": "add", "key": key, "label": label, "step": step})
+
+    def step(self, key: str, step: str) -> None:
+        with self._lock:
+            row = self.rows[key]
+            if step == row.step or step not in STEP_LABELS:
+                return
+            row.step, row.detail = step, ""
+        self._send({"type": "step", "key": key, "step": step})
+
+    def log(self, key: str, message: str) -> None:
+        self._send({"type": "log", "key": key, "message": message})
+
+    def finish(self, key: str, ok: bool, message: str = "") -> None:
+        with self._lock:
+            row = self.rows[key]
+            row.state = "done" if ok else "failed"
+            row.finished = time.monotonic()
+        self._send_stats()
+        self._send({"type": "finish", "key": key, "ok": ok, "message": message})
+
+    def print(self, message: str = "") -> None:
+        self._send({"type": "print", "message": message})
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        # The TUI shows questions under the board; nothing to hide.
+        yield
+
+
+def new_board(title: str = "", *, budget: Callable[[], tuple[float, float]] | None = None) -> Board:
+    """The board for this process: events for the TypeScript TUI, else drawn here."""
+    stream = event_stream()
+    if stream is not None:
+        return EventBoard(title, stream=stream, budget=budget)
+    return Board(title, budget=budget)

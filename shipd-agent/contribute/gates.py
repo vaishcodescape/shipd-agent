@@ -22,6 +22,9 @@ BASE_IMAGE_RE = re.compile(
     r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp)(:\S+)?\s*$",
     re.I | re.M,
 )
+# The olympus-base-* images are published for amd64 only, which is also what
+# Shipd runs; without this, docker on Apple Silicon finds no arm64 manifest.
+PLATFORM = "linux/amd64"
 TEST_COMMAND_RE = re.compile(
     r"\b(pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
     r"jest|vitest|mocha|mvn\s+(?:\S+\s+)*test|gradle\w*\s+(?:\S+\s+)*test|ctest|\./test\.sh|tox)\b",
@@ -304,7 +307,7 @@ class PatchedImageRunner:
         self.tag = f"contrib-{re.sub(r'[^a-z0-9-]', '-', c.id.lower())[:48]}"
 
     def build(self) -> tuple[int, str]:
-        argv = ["docker", "build", "-t", self.tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.c.repo_dir)]
+        argv = ["docker", "build", "--platform", PLATFORM, "-t", self.tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.c.repo_dir)]
         return self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.build_timeout)
 
     def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:
@@ -316,7 +319,7 @@ class PatchedImageRunner:
         steps.append(f"./test.sh --output_path {output} {mode}")
         script = "cd /app && " + " && ".join(steps[:-1]) + f" && {steps[-1]}"
         argv = [
-            "docker", "run", "--rm", "--network", "none",
+            "docker", "run", "--rm", "--platform", PLATFORM, "--network", "none",
             "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
             "-v", f"{output.parent}:{output.parent}",
             self.tag, "/bin/bash", "-c", script,

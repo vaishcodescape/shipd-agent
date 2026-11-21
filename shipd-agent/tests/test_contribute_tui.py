@@ -1,5 +1,8 @@
 import io
+import json
+import os
 import unittest
+from unittest.mock import patch
 
 from contribute import tui
 from contribute.state import STAGES
@@ -64,6 +67,46 @@ class BoardTests(unittest.TestCase):
         with board.paused():
             self.assertEqual(board._drawn, 0)
         self.assertGreater(board._drawn, 0)
+
+
+class EventBoardTests(unittest.TestCase):
+    """The board as JSON events for the TypeScript TUI (tui/src/protocol.ts)."""
+
+    def events(self, out: io.StringIO) -> list[dict]:
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_lifecycle_events(self) -> None:
+        out = io.StringIO()
+        spent = [0.0]
+        board = tui.EventBoard("Today's batch", stream=out, budget=lambda: (spent[0], 389), tick=60)
+        board.add("c1", "acme/widgets", stage="task_approved", tokens=lambda: spent[0])
+        with board:
+            board.step("c1", "env")  # already there: no event
+            board.step("c1", "prompt")
+            board.log("c1", "Writing the prompt…")
+            spent[0] = 16
+            board.finish("c1", False, "content not ready")
+        events = self.events(out)
+        self.assertEqual([e["type"] for e in events],
+                         ["board", "add", "stats", "step", "log", "stats", "finish", "stop"])
+        self.assertEqual(events[0]["steps"][0], ["idea", "Pick idea"])
+        self.assertEqual(events[1], {"type": "add", "key": "c1", "label": "acme/widgets", "step": "env"})
+        self.assertEqual(events[5], {"type": "stats", "tokens": {"c1": 16}, "spent": 16, "total": 389})
+        self.assertEqual(events[6], {"type": "finish", "key": "c1", "ok": False, "message": "content not ready"})
+
+    def test_ask_sends_plain_prompt_and_reads_stdin(self) -> None:
+        out = io.StringIO()
+        answer = tui.ask_via_events(
+            "\033[36m?\033[0m How many? (a number) ", stream=out, answers=io.StringIO("3\n")
+        )
+        self.assertEqual(answer, "3")
+        event = self.events(out)[0]
+        self.assertEqual(event["type"], "ask")
+        self.assertEqual(event["prompt"], "? How many? (a number)")
+
+    def test_new_board_without_the_tui_draws_here(self) -> None:
+        with patch.dict(os.environ, {"SHIPD_TUI_FD": ""}):
+            self.assertIs(type(tui.new_board()), tui.Board)
 
 
 if __name__ == "__main__":
