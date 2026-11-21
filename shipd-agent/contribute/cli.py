@@ -22,7 +22,7 @@ from contribute.run_rules import (
     rule_for,
     tokens_spent_on_runs,
 )
-from contribute.scout import check_repo_eligibility, is_blocked, normalize_repo
+from contribute.scout import check_repo_eligibility, is_blocked
 from contribute.shipd_cli import (
     INSTALL_HINT,
     ShipdCli,
@@ -197,12 +197,19 @@ def make_creator(c: Contribution, *, auto: bool, critic_rounds: int, gates, log=
     )
 
 
-def llm_hooks(args: argparse.Namespace, *, log=_print):
-    """(run_reviewer, reviser) for the pipeline, or (None, None) without an LLM key."""
-    from contribute.agents import LLM, contributor_config
+def llm_setup_error() -> str | None:
+    """Why the contributor LLM cannot run (None when it can)."""
+    from contribute.agents import contributor_config
     from review.llm import llm_config_error
 
-    error = llm_config_error(contributor_config())
+    return llm_config_error(contributor_config())
+
+
+def llm_hooks(args: argparse.Namespace, *, log=_print):
+    """(run_reviewer, reviser) for the pipeline, or (None, None) without an LLM key."""
+    from contribute.agents import LLM
+
+    error = llm_setup_error()
     if error:
         log(f"Review LLM not configured ({error.split(':')[0]}): rollout review and "
             "auto-revision are off. Set it up with ./run.sh --configure-llm.")
@@ -417,6 +424,8 @@ def cmd_gates(args: argparse.Namespace, cli: ShipdCli) -> int:
 
 
 FINISHED_STAGES = {"submitted", "accepted", "abandoned"}
+# Stages where the content agents still have work to do.
+CONTENT_STAGES = {"created", "task_approved", "building"}
 ALL_LANGUAGES = ["Go", "Rust", "TypeScript", "Python", "Java", "C++", "JavaScript"]
 
 
@@ -453,13 +462,8 @@ def discovered_repos(need: int, *, used: set[str]) -> list[str]:
     return [repo for repo in ranking if repo not in used][:need]
 
 
-def ready_contributions() -> list[Contribution]:
-    """Unfinished contributions whose content is complete, oldest first."""
-    return [
-        c
-        for c in list_contributions()
-        if c.stage not in FINISHED_STAGES and not c.missing_artifacts() and not is_blocked(c.repo)
-    ]
+def needs_content(c: Contribution) -> bool:
+    return bool(c.missing_artifacts()) or c.stage in CONTENT_STAGES
 
 
 def ask_submission_count() -> int | None:
@@ -490,6 +494,12 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         for c in list_contributions()
         if c.stage not in FINISHED_STAGES and not is_blocked(c.repo) and c.id not in {x.id for x in chosen}
     ][: count - len(chosen)]
+    # New contributions and unfinished content need the LLM: fail before cloning.
+    if len(chosen) < count or any(needs_content(c) for c in chosen):
+        error = llm_setup_error()
+        if error:
+            _print(f"✗ The content agents need the LLM: {error}")
+            return 1
     if len(chosen) < count:
         need = count - len(chosen)
         repos = args.repos
@@ -540,7 +550,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
 
         hooks = llm_hooks(args, log=log)
 
-        if c.missing_artifacts() or c.stage in {"created", "task_approved", "building"}:
+        if needs_content(c):
             # Content first (LLM agents), then the Shipd side.
             created = make_creator(
                 c, auto=args.auto, critic_rounds=args.critic_rounds, gates=_gate_runner(args),
@@ -622,35 +632,21 @@ def cmd_record_run(args: argparse.Namespace, cli: ShipdCli) -> int:
 
 
 def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
-    cmd_list(args, cli)
-    if ready_contributions():
-        if confirm("\nRun today's batch of submissions now?"):
-            args.count = None
-            args.auto = confirm("Auto mode (token-saving; no question per paid step)?")
-            args.token_budget = args.token_budget_each = args.parallel = None
-            args.auto_submit = False
-            args.fast = False
-            args.wait_timeout = 180
-            args.skip_docker_gate = False
-            args.flaky_repeats = 3
-            args.repos = ""
-            args.critic_rounds = 2
-            return cmd_batch(args, cli)
-    answer = ask("\nRepo to start (owner/name or URL), or a contribution id to open: ")
-    if not answer:
-        return 0
-    try:
-        load_contribution(answer)
-    except FileNotFoundError:
-        try:
-            normalize_repo(answer)
-        except ValueError as exc:
-            _print(str(exc))
-            return 1
-        args.repo = answer
-        return cmd_new(args, cli)
-    args.id = answer
-    return cmd_status(args, cli)
+    """No command: start today's batch in auto mode after two questions."""
+    if list_contributions():
+        cmd_list(args, cli)
+        _print()
+    batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto"])
+    batch.count = ask_submission_count()
+    if not batch.count:
+        _print("✗ No submission count (pass `batch --count N` when there is no terminal).")
+        return 1
+    # Submitting accepts and pays at once, so it stays a choice made up front.
+    batch.auto_submit = confirm(
+        "Submit each one automatically once Shipd allows it? (irreversible; "
+        "No asks before each submit)"
+    )
+    return cmd_batch(batch, cli)
 
 
 # --- argument parsing ---------------------------------------------------------

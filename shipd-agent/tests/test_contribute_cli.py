@@ -83,6 +83,37 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--count", out)
 
+    def test_no_command_starts_an_auto_batch(self) -> None:
+        answers = iter(["2", "n"])
+        with patch("contribute.cli.ask", side_effect=lambda q: next(answers)), \
+                patch("contribute.cli.cmd_batch", return_value=0) as batch:
+            code, _ = self.run_cli()
+        self.assertEqual(code, 0)
+        args = batch.call_args.args[0]
+        self.assertEqual(args.count, 2)
+        self.assertTrue(args.auto)
+        self.assertFalse(args.auto_submit)
+        self.assertEqual(args.repos, "")
+        self.assertEqual(args.critic_rounds, 2)
+
+    def test_no_command_without_terminal_fails_cleanly(self) -> None:
+        with patch("contribute.cli.ask", return_value=""), \
+                patch("contribute.cli.cmd_batch") as batch:
+            code, out = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("--count", out)
+        batch.assert_not_called()
+
+    def test_batch_needing_content_stops_without_llm(self) -> None:
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value="no API key"), \
+                patch("contribute.cli.discovered_repos") as discover:
+            code, out = self.run_cli("batch", "--count", "1", "--auto")
+        self.assertEqual(code, 1)
+        self.assertIn("need the LLM", out)
+        discover.assert_not_called()
+
     def test_missing_contribution_is_an_error_not_a_crash(self) -> None:
         code, out = self.run_cli("status", "nope")
         self.assertEqual(code, 1)
