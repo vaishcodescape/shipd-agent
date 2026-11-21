@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -85,33 +86,42 @@ def _missing_cred_helpers(config: dict, path: str) -> list[str]:
     ]
 
 
+_DOCKER_CONFIG_LOCK = threading.Lock()
+
+
 def _sanitized_docker_config(source: Path, missing: list[str]) -> Path:
     """A DOCKER_CONFIG copy that drops credential helpers that cannot run.
 
     Everything else (contexts, cli-plugins, buildx) is symlinked so the
     current context and plugins still apply; only config.json is rewritten.
     """
-    target = Path.home() / ".cache" / "shipd-agent" / "docker-config"
-    target.mkdir(parents=True, exist_ok=True)
-    for entry in source.iterdir():
-        link = target / entry.name
-        if entry.name == "config.json" or link.is_symlink() or link.exists():
-            continue
-        link.symlink_to(entry)
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    config.pop("credsStore", None)
-    config["credHelpers"] = {
-        registry: helper
-        for registry, helper in (config.get("credHelpers") or {}).items()
-        if f"docker-credential-{helper}" not in missing
-    }
-    (target / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    return target
+    # Parallel contributions build at the same time and share this directory.
+    with _DOCKER_CONFIG_LOCK:
+        target = Path.home() / ".cache" / "shipd-agent" / "docker-config"
+        target.mkdir(parents=True, exist_ok=True)
+        for entry in source.iterdir():
+            link = target / entry.name
+            if entry.name == "config.json" or link.is_symlink() or link.exists():
+                continue
+            link.symlink_to(entry)
+        config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+        config.pop("credsStore", None)
+        config["credHelpers"] = {
+            registry: helper
+            for registry, helper in (config.get("credHelpers") or {}).items()
+            if f"docker-credential-{helper}" not in missing
+        }
+        (target / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        return target
 
 
 def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `docker …` that can always resolve credential helpers."""
     env = dict(os.environ if base is None else base)
+    # Content-addressed layers. Without BuildKit, COPY is keyed by file
+    # metadata, so a later `git checkout` rebuilds the dependency compile.
+    env.setdefault("DOCKER_BUILDKIT", "1")
+    env.setdefault("BUILDKIT_PROGRESS", "plain")
     parts = env.get("PATH", "").split(os.pathsep)
     extra = [str(d) for d in DOCKER_HELPER_DIRS if d.is_dir() and str(d) not in parts]
     env["PATH"] = os.pathsep.join([p for p in parts if p] + extra)

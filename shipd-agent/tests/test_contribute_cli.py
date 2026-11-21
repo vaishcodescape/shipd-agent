@@ -130,6 +130,34 @@ class OfflineCommandTests(unittest.TestCase):
         gate = pipeline.call_args.args[2]
         self.assertEqual(gate.budget, 389.0)
 
+    def test_batch_runs_one_agent_per_contribution(self) -> None:
+        from contribute.create import CreateResult
+
+        for i in range(2):
+            Contribution(id=f"acme-widgets-{i}", repo=f"acme/w{i}", stage="created").save()
+        seen: list[str] = []
+
+        def creator(c, **kwargs):
+            seen.append(c.id)
+            done = type("Run", (), {})()
+            done.run = lambda: CreateResult(True, "content ready")
+            return done
+
+        outcome = type("Outcome", (), {"ok": True, "message": "submitted", "options": []})()
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.make_creator", side_effect=creator), \
+                patch("contribute.cli.Pipeline") as pipeline:
+            pipeline.return_value.run.return_value = outcome
+            code, out = self.run_cli("batch", "--count", "2", "--auto", "--auto-submit")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(seen), ["acme-widgets-0", "acme-widgets-1"])
+        self.assertEqual(pipeline.call_count, 2)
+        repos = {call.args[0].repo for call in pipeline.call_args_list}
+        self.assertEqual(repos, {"acme/w0", "acme/w1"})
+
     def test_batch_skips_a_repo_that_fails_to_clone(self) -> None:
         clone_error = subprocess.CalledProcessError(128, ["git", "clone", "x"])
         with patch("contribute.cli.ShipdCli.available", return_value=True), \

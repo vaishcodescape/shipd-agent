@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,6 +51,15 @@ TEST_COMMAND_RE = re.compile(
 # Compiling a test tool from source adds many minutes to every uncached build
 # under amd64 emulation; the release binaries install in seconds.
 SOURCE_TOOL_INSTALL_RE = re.compile(r"\bcargo\s+(?:\+\S+\s+)?install\b.*\bcargo-nextest\b")
+COPY_ALL_RE = re.compile(r"^COPY\s+\.\s+\.\s*$", re.I)
+SLOW_INSTALL_RE = re.compile(r"\b(apt-get|apk\s+add|dnf\s+install|yum\s+install)\b", re.I)
+SLOW_COMPILE_RE = re.compile(
+    r"\bgo\s+build\s+\./\.\.\.|\bcargo\s+build\s+--(?:workspace|all)\b|\bcargo\s+build\s+--tests\b(?!.*\s-p\s)",
+    re.I,
+)
+# A clone's .git is often larger than the source and changes between builds,
+# so leaving it in the context makes `COPY . .` miss the cache and recompile.
+_GIT_DOCKERIGNORE = ".git\n**/.git\n"
 PATCH_IN_BUILD_RE = re.compile(r"(test|solution)\.patch|git\s+apply|\bpatch\s+-p", re.I)
 FAIL_FAST_RE = re.compile(
     r"(?<![\w-])(-x|--exitfirst|--bail|-failfast|--fail-fast|--maxfail(?:=|\s+)1)(?![\w-])"
@@ -192,15 +202,33 @@ def dockerfile_gate(c: Contribution) -> GateResult:
         gate.add("BLOCKER", "WORKDIR must be /app", f"WORKDIR {parse_dockerfile_workdir(text, default='(none)')}")
     if not instructions or not re.fullmatch(r'CMD\s*\[\s*"/bin/bash"\s*\]', instructions[-1]):
         gate.add("BLOCKER", 'Must end with CMD ["/bin/bash"]', instructions[-1] if instructions else "")
+    copied_all = False
     for line in instructions:
         if line.upper().startswith("RUN") and TEST_COMMAND_RE.search(line):
             gate.add("BLOCKER", "Tests run during the build", line, "Remove test commands from RUN steps.")
         if line.upper().startswith("RUN") and SOURCE_TOOL_INSTALL_RE.search(line):
             gate.add("MINOR", "cargo-nextest is compiled from source (slow build)", line,
                      "curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-/root/.cargo}/bin")
+        if line.upper().startswith("RUN") and SLOW_COMPILE_RE.search(line):
+            gate.add(
+                "MINOR",
+                "The image compiles the whole repo",
+                line,
+                "Download dependencies, then compile only the package under test. "
+                "A workspace-wide build under amd64 emulation takes far longer than the tests.",
+            )
+        if copied_all and line.upper().startswith("RUN") and SLOW_INSTALL_RE.search(line):
+            gate.add(
+                "MINOR",
+                "System packages are installed after COPY . .",
+                line,
+                "Install packages before COPY . . so a source change does not reinstall them.",
+            )
         if PATCH_IN_BUILD_RE.search(line):
             gate.add("BLOCKER", "Build references the patches", line,
                      "The image must build without test.patch or solution.patch; Shipd applies them later.")
+        if COPY_ALL_RE.match(line):
+            copied_all = True
     # The required base image is itself named olympus-base-*; only the rest of
     # the Dockerfile can leak the quest.
     if QUEST_WORD_RE.search(BASE_IMAGE_RE.sub("", text)):
@@ -326,13 +354,43 @@ def dockerfile_digest(c: Contribution) -> str:
     return hashlib.sha256(c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
 
 
+@contextmanager
+def _hide_git_from_build_context(repo: Path):
+    """Drop `.git` from the build context for the duration of one `docker build`.
+
+    The client uploads the context before the first instruction. Including the
+    git database makes that upload large, and because `.git` changes between
+    builds, `COPY . .` misses the layer cache and the dependency compile runs
+    again. An ignore file the repo already has is restored afterwards.
+    """
+    if not repo.is_dir():
+        yield
+        return
+    path = repo / ".dockerignore"
+    original = path.read_text(encoding="utf-8") if path.is_file() else None
+    if original is not None and re.search(r"(?m)^\s*\.git\s*$", original):
+        yield
+        return
+    body = original or ""
+    if body and not body.endswith("\n"):
+        body += "\n"
+    path.write_text(body + _GIT_DOCKERIGNORE, encoding="utf-8")
+    try:
+        yield
+    finally:
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(original, encoding="utf-8")
+
+
 def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[int, str]:
     argv = [
         "docker", "build", "--platform", PLATFORM,
         "--label", f"{DOCKERFILE_LABEL}={dockerfile_digest(c)}",
         "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()), str(c.repo_dir),
     ]
-    with BUILD_SLOTS:
+    with BUILD_SLOTS, _hide_git_from_build_context(c.repo_dir):
         return run_cmd(argv, cwd=c.repo_dir, timeout=timeout)
 
 
@@ -368,7 +426,12 @@ class PatchedImageRunner:
         self.had_image = False
 
     def build(self) -> tuple[int, str]:
-        self.had_image = built_dockerfile(self.run_cmd, self.tag) is not None
+        digest = built_dockerfile(self.run_cmd, self.tag)
+        self.had_image = digest is not None
+        # The workspace already built this exact Dockerfile. Building again
+        # re-uploads the context and, on a cache miss, recompiles dependencies.
+        if digest == dockerfile_digest(self.c):
+            return 0, "reused the existing image for this Dockerfile"
         return docker_build(self.run_cmd, self.c, self.tag, timeout=self.build_timeout)
 
     def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:

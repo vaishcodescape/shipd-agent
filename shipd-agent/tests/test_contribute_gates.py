@@ -14,6 +14,7 @@ from unittest.mock import patch
 from contribute.gates import (
     BUILD_SLOTS,
     PatchedImageRunner,
+    docker_build,
     dockerfile_digest,
     image_tag,
     description_gate,
@@ -132,6 +133,18 @@ class StaticGateTests(GateFixture):
         for needle in ("Olympus base image", "WORKDIR must be /app", 'CMD ["/bin/bash"]',
                        "Tests run during the build", "references the patches"):
             self.assertIn(needle, text)
+
+    def test_slow_build_patterns_are_flagged_but_not_blocking(self) -> None:
+        self.write({
+            "Dockerfile": "FROM public.ecr.aws/d3j8x8q7/olympus-base-go:latest\n"
+            "WORKDIR /app\nCOPY . .\nRUN apt-get update && apt-get install -y curl\n"
+            "RUN go build ./...\nCMD [\"/bin/bash\"]\n",
+        })
+        result = dockerfile_gate(self.c)
+        text = self.findings(result)
+        self.assertIn("System packages are installed after COPY", text)
+        self.assertIn("compiles the whole repo", text)
+        self.assertEqual(result.status, "PASS")
 
     def test_nextest_from_source_is_flagged_but_not_blocking(self) -> None:
         self.write({"Dockerfile": GOOD_DOCKERFILE.replace(
@@ -345,6 +358,46 @@ class ImageReuseTests(GateFixture):
         runner.build()
         runner.cleanup()
         self.assertEqual(len(docker.ran("docker", "rmi")), 1)
+
+    def test_runner_skips_a_build_it_already_has(self) -> None:
+        docker = FakeDocker(label=dockerfile_digest(self.c))
+        code, out = PatchedImageRunner(self.c, run_cmd=docker).build()
+        self.assertEqual(code, 0)
+        self.assertIn("reused", out)
+        self.assertEqual(docker.ran("docker", "build"), [])
+
+    def test_build_image_skips_a_build_it_already_has(self) -> None:
+        docker = FakeDocker(label=dockerfile_digest(self.c))
+        out = Workspace(self.c, run_cmd=docker).build_image()
+        self.assertTrue(out.startswith("docker build exit 0"))
+        self.assertEqual(docker.ran("docker", "build"), [])
+
+    def test_build_context_hides_git_and_restores_ignore(self) -> None:
+        self.c.repo_dir.mkdir(parents=True)
+        ignore = self.c.repo_dir / ".dockerignore"
+        ignore.write_text("*.log\n")
+        seen: dict[str, str] = {}
+
+        def run_cmd(argv, **kw):
+            if argv[:2] == ["docker", "build"]:
+                seen["during"] = ignore.read_text(encoding="utf-8")
+            return 0, ""
+
+        docker_build(run_cmd, self.c, "contrib-dev-test", timeout=30)
+        self.assertIn("\n.git\n", f"\n{seen['during']}")
+        self.assertEqual(ignore.read_text(encoding="utf-8"), "*.log\n")
+
+    def test_created_dockerignore_is_removed(self) -> None:
+        self.c.repo_dir.mkdir(parents=True)
+        ignore = self.c.repo_dir / ".dockerignore"
+
+        def run_cmd(argv, **kw):
+            if argv[:2] == ["docker", "build"]:
+                self.assertIn(".git", ignore.read_text(encoding="utf-8"))
+            return 0, ""
+
+        docker_build(run_cmd, self.c, "contrib-dev-test", timeout=30)
+        self.assertFalse(ignore.exists())
 
     def test_ensure_image_reuses_same_dockerfile(self) -> None:
         docker = FakeDocker(label=dockerfile_digest(self.c))

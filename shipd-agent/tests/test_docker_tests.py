@@ -308,6 +308,8 @@ class DockerEnvTests(unittest.TestCase):
         env = self.env((self.helpers, self.root / "missing"))
         self.assertEqual(env["PATH"], f"/usr/bin{os.pathsep}{self.helpers}")
         self.assertEqual(env["DOCKER_CONFIG"], str(self.config))
+        self.assertEqual(env["DOCKER_BUILDKIT"], "1")
+        self.assertEqual(env["BUILDKIT_PROGRESS"], "plain")
 
     def test_drops_a_helper_that_cannot_run(self) -> None:
         env = self.env((self.helpers,))
