@@ -9,12 +9,12 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,6 +46,26 @@ def _build_slots() -> int:
 # memory (one Rust workspace build can use all of it) and all slow down or get
 # OOM-killed, so builds take turns. SHIPD_DOCKER_BUILDS raises the limit.
 BUILD_SLOTS = threading.BoundedSemaphore(_build_slots())
+# BuildKit cache kept after each build: enough for the last few images' layers,
+# so a Dockerfile edit only rebuilds the lines after it.
+BUILD_CACHE_CAP = os.environ.get("SHIPD_BUILD_CACHE", "").strip() or "8gb"
+BASE_IMAGE = "public.ecr.aws/d3j8x8q7/olympus-base-{base}:latest"
+
+
+def _gate_parallel() -> int:
+    try:
+        return max(1, int(os.environ.get("SHIPD_GATE_PARALLEL", "4")))
+    except ValueError:
+        return 4
+
+
+def prefetch_base_images(run_cmd=None, bases=("python", "typescript")) -> None:
+    """Pull the base images ahead of the first build (they are a few hundred MB)."""
+    from review.docker_tests import _default_run_cmd
+
+    run_cmd = run_cmd or _default_run_cmd
+    for base in bases:
+        run_cmd(["docker", "pull", "--platform", PLATFORM, BASE_IMAGE.format(base=base)], timeout=1800)
 TEST_COMMAND_RE = re.compile(
     r"\b(pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
     r"jest|vitest|mocha|mvn\s+(?:\S+\s+)*test|gradle\w*\s+(?:\S+\s+)*test|ctest|\./test\.sh|tox)\b",
@@ -405,9 +425,9 @@ def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[i
                 shutil.rmtree(tree, ignore_errors=True)
         if code == 0:
             # A rebuild leaves the replaced image's layers in BuildKit's cache:
-            # a few rebuilds of a Rust image filled a 228 GB disk with 16 GB.
-            # Without -a only cache no image uses is dropped.
-            run_cmd(["docker", "builder", "prune", "-f"], timeout=300)
+            # a few rebuilds of a Rust image once filled a 228 GB disk with 16 GB.
+            # Capping it keeps the recent layers warm for the next rebuild.
+            run_cmd(["docker", "builder", "prune", "-f", "--max-used-space", BUILD_CACHE_CAP], timeout=300)
             run_cmd(["docker", "image", "prune", "-f"], timeout=300)
         return code, out
 
@@ -458,7 +478,6 @@ class PatchedImageRunner:
         self.run_timeout = run_timeout
         self.tag = image_tag(c)
         self.had_image = False
-        self.volumes: set[str] = set()
 
     def build(self) -> tuple[int, str]:
         exists, label = inspect_built_image(self.run_cmd, self.tag)
@@ -475,32 +494,20 @@ class PatchedImageRunner:
         return code, out
 
     def run(self, mode: str, *, with_solution: bool, output: Path) -> tuple[int, str]:
+        # Each run is a fresh container from the clean image, as on Shipd, so
+        # runs are independent and the gate starts them in parallel.
         output.parent.mkdir(parents=True, exist_ok=True)
         apply = 'git apply "$1" 2>/dev/null || patch -p1 --forward < "$1"'
         steps = [f'apply_patch() {{ {apply}; }}', f"apply_patch {PATCH_MOUNT}/test.patch"]
-        patches = [self.c.artifact("test.patch")]
         if with_solution:
             steps.append(f"apply_patch {PATCH_MOUNT}/solution.patch")
-            patches.append(self.c.artifact("solution.patch"))
-        # Build output is cached per exact source tree: one volume for the tree
-        # without the solution and one with it, named by the patches' content,
-        # so a cache never holds a build of other sources. git apply stamps the
-        # files it writes with the current time, which would make cargo rebuild
-        # every run; pinning them to a fixed old time lets the second and later
-        # runs of the same tree reuse the first one's build.
-        touched = sorted({p for patch in patches for p in patched_paths(patch)})
-        if touched:
-            steps.append("touch -c -d @946684800 -- " + " ".join(shlex.quote(p) for p in touched))
         steps.append(f"./test.sh --output_path {output} {mode}")
-        script = "cd /app && " + " && ".join(steps[:-1]) + f" && {steps[-1]}"
-        volume = self.target_volume(patches)
-        self.volumes.add(volume)
+        script = "cd /app && " + " && ".join(steps)
         name = f"{self.tag}-gate-{uuid.uuid4().hex[:8]}"
         argv = [
             "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--network", "none",
             "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
             "-v", f"{output.parent}:{output.parent}",
-            "-v", f"{volume}:/app/target",
             self.tag, "/bin/bash", "-c", script,
         ]
         code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
@@ -509,21 +516,9 @@ class PatchedImageRunner:
             self.run_cmd(["docker", "rm", "-f", name], timeout=60)
         return code, out
 
-    def target_volume(self, patches: list[Path]) -> str:
-        digest = hashlib.sha256(b"".join(_read(p).encode() for p in patches)).hexdigest()[:12]
-        return f"{self.tag}-gate-{len(patches)}-{digest}"
-
     def cleanup(self) -> None:
-        if self.volumes:
-            self.run_cmd(["docker", "volume", "rm", "-f", *sorted(self.volumes)], timeout=120)
-            self.volumes.clear()
         if not self.had_image:
             self.run_cmd(["docker", "rmi", "-f", self.tag], timeout=120)
-
-
-def patched_paths(patch: Path) -> list[str]:
-    """Files a git diff writes (new or changed; not deleted ones)."""
-    return re.findall(r"^\+\+\+ b/(.+?)\s*$", _read(patch), flags=re.M)
 
 
 def mechanical_gate(
@@ -532,11 +527,15 @@ def mechanical_gate(
     runner: PatchedImageRunner | None = None,
     repeats: int = 3,
     work_dir: Path | None = None,
+    parallel: int | None = None,
 ) -> GateResult:
     """Verify Tests + Verify Solution + Verify Flakiness, locally.
 
     Without the solution base passes and new fails; with it both pass. Each of
     those runs is repeated ``repeats`` times and every test must keep its result.
+    The runs are independent containers, so up to ``parallel`` run at once
+    (SHIPD_GATE_PARALLEL, default 4); running side by side also shakes out
+    timing-dependent tests.
     """
     gate = GateResult("tests in Docker")
     if runner is None:
@@ -563,12 +562,22 @@ def mechanical_gate(
             gate.add("BLOCKER", "Docker image does not build from the clean repo", out[-2000:],
                      "Install every dependency at build time; the build must not need the patches.")
             return gate
+        attempts = range(max(1, repeats))
+
+        def xml_path(mode: str, with_solution: bool, attempt: int) -> Path:
+            return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
+
+        jobs = [(mode, with_solution, attempt) for mode, with_solution, _, _ in expectations for attempt in attempts]
+        with ThreadPoolExecutor(max_workers=parallel or _gate_parallel()) as pool:
+            finished = dict(zip(jobs, pool.map(
+                lambda job: runner.run(job[0], with_solution=job[1], output=xml_path(*job)), jobs
+            )))
         for mode, with_solution, should_pass, rule in expectations:
             label = f"{mode} {'with' if with_solution else 'without'} solution"
             seen: list[tuple[int, dict[str, str] | None]] = []
-            for attempt in range(max(1, repeats)):
-                xml = work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
-                code, out = runner.run(mode, with_solution=with_solution, output=xml)
+            for attempt in attempts:
+                xml = xml_path(mode, with_solution, attempt)
+                code, out = finished[(mode, with_solution, attempt)]
                 gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
                 outcomes = junit_outcomes(xml) if junit else {}
                 seen.append((code, outcomes))

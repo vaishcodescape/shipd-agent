@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from contribute.gates import GateResult
 from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
-from contribute.shipd_cli import ShipdCliError
+from contribute.shipd_cli import CONTENT_FIELDS, ShipdCliError
 from contribute.state import ARTIFACT_FILES, Contribution, load_contribution
 
 CHALLENGE = "a" * 32
@@ -34,17 +34,38 @@ class FakeShipd:
         self.submitted = False
         self.status = "draft"
         self.feedback = ""
+        self.saved: dict = {"task": {}, "files": {}}
+        # Content files the next create/push drops (a field that does not land).
+        self.drop_once: set[str] = set()
 
     def available(self) -> bool:
         return True
 
     # content
+    def _save(self, content_dir):
+        try:
+            task = json.loads((content_dir / "task.json").read_text())
+        except ValueError:
+            task = {}
+        files = {
+            field: (content_dir / name).read_text()
+            for field, name in CONTENT_FIELDS.items()
+            if (content_dir / name).is_file() and name not in self.drop_once
+        }
+        self.drop_once = set()
+        self.saved = {"task": {k: v for k, v in task.items() if v}, "files": files}
+
     def create(self, content_dir):
         self.calls.append(("create",))
+        self._save(content_dir)
         return {"challengeId": CHALLENGE}
 
     def push(self, challenge_id, content_dir):
         self.calls.append(("push",))
+        self._save(content_dir)
+
+    def content(self, challenge_id):
+        return self.saved
 
     # reads
     def checks_view(self, challenge_id):
@@ -165,20 +186,45 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(outcome.ok, outcome.message)
         self.assertTrue(shipd.submitted)
         launches = [call[1] for call in shipd.calls if call[0] == "runs_start"]
-        self.assertEqual(len(launches), 12)
+        self.assertEqual(len(launches), 8)
         self.assertTrue(all(sum(mix.values()) == 1 for mix in launches))
-        self.assertEqual(launches[0], {"Nova": 1})
-        self.assertEqual(launches[1], {"Orion": 1})
-        # 4 scope + 0.5 image + 24 quality + 136 rollouts + 30 Trial QA
-        self.assertEqual(self.c.tokens_spent(), 194.5)
+        self.assertEqual(launches[0], {"Orion": 1})
+        self.assertEqual(launches[-1], {"Vega": 1})
+        # 4 scope + 0.5 image + 24 quality + 104 rollouts + 30 Trial QA
+        self.assertEqual(self.c.tokens_spent(), 162.5)
         self.assertEqual(load_contribution(self.c.id).stage, "submitted")
         self.assertEqual(self.asked, [])  # auto: nothing asked
 
-    def test_fast_mode_launches_groups(self) -> None:
+    def test_without_token_saver_every_run_starts_at_once(self) -> None:
         shipd = FakeShipd(run_script=GOOD_SCRIPT)
-        self.make(shipd, auto_submit=True, saver=False).run()
+        outcome = self.make(shipd, auto_submit=True, saver=False).run()
+        self.assertTrue(outcome.ok, outcome.message)
         launches = [call[1] for call in shipd.calls if call[0] == "runs_start"]
-        self.assertEqual(launches, [{"Nova": 1}, {"Orion": 4}, {"Nova": 3}, {"Vega": 4}])
+        self.assertEqual(launches, [{"Orion": 4, "Vega": 4}])
+        self.assertEqual(self.c.tokens_spent(), 162.5)
+
+    def test_image_builds_alongside_prechecks(self) -> None:
+        shipd = FakeShipd(run_script=GOOD_SCRIPT)
+        self.make(shipd, auto_submit=True).run()
+        names = shipd.names()
+        self.assertEqual(names[:4], ["create", "prechecks", "image_build", "scope_gate"])
+        self.assertEqual(names.count("image_build"), 1)
+
+    def test_every_field_is_saved_on_the_draft(self) -> None:
+        shipd = FakeShipd()
+        shipd.drop_once = {"approach.md"}
+        self.make(shipd, budget=4.5).run()
+        self.assertEqual(shipd.names()[:2], ["create", "push"])  # re-pushed once
+        self.assertIn("solutionApproach", shipd.saved["files"])
+
+    def test_field_that_never_saves_stops(self) -> None:
+        class Lossy(FakeShipd):
+            def content(self, challenge_id):
+                return {"task": self.saved["task"], "files": {}}
+
+        outcome = self.make(Lossy()).run()
+        self.assertIn("did not save", outcome.message)
+        self.assertIn("approach.md", outcome.message)
 
     def test_auto_still_asks_before_submit(self) -> None:
         shipd = FakeShipd(run_script=GOOD_SCRIPT)
@@ -194,14 +240,6 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("not approved", outcome.message)
         self.assertNotIn("run_all", shipd.names())
         self.assertEqual(self.c.tokens_spent(), 4.5)
-
-    def test_first_nova_pass_stops_after_eight_tokens_of_runs(self) -> None:
-        shipd = FakeShipd(run_script={"Nova": [True]})
-        outcome = self.make(shipd).run()
-        self.assertIn("Nova", outcome.message)
-        launches = [call for call in shipd.calls if call[0] == "runs_start"]
-        self.assertEqual(len(launches), 1)
-        self.assertEqual(self.c.tokens_spent(), 4 + 0.5 + 24 + 8)
 
     def test_second_orion_pass_stops_early(self) -> None:
         shipd = FakeShipd(run_script={"Orion": [True, True]})
@@ -278,8 +316,9 @@ class PipelineTests(unittest.TestCase):
         outcome = Pipeline(self.c, shipd, gate, gates=lambda c: [], confirm=lambda q: True,
                            log=self.logs.append).run()
         self.assertIn("GitHub account", outcome.message)
-        self.assertEqual(shared.spent, 0)
-        self.assertEqual(self.c.tokens_spent(), 0)
+        # Only the image build that started next to the prechecks is spent.
+        self.assertEqual(shared.spent, 0.5)
+        self.assertEqual(self.c.tokens_spent(), 0.5)
 
     def test_failed_local_gate_stops_before_shipd(self) -> None:
         failing = GateResult("Dockerfile")
@@ -296,12 +335,12 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("nothing was pushed", again.message)
 
     def test_edit_after_rollouts_is_not_pushed_in_auto(self) -> None:
-        shipd = FakeShipd(run_script={"Nova": [False]})
-        self.make(shipd, budget=4 + 0.5 + 24 + 8).run()  # stops after the first Nova run
+        shipd = FakeShipd(run_script={"Orion": [False]})
+        self.make(shipd, budget=4 + 0.5 + 24 + 16).run()  # stops after the first Orion run
         self.assertEqual(len(shipd.runs), 1)
         self.c.artifact("description.md").write_text("tweaked\n", encoding="utf-8")
         outcome = self.make(shipd).run()
-        self.assertIn("would stale 8 tokens", outcome.message)
+        self.assertIn("would stale 16 tokens", outcome.message)
         self.assertNotIn("push", shipd.names())
 
     def test_edit_waits_for_runs_in_flight(self) -> None:
@@ -334,7 +373,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("misgraded", outcome.message)
         self.assertIn("unfair_fail", " ".join(outcome.options))
         self.assertNotIn("trial_qa", shipd.names())
-        self.assertEqual(len(reviews[0]), 12)
+        self.assertEqual(len(reviews[0]), 8)
         self.make(shipd, run_reviewer=reviewer).run()
         self.assertEqual(len(reviews), 1)  # same runs: not reviewed (or paid for) twice
 
@@ -350,11 +389,11 @@ class PipelineTests(unittest.TestCase):
     def test_stale_runs_do_not_count(self) -> None:
         shipd = FakeShipd()
         for i in range(4):
-            shipd.runs.append({"id": f"old{i}", "codename": "Nova", "status": "completed",
+            shipd.runs.append({"id": f"old{i}", "codename": "Orion", "status": "completed",
                                "verdict": "fail", "stale": True})
-        self.make(shipd, budget=4 + 0.5 + 24 + 8).run()
+        self.make(shipd, budget=4 + 0.5 + 24 + 16).run()
         launches = [c[1] for c in shipd.calls if c[0] == "runs_start"]
-        self.assertEqual(launches, [{"Nova": 1}])  # starts over: stale runs ignored
+        self.assertEqual(launches, [{"Orion": 1}])  # starts over: stale runs ignored
 
     # --- after submit: accepted, pending, returned ------------------------------
 

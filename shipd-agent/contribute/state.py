@@ -33,15 +33,29 @@ STAGES: tuple[str, ...] = (
 )
 
 # Files a finished submission needs, kept in artifacts/ with the Shipd CLI's
-# content-file names so `shipd problems push -d artifacts/` uploads them as-is
-# (optional fields: approach.md, environment.md, hint.md, hint-justification.md).
+# content-file names so one `shipd problems create|push -d artifacts/` fills
+# every field of the editor (optional: hint.md, hint-justification.md).
 ARTIFACT_FILES: tuple[str, ...] = (
     "task.json",
     "description.md",
     "Dockerfile",
     "test.patch",
     "solution.patch",
+    "approach.md",
+    "environment.md",
 )
+
+# task.json fields the editor needs besides what the agents write. The page's
+# exact Category/Difficulty labels are not published; override them in .env.
+DEFAULT_CATEGORY = "Feature"
+DEFAULT_DIFFICULTY = "Hard"
+
+
+def task_defaults() -> dict[str, str]:
+    return {
+        "category": os.getenv("CONTRIB_CATEGORY", "").strip() or DEFAULT_CATEGORY,
+        "difficulty": os.getenv("CONTRIB_DIFFICULTY", "").strip() or DEFAULT_DIFFICULTY,
+    }
 
 
 def _now() -> str:

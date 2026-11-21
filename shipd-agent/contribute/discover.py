@@ -437,4 +437,9 @@ def cached_repo_ranking(*, now: datetime | None = None) -> list[str] | None:
     at = datetime.fromisoformat(payload["at"])
     if (now or datetime.now(timezone.utc)) - at > CACHE_MAX_AGE:
         return None
-    return [c["repo"] for c in payload["candidates"] if not c.get("rejected")]
+    # A ranking from before the language list changed can hold Rust or Go repos.
+    return [
+        c["repo"]
+        for c in payload["candidates"]
+        if not c.get("rejected") and c.get("language") in ALLOWED_LANGUAGES
+    ]

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -29,13 +30,15 @@ from contribute.agents import (
     TaskDescription,
     TaskIdea,
     REVISION_SYSTEM,
+    SUBMISSION_DOCS_SYSTEM,
+    SubmissionDocs,
     step_budget,
 )
 from contribute.cleanup import ensure_clone
 from contribute.discover import fetch_opportunities
 from contribute.gates import GateResult, format_gates, gates_passed, run_local_gates
 from contribute.scout import ALLOWED_LANGUAGES
-from contribute.state import Contribution
+from contribute.state import Contribution, task_defaults
 from contribute.workspace import Workspace, github_search, is_test_path
 
 PATCH_EXCERPT_CHARS = 40_000
@@ -44,6 +47,23 @@ DEFAULT_CRITIC_ROUNDS = 2
 # Nova solves on its first run wastes every token spent before it.
 DEFAULT_MIN_DIFFICULTY = 4
 SEED_COUNT = 8
+# Wall-clock budget for writing one submission (idea → patches → self-check),
+# split across the agent phases. CONTRIB_CREATE_MINUTES overrides it.
+DEFAULT_CREATE_MINUTES = 30
+PHASE_TIME_SHARES = {
+    "ideation": 0.12,
+    "environment": 0.15,
+    "solution": 0.30,
+    "tests": 0.20,
+    "fix": 0.12,
+}
+# An agent always gets this long, even once the budget is spent.
+MIN_PHASE_SECONDS = 120
+
+
+def create_minutes() -> float:
+    raw = os.getenv("CONTRIB_CREATE_MINUTES", "").strip()
+    return float(raw) if raw else DEFAULT_CREATE_MINUTES
 
 
 def min_difficulty() -> int:
@@ -166,6 +186,21 @@ class Creator:
         self.notes: dict = (
             json.loads(self.notes_path.read_text(encoding="utf-8")) if self.notes_path.is_file() else {}
         )
+        # time.monotonic() when this run's time budget ends (set by run/revise).
+        self.deadline: float | None = None
+
+    # --- time budget ------------------------------------------------------------
+
+    def _start_clock(self) -> None:
+        if self.deadline is None:
+            self.deadline = time.monotonic() + create_minutes() * 60
+
+    def time_left(self) -> float:
+        return float("inf") if self.deadline is None else self.deadline - time.monotonic()
+
+    def phase_seconds(self, phase: str) -> float:
+        share = PHASE_TIME_SHARES[phase] * create_minutes() * 60
+        return max(MIN_PHASE_SECONDS, min(share, self.time_left()))
 
     # --- persistence ----------------------------------------------------------
 
@@ -208,6 +243,7 @@ class Creator:
             "directory root.\n\nSeed feature requests (open, no PR references them, "
             f"not declined):\n{format_seeds(seeds)}",
             max_steps=step_budget("ideation"),
+            max_seconds=self.phase_seconds("ideation"),
         )
         ideas = self.llm.structured(
             IdeaList,
@@ -237,6 +273,7 @@ class Creator:
             f"Task: {self.idea.ask}\nSubsystems: {', '.join(self.idea.subsystems)}\n"
             f"Base image: olympus-base-{base}.",
             max_steps=step_budget("environment"),
+            max_seconds=self.phase_seconds("environment"),
         )
         return notes
 
@@ -264,6 +301,7 @@ class Creator:
                 f"Task prompt:\n{self.description()}\n\nSubsystems: {', '.join(self.idea.subsystems)}\n\n"
                 f"Environment notes:\n{self.notes.get('environment', '')}",
                 max_steps=step_budget("solution"),
+                max_seconds=self.phase_seconds("solution"),
             )
         finally:
             self.ws.write_policy = None
@@ -286,6 +324,7 @@ class Creator:
                 f"Solution files (off limits): {', '.join(solution_files)}\n"
                 f"Observable behaviour notes from the implementer:\n{self.notes.get('solution', '')}",
                 max_steps=step_budget("tests"),
+                max_seconds=self.phase_seconds("tests"),
             )
         finally:
             self.ws.write_policy = None
@@ -304,6 +343,21 @@ class Creator:
         self.notes.update(test_files=test_files, solution_files=solution_files, packaged=True)
         self.save_notes()
         self.ws.reset_clean()
+
+    def write_submission_docs(self) -> None:
+        """approach.md and environment.md, the editor's two reviewer fields."""
+        dockerfile = self.c.artifact("Dockerfile")
+        docs: SubmissionDocs = self.llm.structured(
+            SubmissionDocs,
+            SUBMISSION_DOCS_SYSTEM,
+            f"Task prompt:\n{self.description()}\n\n"
+            f"Implementer's notes:\n{self.notes.get('solution', '')}\n\n"
+            f"Environment notes:\n{self.notes.get('environment', '')}\n\n"
+            f"Dockerfile:\n{dockerfile.read_text(encoding='utf-8') if dockerfile.is_file() else ''}\n\n"
+            f"solution.patch:\n{_excerpt(self.c.artifact('solution.patch').read_text(encoding='utf-8'), 20_000)}",
+        )
+        self.c.artifact("approach.md").write_text(docs.approach.strip() + "\n", encoding="utf-8")
+        self.c.artifact("environment.md").write_text(docs.environment.strip() + "\n", encoding="utf-8")
 
     def critique(self, gate_results: list[GateResult]) -> Critique:
         user = (
@@ -329,6 +383,7 @@ class Creator:
             + "\n- ".join(issues)
             + "\n\nRun ./test.sh base and new in the container when done; both must pass.",
             max_steps=step_budget("fix"),
+            max_seconds=self.phase_seconds("fix"),
         )
         self.package()
 
@@ -336,7 +391,13 @@ class Creator:
 
     def run(self) -> CreateResult:
         c = self.c
+        self._start_clock()
         ensure_clone(c, log=self.log)
+        # Category and difficulty are editor fields no agent writes.
+        task = self.task()
+        missing = {k: v for k, v in task_defaults().items() if not task.get(k)}
+        if missing:
+            self.update_task(**missing)
         if "idea" not in self.notes:
             self.progress("idea")
             self.log("Scouting the repo for task ideas…")
@@ -421,6 +482,9 @@ class Creator:
             if gates_passed(results) and not critique.blocking:
                 from contribute.pipeline import artifacts_hash
 
+                self.log("Writing the solution approach and environment notes…")
+                self.write_submission_docs()
+
                 # Same shape the pipeline checks, so it skips re-running gates.
                 c.gates = {
                     "content": artifacts_hash(c),
@@ -432,6 +496,9 @@ class Creator:
                 self.ws.remove_image()
                 return CreateResult(True, f"Content ready: {critique.summary}")
             if round_no == self.critic_rounds:
+                break
+            if round_no >= 1 and self.time_left() <= 0:
+                self.log("Time budget used up; no further fix rounds.")
                 break
             if prompt_issues:
                 self.log("Rewriting the task prompt from the critic's findings…")
@@ -449,6 +516,7 @@ class Creator:
     def revise(self, feedback: str) -> CreateResult:
         """Rework the content after a revert / change request, then self-check."""
         self.progress("self_check")
+        self._start_clock()
         # The clone and image were removed after submit; the patches hold the work.
         ensure_clone(self.c, log=self.log)
         build = self.ws.ensure_image()

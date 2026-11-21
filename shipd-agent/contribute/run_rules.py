@@ -1,9 +1,10 @@
-# Olympus rollout criteria and token costs, plus the one-run-at-a-time rollout
-# planner that stops as soon as an outcome is decided.
+# Olympus rollout criteria and token costs, plus the rollout planner that
+# stops as soon as an outcome is decided.
 #
-# Source of truth is Shipd's own readiness criteria (`shipd problems view`,
-# ids in parentheses below), checked 2026-11-21. Shipd changes these often —
-# edit the constants when a new update lands; Shipd's live verdicts always win.
+# Source of truth is Shipd's own readiness criteria (`shipd problems view
+# --json`, ids in parentheses below), checked 2026-11-21. Shipd changes these
+# often — edit the constants when a new update lands; Shipd's live verdicts
+# always win.
 
 from __future__ import annotations
 
@@ -30,22 +31,27 @@ class AgentRule:
         return math.floor(self.max_pass_rate * max(runs, self.min_runs) + 1e-9)
 
 
-# agentNovaPassRate: Nova solves it in at most 25% of runs.
-NOVA = AgentRule(name="Nova", min_runs=4, max_pass_rate=0.25, min_passes=0, cost=8)
-# agentPassStructure: Orion solves it in at least one run and at most 25%.
-# agentPassSequenceLength: Orion's solving runs average ≥ 256K sequence length.
+# Nova no longer counts towards readiness (no agentNovaPassRate criterion), so
+# no Nova runs are launched; the rule only lets finished Nova runs be read.
+NOVA = AgentRule(name="Nova", min_runs=0, max_pass_rate=1.0, min_passes=0, cost=8)
+# agentCodenameCoverage: at least 4 completed runs on each of Orion and Vega.
+# agentOrionPassRate: Orion solves it in at most 25% of runs.
+# agentPassSequenceLength: every Orion solve is ≥ 256K tokens of sequence
+# length; with no Orion solve, the shortest Orion run must be.
 ORION = AgentRule(
     name="Orion",
     min_runs=4,
     max_pass_rate=0.25,
-    min_passes=1,
+    min_passes=0,
     cost=16,
     min_pass_avg_sequence_tokens=256_000,
 )
-# agentVegaPassRate: Vega solves it in at most 25% of runs.
-VEGA = AgentRule(name="Vega", min_runs=4, max_pass_rate=0.25, min_passes=0, cost=10)
+# Vega has no pass-rate cap; it only has to run 4 times.
+VEGA = AgentRule(name="Vega", min_runs=4, max_pass_rate=1.0, min_passes=0, cost=10)
 
 AGENT_RULES: tuple[AgentRule, ...] = (NOVA, ORION, VEGA)
+# agentSolvable: Orion or Vega solves it in at least one run.
+SOLVERS: tuple[str, ...] = (ORION.name, VEGA.name)
 
 # agentNoCheating: cheat rate across all agents must be BELOW this.
 MAX_CHEAT_RATE = 0.20
@@ -65,21 +71,15 @@ CHECK_STAGES: tuple[tuple[str, float | None], ...] = (
 )
 TRIAL_QA_COST = 30
 TRIAL_QA_COST_PER_EXTRA_RUN = 5
-# Trial QA needs this many working runs (checks view: trialQa.minWorkingRuns).
-TRIAL_QA_MIN_WORKING_RUNS = 12
+# checks view: trialQa.includedRuns / trialQa.minWorkingRuns.
+TRIAL_QA_INCLUDED_RUNS = 12
+TRIAL_QA_MIN_WORKING_RUNS = 8
 
-# Run one Nova first (Shipd's "Quick Check" preset): it is the cheapest and
-# weakest agent, so a pass on its first run is the clearest "too easy" signal.
-# The rules still allow 1 Nova pass in 4, so this is a token-saving policy.
-STOP_ON_FIRST_NOVA_PASS = True
-
-# Order rollouts are launched in: (agent, how many runs in this step).
-# Nova ×1 probes for "too easy"; Orion next because without its required pass
-# nothing else matters; then the rest of Nova; Vega last.
+# Order rollouts are launched in when they go one at a time (token saver):
+# Orion first, because a second Orion solve or a short one ends the attempt.
+# Without the token saver every owed run starts at once in one `runs start`.
 ROLLOUT_ORDER: tuple[tuple[str, int], ...] = (
-    ("Nova", 1),
     ("Orion", ORION.min_runs),
-    ("Nova", NOVA.min_runs - 1),
     ("Vega", VEGA.min_runs),
 )
 
@@ -139,6 +139,9 @@ class AgentTally:
     pass_sequences: list[int] = field(default_factory=list)
     # Passes whose sequence length was not reported.
     unknown_sequence_passes: int = 0
+    # Sequence lengths of every run that reported one, and how many did not.
+    run_sequences: list[int] = field(default_factory=list)
+    unknown_sequence_runs: int = 0
 
     @property
     def too_easy(self) -> bool:
@@ -151,14 +154,27 @@ class AgentTally:
         return sum(self.pass_sequences) / len(self.pass_sequences)
 
     @property
+    def short_pass(self) -> bool:
+        """A solve below the sequence bar: it fails the rule for good."""
+        bar = self.rule.min_pass_avg_sequence_tokens
+        return bar is not None and any(seq < bar for seq in self.pass_sequences)
+
+    @property
     def sequence_ok(self) -> bool | None:
-        """Whether solving runs clear the average bar (None = not known yet)."""
+        """Every solve clears the bar, or with no solve the shortest run does
+        (None = a length that decides it was not reported)."""
         bar = self.rule.min_pass_avg_sequence_tokens
         if bar is None:
             return True
-        if self.unknown_sequence_passes or not self.pass_sequences:
+        if self.passes:
+            if self.short_pass:
+                return False
+            return None if self.unknown_sequence_passes else True
+        if self.run_sequences and min(self.run_sequences) < bar:
+            return False
+        if self.unknown_sequence_runs or not self.run_sequences:
             return None
-        return self.avg_pass_sequence >= bar  # type: ignore[operator]
+        return True
 
 
 def tally_runs(runs: Iterable[RolloutRun]) -> dict[str, AgentTally]:
@@ -166,6 +182,10 @@ def tally_runs(runs: Iterable[RolloutRun]) -> dict[str, AgentTally]:
     for run in runs:
         tally = tallies[rule_for(run.agent).name]
         tally.runs += 1
+        if run.sequence_tokens is None:
+            tally.unknown_sequence_runs += 1
+        else:
+            tally.run_sequences.append(run.sequence_tokens)
         if not run.passed:
             continue
         tally.passes += 1
@@ -194,6 +214,8 @@ class RolloutDecision:
     agent: str | None = None
     # Runs still owed in the current launch step (action == "run").
     count: int = 0
+    # Every run still owed, by agent (action == "run"), for one batched launch.
+    mix: dict[str, int] = field(default_factory=dict)
     # too_easy | unsolved | short_sequence | needs_sequence_check | cheating
     # | unfair | env_blocked | ok
     outcome: str = ""
@@ -261,68 +283,62 @@ def plan_next_rollout(runs: Iterable[RolloutRun]) -> RolloutDecision:
                 options=["Make the task harder and resubmit."],
             )
 
-    nova = tallies[NOVA.name]
-    if STOP_ON_FIRST_NOVA_PASS and nova.runs == 1 and nova.passes == 1:
-        return RolloutDecision(
-            action="stop",
-            outcome="too_easy",
-            reason="Nova (the weakest agent) passed its first run.",
-            options=[
-                "Make the task harder and resubmit (recommended).",
-                "Continue anyway: the rules allow 1 Nova pass in "
-                f"{NOVA.min_runs}, but every remaining run must then fail.",
-            ],
-        )
-
     orion = tallies[ORION.name]
     bar = ORION.min_pass_avg_sequence_tokens
-    if (
-        orion.sequence_ok is False
-        and orion.passes >= orion.rule.allowed_passes(orion.runs)
-    ):
+    if orion.short_pass:
         return RolloutDecision(
             action="stop",
             outcome="short_sequence",
             reason=(
-                f"Orion's solving runs average {orion.avg_pass_sequence:,.0f} tokens of "
-                f"sequence length (needs ≥ {bar:,}) and no further Orion pass is allowed."
+                f"An Orion solve used {min(orion.pass_sequences):,} tokens of sequence "
+                f"length; every Orion solve needs ≥ {bar:,}."
             ),
             options=["Make the task need more exploration and resubmit."],
         )
 
-    # Walk the launch order; the first step with runs still owed is next.
-    owed: dict[str, int] = {}
-    for agent, count in ROLLOUT_ORDER:
-        owed[agent] = owed.get(agent, 0) + count
-        if tallies[agent].runs < owed[agent]:
-            return RolloutDecision(
-                action="run",
-                agent=agent,
-                count=owed[agent] - tallies[agent].runs,
-                outcome="ok",
-            )
+    owed = {
+        agent: owed_runs - tallies[agent].runs
+        for agent, owed_runs in _owed_by_agent().items()
+        if tallies[agent].runs < owed_runs
+    }
+    if owed:
+        # The next launch step in ROLLOUT_ORDER with runs still owed.
+        agent = next(a for a, _ in ROLLOUT_ORDER if a in owed)
+        return RolloutDecision(action="run", agent=agent, count=owed[agent], mix=owed, outcome="ok")
 
-    if orion.passes < ORION.min_passes:
+    if sum(tallies[name].passes for name in SOLVERS) < 1:
         extra = ORION.min_runs
         return RolloutDecision(
             action="stop",
             outcome="unsolved",
-            reason=f"Orion passed 0/{orion.runs}; at least 1 pass is required.",
+            reason=(
+                f"Neither Orion ({orion.passes}/{orion.runs}) nor Vega "
+                f"({tallies[VEGA.name].passes}/{tallies[VEGA.name].runs}) solved it; "
+                "at least 1 solve is required."
+            ),
             options=[
-                _run_cost_line(ORION, extra)
-                + f" (then 1–{ORION.allowed_passes(orion.runs + extra)} of "
-                f"{orion.runs + extra} may pass).",
-                "Look at the Orion failures: one ambiguous sentence or one unfair "
+                _run_cost_line(VEGA, extra) + " (Vega has no pass-rate cap).",
+                "Look at the failures: one ambiguous sentence or one unfair "
                 "test is the usual cause. Fix and resubmit.",
             ],
+        )
+    if orion.sequence_ok is False:
+        return RolloutDecision(
+            action="stop",
+            outcome="short_sequence",
+            reason=(
+                f"No Orion run solved it and the shortest Orion run used "
+                f"{min(orion.run_sequences):,} tokens of sequence length (needs ≥ {bar:,})."
+            ),
+            options=["Make the task need more exploration and resubmit."],
         )
     if orion.sequence_ok is None:
         return RolloutDecision(
             action="stop",
             outcome="needs_sequence_check",
             reason=(
-                "Orion passed, but a solving run's sequence length was not recorded. "
-                f"Check the average is ≥ {bar:,} on Shipd."
+                "An Orion run's sequence length was not recorded. "
+                f"Check Shipd's \"Long Orion runs\" criterion (≥ {bar:,})."
             ),
             options=["Record the run again with its sequence length."],
         )
@@ -334,10 +350,16 @@ def plan_next_rollout(runs: Iterable[RolloutRun]) -> RolloutDecision:
     )
 
 
+def _owed_by_agent() -> dict[str, int]:
+    owed: dict[str, int] = {}
+    for agent, count in ROLLOUT_ORDER:
+        owed[agent] = owed.get(agent, 0) + count
+    return owed
+
+
 def extra_runs(runs: Iterable[RolloutRun]) -> int:
-    """Runs beyond each agent's minimum (each costs extra at Trial QA)."""
-    tallies = tally_runs(runs)
-    return sum(max(0, t.runs - t.rule.min_runs) for t in tallies.values())
+    """Runs beyond the ones Trial QA includes (each costs extra)."""
+    return max(0, len(list(runs)) - TRIAL_QA_INCLUDED_RUNS)
 
 
 def trial_qa_cost(runs: Iterable[RolloutRun]) -> int:
@@ -362,16 +384,15 @@ def format_tally(runs: Iterable[RolloutRun]) -> str:
     lines = []
     for tally in tally_runs(runs).values():
         rule = tally.rule
-        line = (
-            f"{rule.name:<6} {tally.passes}/{tally.runs} passed "
-            f"(min {rule.min_runs} runs, ≤{rule.max_pass_rate:.0%}"
-        )
-        if rule.min_passes:
-            line += f", ≥{rule.min_passes} pass"
+        if not rule.min_runs and not tally.runs:
+            continue  # Nova: not required, not run
+        rules = [f"min {rule.min_runs} runs"]
+        if rule.max_pass_rate < 1:
+            rules.append(f"≤{rule.max_pass_rate:.0%}")
         if rule.min_pass_avg_sequence_tokens:
-            line += f", solves averaging ≥{rule.min_pass_avg_sequence_tokens:,} sequence"
-        line += ")"
-        if tally.avg_pass_sequence is not None:
-            line += f"  avg solve sequence {tally.avg_pass_sequence:,.0f}"
+            rules.append(f"every solve ≥{rule.min_pass_avg_sequence_tokens:,} sequence")
+        line = f"{rule.name:<6} {tally.passes}/{tally.runs} passed ({', '.join(rules)})"
+        if tally.pass_sequences:
+            line += f"  shortest solve {min(tally.pass_sequences):,}"
         lines.append(line)
     return "\n".join(lines)

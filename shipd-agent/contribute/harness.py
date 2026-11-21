@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import time
 from threading import Lock
 from typing import Any
 
@@ -15,7 +16,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 
 
 class ContributionBudgetExceeded(RuntimeError):
-    """This contribution has used its model-call budget."""
+    """This contribution has used its model-call or time budget."""
 
 
 # The built-in deepagents worker (`task`) and host shell (`execute`). A
@@ -63,10 +64,16 @@ host shell.
 
 
 class StepBudget:
-    """Counts model calls for one contribution, including nested graph nodes."""
+    """Counts model calls for one contribution, including nested graph nodes.
 
-    def __init__(self, limit: int) -> None:
+    ``deadline`` (time.monotonic() seconds) also ends the agent: no model call
+    starts after it, so a phase cannot eat the submission's time budget.
+    """
+
+    def __init__(self, limit: int, *, deadline: float | None = None, clock=time.monotonic) -> None:
         self.limit = max(1, limit)
+        self.deadline = deadline
+        self.clock = clock
         self._lock = Lock()
         self._started: set[Any] = set()
 
@@ -85,6 +92,9 @@ class StepBudget:
                         raise ContributionBudgetExceeded(
                             f"Contribution model-call budget reached ({budget.limit})."
                         )
+                    # The first call always runs, so an agent never ends empty-handed.
+                    if budget._started and budget.deadline is not None and budget.clock() >= budget.deadline:
+                        raise ContributionBudgetExceeded("Contribution time budget reached.")
                     budget._started.add(run_id)
 
         return _Callback()

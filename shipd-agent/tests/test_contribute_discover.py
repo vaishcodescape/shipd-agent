@@ -37,12 +37,16 @@ def issue(title, labels=(), prs=(), reactions=0, comments=0, body=""):
     }
 
 
-def go_tree(src_files: int, test_files: int, dirs: int) -> list[str]:
-    paths = [f"pkg{i % dirs}/sub{(i // dirs) % 3}/file{i}.go" for i in range(src_files)]
-    paths += [f"pkg{i % dirs}/file{i}_test.go" for i in range(test_files)]
-    paths += [f"vendor/x/v{i}.go" for i in range(500)]  # noise, never counted
-    paths += ["README.md", "docs/guide.go"]
+def go_tree(src_files: int, test_files: int, dirs: int, ext: str = "go") -> list[str]:
+    paths = [f"pkg{i % dirs}/sub{(i // dirs) % 3}/file{i}.{ext}" for i in range(src_files)]
+    paths += [f"pkg{i % dirs}/file{i}_test.{ext}" for i in range(test_files)]
+    paths += [f"vendor/x/v{i}.{ext}" for i in range(500)]  # noise, never counted
+    paths += ["README.md", f"docs/guide.{ext}"]
     return paths
+
+
+def py_tree(src_files: int, test_files: int, dirs: int) -> list[str]:
+    return go_tree(src_files, test_files, dirs, ext="py")
 
 
 class DepthTests(unittest.TestCase):
@@ -134,7 +138,7 @@ def fake_gh(search_rows, trees, issues):
     return gh_json
 
 
-def row(name, *, license="mit", fork=False, language="Go"):
+def row(name, *, license="mit", fork=False, language="Python"):
     return {"fullName": name, "stargazersCount": 3000, "license": {"key": license}, "language": language,
             "pushedAt": "2026-11-01T00:00:00Z", "isFork": fork, "isArchived": False, "defaultBranch": "main"}
 
@@ -142,9 +146,9 @@ def row(name, *, license="mit", fork=False, language="Go"):
 class SearchTests(unittest.TestCase):
     def test_filters_blocklist_forks_licenses_languages(self) -> None:
         rows = [row("deep/engine"), row("apache/kafka"), row("x/fork", fork=True),
-                row("x/gpl", license="gpl-3.0"), row("x/ruby", language="Ruby")]
+                row("x/gpl", license="gpl-3.0"), row("x/ruby", language="Ruby"), row("x/rust", language="Rust")]
         gh = fake_gh(rows, {}, {})
-        found = search_repos("Go", gh_json=gh, now=NOW)
+        found = search_repos("Python", gh_json=gh, now=NOW)
         self.assertEqual([c.repo for c in found], ["deep/engine"])
         args = gh.calls[0]
         self.assertIn("pushed:>=2025-11-21", args)
@@ -153,13 +157,13 @@ class SearchTests(unittest.TestCase):
     def test_discover_ranks_by_depth_and_rejects_thin(self) -> None:
         rows = [row("deep/engine"), row("thin/lib"), row("mid/tool"), row("mine/used")]
         trees = {
-            "deep/engine": go_tree(1500, 300, 10),
-            "thin/lib": go_tree(40, 10, 2),
-            "mid/tool": go_tree(200, 30, 4),
+            "deep/engine": py_tree(1500, 300, 10),
+            "thin/lib": py_tree(40, 10, 2),
+            "mid/tool": py_tree(200, 30, 4),
         }
         issues = {"deep": [issue("Add distinct aggregations", ["enhancement", "accepted"], reactions=10)]}
         gh = fake_gh(rows, trees, issues)
-        ranked = discover(["Go"], exclude={"mine/used"}, gh_json=gh, log=lambda m: None)
+        ranked = discover(["Python"], exclude={"mine/used"}, gh_json=gh, log=lambda m: None)
         kept = [c.repo for c in ranked if not c.rejected]
         self.assertEqual(kept, ["deep/engine", "mid/tool"])
         rejected = {c.repo: c.rejected for c in ranked if c.rejected}
@@ -171,10 +175,20 @@ class SearchTests(unittest.TestCase):
 class CacheTests(unittest.TestCase):
     def test_cache_fresh_then_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CONTRIBUTIONS_DIR": tmp}):
-            gh = fake_gh([row("deep/engine")], {"deep/engine": go_tree(1500, 300, 10)}, {})
-            save_discovery(discover(["Go"], gh_json=gh, log=lambda m: None), ["Go"])
+            gh = fake_gh([row("deep/engine")], {"deep/engine": py_tree(1500, 300, 10)}, {})
+            save_discovery(discover(["Python"], gh_json=gh, log=lambda m: None), ["Python"])
             self.assertEqual(cached_repo_ranking(), ["deep/engine"])
             self.assertIsNone(cached_repo_ranking(now=datetime.now(timezone.utc) + timedelta(days=2)))
+
+    def test_cached_ranking_drops_languages_no_longer_submitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CONTRIBUTIONS_DIR": tmp}):
+            gh = fake_gh([row("deep/engine"), row("old/rust", language="Rust")],
+                         {"deep/engine": py_tree(1500, 300, 10)}, {})
+            candidates = discover(["Python"], gh_json=gh, log=lambda m: None)
+            rust = candidates[0].__class__(repo="old/rust", stars=3000, license="MIT", language="Rust",
+                                           default_branch="main", pushed_at="2026-11-01T00:00:00Z")
+            save_discovery(candidates + [rust], ["Python", "Rust"])
+            self.assertEqual(cached_repo_ranking(), ["deep/engine"])
 
 
 class IdeaDifficultyTests(unittest.TestCase):

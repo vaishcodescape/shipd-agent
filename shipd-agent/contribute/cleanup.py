@@ -46,6 +46,7 @@ def release_disk(c: Contribution, *, run_cmd: Callable | None = None, log: Calla
             freed += _size(path)
             shutil.rmtree(path, ignore_errors=True)
     tag = image_tag(c)
+    run_cmd(["docker", "rm", "-f", f"{tag}-dev"], timeout=60)
     run_cmd(["docker", "rmi", "-f", tag], timeout=120)
     # The workspace's build cache plus any gate caches a crashed round left behind.
     _code, listed = run_cmd(["docker", "volume", "ls", "-q", "--filter", f"name=^{tag}-"], timeout=60)
@@ -56,7 +57,7 @@ def release_disk(c: Contribution, *, run_cmd: Callable | None = None, log: Calla
         "Docker image and build caches; kept artifacts/.")
 
 
-# Below this, a cold Rust image (~5 GB) plus its build cache can fill the disk.
+# Below this, a few images plus their build cache can fill the disk.
 MIN_FREE_GB = 15
 
 
