@@ -12,6 +12,7 @@ unset MallocStackLogging MallocStackLoggingNoCompact MallocStackLoggingDirectory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 AGENT_DIR="${ROOT_DIR}/shipd-agent"
+TUI_DIR="${ROOT_DIR}/tui"
 VENV_DIR="${ROOT_DIR}/.venv"
 ENV_FILE="${ROOT_DIR}/.env"
 LOG_DIR="${ROOT_DIR}/logs"
@@ -132,6 +133,8 @@ Environment:
   and the provider's key env var, e.g. ANTHROPIC_API_KEY or OPENAI_API_KEY;
   env vars win over stored keys).
   SHIPD_NO_COLOR=1 or SHIPD_PLAIN=1 disables terminal colors.
+  Contributor mode draws its board with the TypeScript UI in tui/ (built on
+  first use when Node is installed); SHIPD_TUI=python keeps the Python board.
 
 Examples:
   ./run.sh --setup
@@ -909,7 +912,50 @@ run_setup() {
         die "Playwright install failed"
     fi
 
+    if command -v npm >/dev/null 2>&1; then
+        ui_spinner_start "Build contributor terminal UI"
+        if build_ts_tui; then
+            ui_spinner_stop 0
+            log "Terminal UI built (tui/dist)"
+        else
+            ui_spinner_stop 1
+            log "WARNING: terminal UI build failed; contributor mode uses the plain board"
+        fi
+    fi
+
     log "Setup complete"
+}
+
+# The contributor board's TypeScript UI (tui/). Any failure only means the
+# Python-drawn board is used instead.
+build_ts_tui() {
+    command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || return 1
+    (
+        cd "${TUI_DIR}" \
+            && npm ci --no-audit --no-fund --silent >/dev/null 2>&1 \
+            && npm run --silent build >/dev/null 2>&1
+    )
+}
+
+# Use it on a terminal with Node, building it first when missing or stale.
+# SHIPD_PLAIN=1 or SHIPD_TUI=python keep the Python board.
+use_ts_tui() {
+    [[ -t 0 && -t 1 ]] || return 1
+    [[ "${SHIPD_PLAIN:-0}" != "1" && "${SHIPD_TUI:-}" != "python" ]] || return 1
+    command -v node >/dev/null 2>&1 || return 1
+    local entry="${TUI_DIR}/dist/index.js"
+    if [[ -f "${entry}" && -d "${TUI_DIR}/node_modules" ]] \
+        && [[ -z "$(find "${TUI_DIR}/src" "${TUI_DIR}/package-lock.json" -newer "${entry}" 2>/dev/null | head -1)" ]]; then
+        return 0
+    fi
+    ui_spinner_start "Build terminal UI"
+    if build_ts_tui; then
+        ui_spinner_stop 0
+        return 0
+    fi
+    ui_spinner_stop 1
+    log "WARNING: terminal UI build failed (cd tui && npm ci && npm run build); using the plain board"
+    return 1
 }
 
 # Apply --provider / --model / --explore-model on top of .env (call after every
@@ -1630,9 +1676,12 @@ run_contributor() {
     setup_llm_on_first_run
     local rc=0
     # bash 3.2 (macOS) treats an empty "${arr[@]}" as unbound under set -u.
+    local -a cmd=("${PYTHON}" -m contribute.cli ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"})
+    if use_ts_tui; then
+        cmd=(node "${TUI_DIR}/dist/index.js" -- "${cmd[@]}")
+    fi
     (
-        cd "${AGENT_DIR}" && PYTHONUNBUFFERED=1 PYTHONPATH="${AGENT_DIR}" \
-            "${PYTHON}" -m contribute.cli ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"}
+        cd "${AGENT_DIR}" && PYTHONUNBUFFERED=1 PYTHONPATH="${AGENT_DIR}" "${cmd[@]}"
     ) || rc=$?
     exit "${rc}"
 }

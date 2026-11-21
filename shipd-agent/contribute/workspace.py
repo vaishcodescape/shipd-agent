@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from review.docker_tests import _default_run_cmd
 from review.token_budget import truncate_text
-from contribute.gates import QUEST_PATH_RE, QUEST_WORD_RE
+from contribute.gates import PLATFORM, QUEST_PATH_RE, QUEST_WORD_RE
 from contribute.state import Contribution
 
 READ_MAX_CHARS = 16_000
@@ -223,7 +223,7 @@ class Workspace:
         if not self.c.artifact("Dockerfile").is_file():
             return "Error: write the Dockerfile first (write_artifact)."
         code, out = self.run_cmd(
-            ["docker", "build", "-t", self.dev_tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.repo)],
+            ["docker", "build", "--platform", PLATFORM, "-t", self.dev_tag, "-f", str(self.c.artifact("Dockerfile").resolve()), str(self.repo)],
             cwd=self.repo, timeout=3600,
         )
         tail = out[-OUTPUT_MAX_CHARS:]
@@ -234,7 +234,7 @@ class Workspace:
             "tar -C /src --exclude=.git -cf - . | tar -C /app -xf - && cd /app && " + command
         )
         argv = [
-            "docker", "run", "--rm", "--network", "none",
+            "docker", "run", "--rm", "--platform", PLATFORM, "--network", "none",
             "-v", f"{self.repo.resolve()}:/src:ro",
             self.dev_tag, "/bin/bash", "-c", script,
         ]

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -58,6 +61,74 @@ class TestRunner(Protocol):
     ) -> tuple[int, str]: ...
 
 
+# Where Docker Desktop keeps docker-credential-desktop & co. A Homebrew or
+# distro `docker` reads ~/.docker/config.json ("credsStore": "desktop") but
+# these dirs are often missing from PATH, so every pull — even of a public
+# image — fails with `docker-credential-desktop: executable file not found`.
+DOCKER_HELPER_DIRS = (
+    Path.home() / ".docker" / "bin",
+    Path("/Applications/Docker.app/Contents/Resources/bin"),
+    Path("/usr/local/bin"),
+)
+
+
+def _docker_config_dir(env: dict[str, str]) -> Path:
+    return Path(env.get("DOCKER_CONFIG") or Path.home() / ".docker")
+
+
+def _missing_cred_helpers(config: dict, path: str) -> list[str]:
+    helpers = [config.get("credsStore") or ""]
+    helpers += list((config.get("credHelpers") or {}).values())
+    return [
+        f"docker-credential-{h}" for h in helpers
+        if h and shutil.which(f"docker-credential-{h}", path=path) is None
+    ]
+
+
+def _sanitized_docker_config(source: Path, missing: list[str]) -> Path:
+    """A DOCKER_CONFIG copy that drops credential helpers that cannot run.
+
+    Everything else (contexts, cli-plugins, buildx) is symlinked so the
+    current context and plugins still apply; only config.json is rewritten.
+    """
+    target = Path.home() / ".cache" / "shipd-agent" / "docker-config"
+    target.mkdir(parents=True, exist_ok=True)
+    for entry in source.iterdir():
+        link = target / entry.name
+        if entry.name == "config.json" or link.is_symlink() or link.exists():
+            continue
+        link.symlink_to(entry)
+    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    config.pop("credsStore", None)
+    config["credHelpers"] = {
+        registry: helper
+        for registry, helper in (config.get("credHelpers") or {}).items()
+        if f"docker-credential-{helper}" not in missing
+    }
+    (target / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return target
+
+
+def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for `docker …` that can always resolve credential helpers."""
+    env = dict(os.environ if base is None else base)
+    parts = env.get("PATH", "").split(os.pathsep)
+    extra = [str(d) for d in DOCKER_HELPER_DIRS if d.is_dir() and str(d) not in parts]
+    env["PATH"] = os.pathsep.join([p for p in parts if p] + extra)
+    config_dir = _docker_config_dir(env)
+    try:
+        config = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return env
+    missing = _missing_cred_helpers(config, env["PATH"])
+    if missing:
+        try:
+            env["DOCKER_CONFIG"] = str(_sanitized_docker_config(config_dir, missing))
+        except (OSError, ValueError):
+            pass
+    return env
+
+
 def _default_run_cmd(
     args: list[str],
     *,
@@ -71,6 +142,7 @@ def _default_run_cmd(
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=docker_env() if args and args[0] == "docker" else None,
         )
     except subprocess.TimeoutExpired:
         return 124, f"Command timed out after {timeout}s: {' '.join(args)}"

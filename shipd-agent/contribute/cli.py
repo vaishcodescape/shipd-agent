@@ -13,6 +13,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from contribute.gates import format_gates, gates_passed, run_local_gates
+from review.docker_tests import docker_env
 from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
 from contribute.run_rules import (
     RolloutRun,
@@ -48,6 +49,8 @@ def _print(message: str = "") -> None:
 
 def ask(question: str) -> str:
     """Read one answer from the terminal ('' when there is none)."""
+    if tui.event_stream() is not None:
+        return tui.ask_via_events(question)
     # Separate read/write handles: "r+" needs a seekable file and a tty is not.
     try:
         with open("/dev/tty", "w", encoding="utf-8") as out, open("/dev/tty", encoding="utf-8") as tty:
@@ -83,7 +86,8 @@ def cmd_doctor(args: argparse.Namespace, cli: ShipdCli) -> int:
             ok = False
     for name, argv in (("GitHub CLI", ["gh", "auth", "status"]), ("Docker", ["docker", "info"])):
         try:
-            code = subprocess.run(argv, capture_output=True, timeout=30).returncode
+            env = docker_env() if argv[0] == "docker" else None
+            code = subprocess.run(argv, capture_output=True, timeout=30, env=env).returncode
         except (FileNotFoundError, subprocess.TimeoutExpired):
             code = 1
         _print(f"{'✓' if code == 0 else '✗'} {name}")
@@ -548,9 +552,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         _print(f"  {i:>2}. {c.repo}  ({c.id})")
     _print()
 
-    board = tui.Board(
-        "Today's batch", budget=lambda: (shared.spent, total)
-    )
+    board = tui.new_board("Today's batch", budget=lambda: (shared.spent, total))
     for c in chosen:
         board.add(c.id, c.repo, stage=c.stage, tokens=c.tokens_spent)
 
