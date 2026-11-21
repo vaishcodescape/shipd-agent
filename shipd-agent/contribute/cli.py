@@ -48,10 +48,11 @@ def _print(message: str = "") -> None:
 
 def ask(question: str) -> str:
     """Read one answer from the terminal ('' when there is none)."""
+    # Separate read/write handles: "r+" needs a seekable file and a tty is not.
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as tty:
-            tty.write(question)
-            tty.flush()
+        with open("/dev/tty", "w", encoding="utf-8") as out, open("/dev/tty", encoding="utf-8") as tty:
+            out.write(question)
+            out.flush()
             return tty.readline().strip()
     except OSError:
         return ""
@@ -491,7 +492,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Run several contributions through Shipd in parallel on one shared budget."""
     count = args.count or ask_submission_count()
     if not count:
-        _print("✗ No submission count (pass --count N when there is no terminal).")
+        _print("✗ No submission count (pass `./run.sh --mode contributor batch --count N` when there is no terminal).")
         return 1
     if not cli.available():
         _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
@@ -679,7 +680,7 @@ def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
     batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto", "--auto-submit"])
     batch.count = ask_submission_count()
     if not batch.count:
-        _print("✗ No submission count (pass `batch --count N` when there is no terminal).")
+        _print("✗ No submission count (pass `./run.sh --mode contributor batch --count N` when there is no terminal).")
         return 1
     return cmd_batch(batch, cli)
 
