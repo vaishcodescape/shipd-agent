@@ -23,6 +23,7 @@ from contribute.run_rules import (
     tokens_spent_on_runs,
 )
 from contribute.scout import check_repo_eligibility, is_blocked
+from contribute import tui
 from contribute.shipd_cli import (
     INSTALL_HINT,
     ShipdCli,
@@ -57,7 +58,7 @@ def ask(question: str) -> str:
 
 
 def confirm(question: str) -> bool:
-    return ask(f"{question} [y/N] ").lower() in {"y", "yes"}
+    return ask(tui.question(question, "y/N")).lower() in {"y", "yes"}
 
 
 # --- commands ---------------------------------------------------------------
@@ -183,7 +184,10 @@ def _auto_pick(ideas: list[dict]) -> int | None:
     return choice
 
 
-def make_creator(c: Contribution, *, auto: bool, critic_rounds: int, gates, log=_print, pick=None):
+def make_creator(
+    c: Contribution, *, auto: bool, critic_rounds: int, gates, log=_print, pick=None,
+    progress=lambda step: None,
+):
     from contribute.agents import LLM
     from contribute.create import Creator
 
@@ -194,6 +198,7 @@ def make_creator(c: Contribution, *, auto: bool, critic_rounds: int, gates, log=
         gates=gates,
         critic_rounds=critic_rounds,
         log=log,
+        progress=progress,
     )
 
 
@@ -298,10 +303,12 @@ def cmd_list(args: argparse.Namespace, cli: ShipdCli) -> int:
         _print("No contributions yet. Start one: ./run.sh --mode contributor new owner/name")
         return 0
     for c in contributions:
-        flag = "  [repo now BLOCKED]" if is_blocked(c.repo) else ""
+        flag = tui.paint("  [repo now BLOCKED]", tui.RED) if is_blocked(c.repo) else ""
         challenge = c.challenge_id or "not on Shipd yet"
+        step = tui.STAGE_STEPS.get(c.stage, "")
+        where = "accepted" if c.stage == "accepted" else tui.STEP_LABELS.get(step, c.stage)
         _print(
-            f"{c.id}  {c.stage:<14} {c.tokens_spent():>5g} tokens  {challenge}{flag}"
+            f"  {c.id}  {c.stage:<14} {where:<12} {c.tokens_spent():>5g} tokens  {challenge}{flag}"
         )
     return 0
 
@@ -467,13 +474,16 @@ def needs_content(c: Contribution) -> bool:
 
 
 def ask_submission_count() -> int | None:
+    """Ask how many submissions to make (None: no answer, or cancelled)."""
     for _ in range(3):
-        answer = ask("How many submissions would you like to make today? ")
+        answer = ask(
+            tui.question("How many submissions would you like to make today?", "a number, q to quit")
+        )
         if answer.isdigit() and int(answer) > 0:
             return int(answer)
-        if not answer:
+        if not answer or answer.lower() in {"q", "quit", "exit"}:
             return None
-        _print("Please enter a whole number greater than 0.")
+        _print(tui.paint("  Please enter a whole number greater than 0.", tui.YELLOW))
     return None
 
 
@@ -527,72 +537,101 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
     total = args.token_budget or per_contribution * len(chosen)
     shared = SharedBudget(total)
     workers = max(1, min(args.parallel or len(chosen), len(chosen)))
-    _print(
-        f"Plan for today: {len(chosen)} submission(s), {workers} in parallel; "
-        f"shared budget {total:g} tokens (≤ {per_contribution:g} each); "
-        f"{'auto' if args.auto else 'confirm each paid step'}."
-    )
+    _print()
+    _print(tui.paint("Plan for today", tui.BOLD))
+    _print(f"  submissions   {len(chosen)} ({workers} in parallel)")
+    _print(f"  token budget  {total:g} shared (≤ {per_contribution:g} each)")
+    _print(f"  paid steps    {'auto, within the budget' if args.auto else 'ask each time'}")
+    _print(f"  submit        {'automatic' if args.auto_submit else 'ask before each'}")
+    for i, c in enumerate(chosen, start=1):
+        _print(f"  {i:>2}. {c.repo}  ({c.id})")
+    _print()
 
-    # One question on the terminal at a time across workers.
+    board = tui.Board(
+        "Today's batch", budget=lambda: (shared.spent, total)
+    )
+    for c in chosen:
+        board.add(c.id, c.repo, stage=c.stage, tokens=c.tokens_spent)
+
+    # One question on the terminal at a time across workers, with the board
+    # hidden while it is asked.
     confirm_lock = threading.Lock()
 
     def locked_confirm(question: str) -> bool:
-        with confirm_lock:
+        with confirm_lock, board.paused():
             return confirm(question)
 
     def _locked_pick(ideas: list[dict]) -> int | None:
-        with confirm_lock:
+        with confirm_lock, board.paused():
             return _interactive_pick(ideas)
 
     def work(c: Contribution):
+        from contribute.pipeline import Outcome
+
         def log(message: str) -> None:
-            _print(f"[{c.id}] {message}")
+            board.log(c.id, message)
 
-        hooks = llm_hooks(args, log=log)
+        def progress(step: str) -> None:
+            board.step(c.id, step)
 
-        if needs_content(c):
-            # Content first (LLM agents), then the Shipd side.
-            created = make_creator(
-                c, auto=args.auto, critic_rounds=args.critic_rounds, gates=_gate_runner(args),
-                log=log, pick=_auto_pick if args.auto else lambda ideas: _locked_pick(ideas),
-            ).run()
-            if not created.ok:
-                from contribute.pipeline import Outcome
+        try:
+            hooks = llm_hooks(args, log=log)
 
-                return c, Outcome(done=True, message=f"content not ready: {created.message}")
+            if needs_content(c):
+                # Content first (LLM agents), then the Shipd side.
+                created = make_creator(
+                    c, auto=args.auto, critic_rounds=args.critic_rounds, gates=_gate_runner(args),
+                    log=log, pick=_auto_pick if args.auto else lambda ideas: _locked_pick(ideas),
+                    progress=progress,
+                ).run()
+                if not created.ok:
+                    outcome = Outcome(done=True, message=f"content not ready: {created.message}")
+                    board.finish(c.id, False, outcome.message)
+                    return c, outcome
 
-        gate = SpendGate(
-            c,
-            auto=args.auto,
-            budget=per_contribution if args.auto else args.token_budget_each,
-            confirm=locked_confirm,
-            log=log,
-            shared=shared,
-        )
-        pipeline = Pipeline(
-            c,
-            ShipdCli(quest=args.quest),
-            gate,
-            auto_submit=args.auto_submit,
-            token_saver=not args.fast,
-            gates=_gate_runner(args),
-            run_reviewer=hooks[0],
-            reviser=hooks[1],
-            wait_timeout_min=args.wait_timeout,
-            confirm=locked_confirm,
-            log=log,
-        )
-        return c, pipeline.run()
+            gate = SpendGate(
+                c,
+                auto=args.auto,
+                budget=per_contribution if args.auto else args.token_budget_each,
+                confirm=locked_confirm,
+                log=log,
+                shared=shared,
+            )
+            pipeline = Pipeline(
+                c,
+                ShipdCli(quest=args.quest),
+                gate,
+                auto_submit=args.auto_submit,
+                token_saver=not args.fast,
+                gates=_gate_runner(args),
+                run_reviewer=hooks[0],
+                reviser=hooks[1],
+                wait_timeout_min=args.wait_timeout,
+                confirm=locked_confirm,
+                log=log,
+                progress=progress,
+            )
+            outcome = pipeline.run()
+        except Exception as exc:  # one failed worker must not take the batch down
+            outcome = Outcome(done=True, message=f"{type(exc).__name__}: {exc}")
+        board.finish(c.id, outcome.ok, outcome.message)
+        return c, outcome
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with board, ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(work, chosen))
 
-    _print("\nToday's results:")
+    _print()
+    _print(tui.paint("Today's results", tui.BOLD))
     submitted = 0
     for c, outcome in results:
         submitted += outcome.ok
-        _print(f"  {'✓' if outcome.ok else '■'} {c.id}: {outcome.message}  ({c.tokens_spent():g} tokens)")
-    _print(f"{submitted}/{len(results)} submitted; {shared.spent:g} of {total:g} shared tokens used.")
+        mark = tui.paint("✓", tui.GREEN, tui.BOLD) if outcome.ok else tui.paint("■", tui.RED, tui.BOLD)
+        _print(f"  {mark} {c.repo}  ({c.id}, {c.tokens_spent():g} tokens)")
+        for line in outcome.message.splitlines():
+            _print(f"      {line}")
+        for option in outcome.options:
+            _print(f"      - {option}")
+    _print(f"\n{submitted}/{len(results)} submitted; {shared.spent:g} of {total:g} shared tokens used.")
     return 0 if submitted == len(results) else 1
 
 
@@ -634,6 +673,7 @@ def cmd_record_run(args: argparse.Namespace, cli: ShipdCli) -> int:
 def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
     """No command: start today's batch in auto mode after two questions."""
     if list_contributions():
+        _print(tui.paint("Your contributions", tui.BOLD))
         cmd_list(args, cli)
         _print()
     batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto"])

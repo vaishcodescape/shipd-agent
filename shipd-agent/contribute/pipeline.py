@@ -191,6 +191,7 @@ class Pipeline:
         wait_timeout_min: int = 180,
         confirm: Callable[[str], bool],
         log: Callable[[str], None] = print,
+        progress: Callable[[str], None] = lambda step: None,
     ) -> None:
         self.c = contribution
         self.cli = cli
@@ -208,6 +209,8 @@ class Pipeline:
         self.wait_timeout_min = wait_timeout_min
         self.confirm = confirm
         self.log = log
+        # Reports the step being worked on (contribute/tui.py STEPS).
+        self.progress = progress
 
     # --- helpers ------------------------------------------------------------
 
@@ -269,6 +272,7 @@ class Pipeline:
     def step(self) -> Outcome:
         c = self.c
         if c.stage == "submitted" and c.challenge_id:
+            self.progress("submit")
             return self._after_submit()
         if is_blocked(c.repo) and c.stage != "revising":
             return Outcome(done=True, message=f"{c.repo} is on Shipd's blocklist.")
@@ -278,6 +282,8 @@ class Pipeline:
             return Outcome(done=True, message=f"Content incomplete: {', '.join(missing)}.")
 
         current = artifacts_hash(c)
+        if not c.challenge_id or c.pushed_hash != current:
+            self.progress("draft")
         # Free local gates, once per content version, before anything is pushed.
         if c.gates.get("content") != current:
             self.log("Running local gates (free) on the current content…")
@@ -349,6 +355,7 @@ class Pipeline:
             self.log("Pushed changed content to the Shipd draft.")
             return CONTINUE
 
+        self.progress("checks")
         view = self.cli.checks_view(c.challenge_id)
 
         status = criterion_status(view, "prechecks")
@@ -410,6 +417,7 @@ class Pipeline:
 
     def _rollouts(self, view: dict) -> Outcome:
         c = self.c
+        self.progress("rollouts")
         parsed = parse_agent_runs(self.cli.runs_list(c.challenge_id), current_version=view.get("version"))
         if parsed.in_flight:
             self.log(f"{parsed.in_flight} agent run(s) still in flight.")
@@ -455,6 +463,7 @@ class Pipeline:
         c.reach("rollouts_done", "rollout rules met")
         c.save()
 
+        self.progress("trial_qa")
         trial = trial_qa_status(view)
         if trial not in ("pass", "active"):
             blocked = self._review_rollouts(parsed)
@@ -477,6 +486,7 @@ class Pipeline:
                 self._wait()
             return outcome
 
+        self.progress("submit")
         if not can_submit(view):
             pending = [
                 x.label for x in readiness_criteria(view) if normalize_status(x.status) != "pass"
