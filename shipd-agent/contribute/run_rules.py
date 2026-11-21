@@ -57,17 +57,16 @@ SOLVERS: tuple[str, ...] = (ORION.name, VEGA.name)
 MAX_CHEAT_RATE = 0.20
 # agentFair / agentNoEnvBlocker: a single unfair or environment-blocked run fails.
 
-# Pre-rollout steps, in the order Shipd runs them (Shipd CLI step names).
-# None = cost not published. The quality checks run in stages: verifyTests,
-# verifySolution, verifyFlakiness and descriptionQuality must pass before
-# solutionQuality (12) and then test quality (12).
+# Pre-rollout steps, in the order Shipd runs them, priced as the challenge
+# page lists them (2026-11-22). The quality checks run in three steps, each
+# started by the one before it passing.
 CHECK_STAGES: tuple[tuple[str, float | None], ...] = (
-    ("prechecks", None),
+    ("prechecks", 0.5),
     ("scope gate", 4),
     ("image build", 0.5),
-    ("verify tests + solution + flakiness + description quality", None),
-    ("solution quality", 12),
-    ("test quality", 12),
+    ("quality step 1: verify tests + solution + flakiness, task prompt quality", 4),
+    ("quality step 2: solution quality + reward hacking", 14),
+    ("quality step 3: test quality", 12),
 )
 TRIAL_QA_COST = 30
 TRIAL_QA_COST_PER_EXTRA_RUN = 5

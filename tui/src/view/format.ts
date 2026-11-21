@@ -1,4 +1,4 @@
-// Text helpers shared by the board, matching contribute/tui.py.
+// Text helpers shared by the board and the log, matching contribute/tui.py.
 
 export const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
@@ -16,6 +16,12 @@ export function formatTokens(n: number): string {
   return Number.isInteger(n) ? String(n) : String(Number(n.toPrecision(6)));
 }
 
+/** Wall-clock time of a log line: 14:03:27. */
+export function formatClock(at: number): string {
+  const d = new Date(at);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
 /** Collapse whitespace and cut to `width` columns, ending in … when cut. */
 export function clip(text: string, width: number): string {
   const flat = text.split(/\s+/).filter(Boolean).join(" ");
@@ -29,6 +35,10 @@ export interface Segment {
   bold?: boolean;
   dim?: boolean;
 }
+
+export type Line = Segment[];
+
+export const lineText = (line: Line): string => line.map((s) => s.text).join("");
 
 /** Keep styled segments within `width` columns, cutting the last one with …. */
 export function fit(segments: Segment[], width: number): Segment[] {

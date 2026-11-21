@@ -168,7 +168,7 @@ class OfflineCommandTests(unittest.TestCase):
             pipeline.return_value.run.return_value.options = []
             self.run_cli("run", c.id, "--auto")
         gate = pipeline.call_args.args[2]
-        self.assertEqual(gate.budget, 194.5 + 162.5)
+        self.assertEqual(gate.budget, 194.5 + 169)
 
     def test_batch_runs_one_agent_per_contribution(self) -> None:
         for i, language in enumerate(("Python", "TypeScript", "Rust")):
@@ -244,7 +244,7 @@ class OfflineCommandTests(unittest.TestCase):
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--repo-retries", "1")
         self.assertEqual(code, 0, out)
         self.assertIn("2/2 submitted", out)
-        self.assertIn("of 325 shared tokens used", out)
+        self.assertIn("of 338 shared tokens used", out)
         self.assertEqual(discover.call_args.kwargs["used"], {"a/broken", "a/slow"})
         self.assertTrue(load_contribution("a-broken").batch_failure)
         self.assertEqual(len({id(call.args[2].shared) for call in pipeline.call_args_list}), 1)
@@ -384,6 +384,103 @@ class OfflineCommandTests(unittest.TestCase):
         code, out = self.run_cli("status", "nope")
         self.assertEqual(code, 1)
         self.assertIn("No contribution", out)
+
+    # --- drafts and replacements -------------------------------------------------
+
+    def test_draft_ids_accept_ids_and_page_urls(self) -> None:
+        from contribute.cli import draft_ids
+
+        self.assertEqual(
+            draft_ids("abc, https://shipd.ai/quests/olympus/challenges/kh7ay0v5/ ,,def"),
+            ["abc", "kh7ay0v5", "def"],
+        )
+        self.assertEqual(draft_ids(""), [])
+        self.assertEqual(draft_ids(None), [])
+
+    def test_draft_pool_hands_out_each_empty_draft_once(self) -> None:
+        from contribute.cli import DraftPool
+        from contribute.shipd_cli import ShipdCliError
+
+        empty, full, broken, claimed = "a" * 32, "b" * 32, "c" * 32, "d" * 32
+        Contribution(id="mine", repo="a/mine", challenge_id=claimed).save()
+
+        class Cli:
+            listed = 0
+
+            def problems_list(self, *, status=None, limit=None):
+                self.listed += 1
+                return [{"_id": i, "title": "Untitled problem draft", "status": "draft", "_creationTime": n}
+                        for n, i in enumerate((full, broken, claimed, empty))]
+
+            def content(self, draft):
+                if draft == broken:
+                    raise ShipdCliError(["problems", "pull"], 1, "not found")
+                return {"task": {"title": "Untitled problem draft", "language": "Go" if draft == full else ""},
+                        "files": {}}
+
+        cli, logs = Cli(), []
+        pool = DraftPool(cli, log=logs.append)
+        self.assertEqual(pool.take(), empty)  # the written, unreadable and already-used ones are skipped
+        self.assertIsNone(pool.take())
+        self.assertEqual(cli.listed, 1)  # discovered once per batch
+        self.assertTrue(any("already has content" in line for line in logs))
+
+    def test_draft_pool_named_drafts_come_first_and_listing_can_fail(self) -> None:
+        from contribute.cli import DraftPool
+        from contribute.shipd_cli import ShipdCliError
+
+        class Cli:
+            def problems_list(self, *, status=None, limit=None):
+                raise ShipdCliError(["problems", "list"], 1, "socket hang up")
+
+            def content(self, draft):
+                return {"task": {"title": "x"}, "files": {}}
+
+        pool = DraftPool(Cli(), ["named"], log=lambda m: None)
+        self.assertEqual(pool.take(), "named")
+        self.assertIsNone(pool.take())
+        self.assertIsNone(DraftPool(Cli(), discover=False, log=lambda m: None).take())
+
+    def test_repos_with_no_idea_do_not_use_up_the_retries(self) -> None:
+        made = []
+
+        def start(repo, log=None):
+            made.append(repo)
+            return Contribution(id=repo.replace("/", "-"), repo=repo)
+
+        results = [CreateResult(False, "No idea reached the bar", retry_repo=True, early=True)] * 2 + \
+                  [CreateResult(False, "The solution agent changed no files.", retry_repo=True)]
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.start_contribution", side_effect=start), \
+                patch("contribute.cli.make_creator") as creator:
+            creator.return_value.run.side_effect = results
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one,a/two,a/three,a/four",
+                                     "--repo-retries", "0")
+        self.assertEqual(code, 1, out)
+        # Two free replacements for the idea-less repos; the real failure used the only attempt.
+        self.assertEqual(made, ["a/one", "a/two", "a/three"])
+        self.assertIn("no task worth building", out)
+
+    def test_free_replacements_are_capped(self) -> None:
+        from contribute.cli import MAX_EARLY_DROPS
+
+        repos = [f"a/r{i}" for i in range(MAX_EARLY_DROPS + 4)]
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.start_contribution",
+                      side_effect=lambda repo, log=None: Contribution(id=repo.replace("/", "-"), repo=repo)) as start, \
+                patch("contribute.cli.make_creator") as creator:
+            creator.return_value.run.return_value = CreateResult(False, "No idea reached the bar",
+                                                                 retry_repo=True, early=True)
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", ",".join(repos),
+                                     "--repo-retries", "1")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(start.call_count, MAX_EARLY_DROPS + 2)  # free ones, then the paid attempts
 
 
 if __name__ == "__main__":

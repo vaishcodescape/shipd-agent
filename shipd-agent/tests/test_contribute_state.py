@@ -70,6 +70,47 @@ class StateTests(unittest.TestCase):
         c.state_path.write_text(text.replace('"repo"', '"future_field": 1, "repo"'), encoding="utf-8")
         self.assertEqual(load_contribution("acme-widgets-3").repo, "acme/widgets")
 
+    def test_category_labels_become_the_editors(self) -> None:
+        from contribute.state import CATEGORIES, normalize_category
+
+        for raw, label in (("Feature", "Feature Request"), ("feature request", "Feature Request"),
+                           ("Bug Fix", "Bugfix"), ("bug", "Bugfix"), ("BUGFIX", "Bugfix"),
+                           ("Refactoring", "Refactor"), ("", "Feature Request"), (None, "Feature Request"),
+                           ("Performance", "Feature Request")):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_category(raw), label)
+                self.assertIn(normalize_category(raw), CATEGORIES)
+
+    def test_difficulty_is_sent_only_when_asked_for(self) -> None:
+        from contribute.state import normalize_task, task_defaults
+
+        self.assertEqual(task_defaults(), {"category": "Feature Request"})
+        self.assertEqual(normalize_task({"title": "t", "category": "Bug", "difficulty": "Hard"}),
+                         {"title": "t", "category": "Bugfix"})
+        with patch.dict(os.environ, {"CONTRIB_CATEGORY": "refactor", "CONTRIB_DIFFICULTY": "Medium"}):
+            self.assertEqual(task_defaults(), {"category": "Refactor", "difficulty": "Medium"})
+            self.assertEqual(normalize_task({"title": "t"}),
+                             {"title": "t", "category": "Refactor", "difficulty": "Medium"})
+            # A difficulty already chosen is kept.
+            self.assertEqual(normalize_task({"difficulty": "Hard"})["difficulty"], "Hard")
+
+    def test_repair_task_file_rewrites_only_when_needed(self) -> None:
+        import json
+
+        from contribute.state import repair_task_file
+
+        c = Contribution(id="acme-widgets-4", repo="acme/widgets")
+        self.assertFalse(repair_task_file(c))  # no file yet
+        c.artifacts_dir.mkdir(parents=True)
+        c.artifact("task.json").write_text("{not json")
+        self.assertFalse(repair_task_file(c))
+        c.artifact("task.json").write_text("[1, 2]")
+        self.assertFalse(repair_task_file(c))
+        c.artifact("task.json").write_text(json.dumps({"title": "t", "category": "Feature", "difficulty": "Hard"}))
+        self.assertTrue(repair_task_file(c))
+        self.assertEqual(json.loads(c.artifact("task.json").read_text()), {"title": "t", "category": "Feature Request"})
+        self.assertFalse(repair_task_file(c))  # already right: left alone
+
 
 if __name__ == "__main__":
     unittest.main()

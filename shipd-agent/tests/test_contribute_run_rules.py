@@ -47,7 +47,7 @@ class RuleTests(unittest.TestCase):
     def test_costs(self) -> None:
         # Nova is no longer required: 4 Orion + 4 Vega.
         self.assertEqual(minimum_rollout_cost(), 4 * 16 + 4 * 10)
-        self.assertEqual(minimum_attempt_cost(), 4 + 0.5 + 12 + 12 + 104 + 30)
+        self.assertEqual(minimum_attempt_cost(), 0.5 + 4 + 0.5 + 4 + 14 + 12 + 104 + 30)
         self.assertEqual(trial_qa_cost(fails("Orion", 4) + fails("Vega", 4)), 30)
         # Trial QA includes 12 runs; each one beyond costs 5.
         self.assertEqual(trial_qa_cost(fails("Orion", 8) + fails("Vega", 6)), 30 + 2 * 5)

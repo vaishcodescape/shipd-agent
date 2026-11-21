@@ -34,6 +34,7 @@ from contribute.gates import GateResult, format_gates, gates_passed, run_local_g
 from contribute.scout import is_blocked
 from contribute.shipd_cli import (
     IMAGE_BUILD,
+    PRECHECKS,
     SCOPE_GATE,
     ShipdCli,
     ParsedRuns,
@@ -42,27 +43,34 @@ from contribute.shipd_cli import (
     challenge_status,
     extract_feedback,
     criterion_status,
+    field_differences,
     find_challenge_id,
     find_draft_by_title,
+    image_failure,
     image_status_word,
     normalize_status,
     parse_agent_runs,
+    prechecks_running,
     readiness_criteria,
     submit_verification,
     trial_qa_status,
-    unsaved_fields,
 )
-from contribute.state import Contribution, StopRequested, raise_if_stopped
+from contribute.state import Contribution, StopRequested, raise_if_stopped, repair_task_file
 
 if TYPE_CHECKING:
     from contribute.create import CreateResult
     from contribute.run_review import RunReview
 
-# Quality checks are not priced as one step; budget them as solution quality
-# plus test quality (12 + 12), the two charged stages.
-QUALITY_CHECKS_ESTIMATE = sum(
-    cost or 0 for name, cost in CHECK_STAGES if name in {"solution quality", "test quality"}
-)
+# `checks run-all` starts the three quality steps; budget them together.
+QUALITY_CHECKS_ESTIMATE = sum(cost or 0 for name, cost in CHECK_STAGES if name.startswith("quality"))
+# Steps paid again when a failed check is repaired (the new content needs
+# them all once more); rollouts and Trial QA are not among them.
+CHECK_STEPS = ("prechecks", "Scope Gate", "image build", "quality checks")
+# Readiness criteria the pipeline can repair by itself, once, from Shipd's findings.
+REPAIRABLE_CRITERIA = {"prechecks", "dynamicChecks", "rebuildSafe", "harborSafe"}
+# Shipd's own verdicts on the rollouts: when all of them pass, they overrule
+# what the local reading of `runs list` concludes.
+ROLLOUT_PASS_CRITERIA = ("agentSolvable", "agentCodenameCoverage")
 
 # Readiness criteria that judge the rollouts; any of them failing on Shipd
 # stops the run even if the local run parser disagrees.
@@ -111,6 +119,10 @@ class SharedBudget:
         with self._lock:
             self.spent = max(0.0, self.spent - tokens)
 
+    def extend(self, tokens: float) -> None:
+        with self._lock:
+            self.total += tokens
+
 
 class SpendGate:
     """Approves Shipd token spends: ask on the terminal, or auto within a budget."""
@@ -124,12 +136,16 @@ class SpendGate:
         confirm: Callable[[str], bool],
         log: Callable[[str], None],
         shared: SharedBudget | None = None,
+        flexible: bool = False,
     ) -> None:
         if auto and budget is None:
             raise ValueError("Auto mode needs a token budget (--token-budget N).")
         self.contribution = contribution
         self.auto = auto
         self.budget = budget
+        # The budget is the default (one clean attempt), not a cap the user
+        # named: an automatic check repair may add what its re-checks cost.
+        self.flexible = flexible
         self.confirm = confirm
         self.log = log
         self.shared = shared
@@ -165,6 +181,27 @@ class SpendGate:
         self.contribution.record_spend(step, tokens, content=self.contribution.pushed_hash)
         self.contribution.save()
 
+    def allow_recheck(self) -> float:
+        """Make room for the checks a repair has to pay for again.
+
+        A default budget covers exactly one clean attempt, so without this a
+        repaired submission would always hit the budget stop before Trial QA,
+        after its rollouts were paid for. Returns the tokens added.
+        """
+        if self.budget is None or not self.flexible:
+            return 0.0
+        content = self.contribution.pushed_hash
+        extra = sum(
+            float(s.get("tokens", 0)) for s in self.contribution.spends
+            if s.get("content") == content and s.get("step") in CHECK_STEPS
+        )
+        if extra:
+            self.budget += extra
+            if self.shared is not None:
+                self.shared.extend(extra)
+            self.log(f"Budget raised by {extra:g} tokens: the repaired content has to pass these checks again.")
+        return extra
+
     def already_paid(self, step: str) -> bool:
         """Whether ``step`` was already paid for on the current content."""
         content = self.contribution.pushed_hash
@@ -185,6 +222,8 @@ class Outcome:
     pending: bool = False
     # Docker, network or server trouble: resuming the same contribution can get past it.
     transient: bool = False
+    # Dropped before anything was built (no idea worth building): another repo costs little.
+    early: bool = False
 
 
 CONTINUE = Outcome(done=False)
@@ -207,6 +246,7 @@ class Pipeline:
         confirm: Callable[[str], bool],
         log: Callable[[str], None] = print,
         progress: Callable[[str], None] = lambda step: None,
+        adopt_draft: Callable[[], str | None] | None = None,
     ) -> None:
         self.c = contribution
         self.cli = cli
@@ -226,6 +266,10 @@ class Pipeline:
         self.cleanup = cleanup
         self.wait_timeout_min = wait_timeout_min
         self.check_repair_attempted = False
+        # Hands out an empty draft that already exists on Shipd (one the page's
+        # Create button left behind, or one named with --draft) to fill
+        # instead of creating another.
+        self.adopt_draft = adopt_draft
         self.confirm = confirm
         self.log = log
         # Reports the step being worked on (contribute/tui.py STEPS).
@@ -245,17 +289,21 @@ class Pipeline:
                 self.cli.wait(self.c.challenge_id, timeout_min=chunk)
                 return
             except ShipdCliError as exc:
-                # Only a wait that used its chunk is "still running"; a quick
-                # 124 would otherwise poll Shipd in a tight loop.
-                used_chunk = time.monotonic() - started >= chunk * 60 - 30
-                if exc.exit_code == 124 and used_chunk and time.monotonic() < deadline - 30:
-                    continue
-                # 1: a check or run finished as failed (a failed rollout is often
-                # the goal); 124: still running. Either way the next round reads
-                # Shipd's verdicts instead of stopping on the exit code.
-                if exc.exit_code not in (1, 124):
+                if exc.wait_timed_out:
+                    # Jobs are still active. Only a wait that used its chunk
+                    # goes again; a quick timeout would otherwise poll Shipd
+                    # in a tight loop.
+                    used_chunk = time.monotonic() - started >= chunk * 60 - 30
+                    if used_chunk and time.monotonic() < deadline - 30:
+                        continue
+                    self.log("Wait ended (timed out); reading Shipd's verdicts.")
+                    return
+                # 1: the quest refused or a job failed (a failed rollout is often
+                # the goal): the next round reads Shipd's verdicts instead of
+                # stopping on the exit code.
+                if exc.exit_code != 1:
                     raise
-                self.log(f"Wait ended ({EXIT_WAIT_NOTES[exc.exit_code]}); reading Shipd's verdicts.")
+                self.log(f"Wait ended ({EXIT_WAIT_NOTES[1]}); reading Shipd's verdicts.")
                 return
 
     def _paid(
@@ -299,30 +347,54 @@ class Pipeline:
         detail = next(
             (c.detail for c in readiness_criteria(view) if c.id == criterion_id), ""
         )
-        if self.gate.auto and self.reviser and not self.check_repair_attempted and criterion_id in {
-            "prechecks", "dynamicChecks",
-        }:
+        feedback = ""
+        if criterion_id in REPAIRABLE_CRITERIA:
             feedback = "\n".join(x for x in (detail, extract_feedback(view.get(criterion_id))) if x)
-            if feedback:
-                self.check_repair_attempted = True
-                return self._revise_after_failure(criterion_id, feedback, f"{what} failed on Shipd")
-        return Outcome(
-            done=True,
-            message=f"{what} failed on Shipd{': ' + detail if detail else ''}.",
-            options=[
+        return self._repair_or_stop(
+            criterion_id, feedback,
+            f"{what} failed on Shipd", detail,
+            [
                 f"Read the findings: shipd checks view {self.c.challenge_id}",
                 "Fix the content in artifacts/, then run again (it pushes the changes).",
+            ],
+        )
+
+    def _repair_or_stop(self, key: str, feedback: str, message: str, detail: str, options: list[str]) -> Outcome:
+        """One automatic repair per run from Shipd's findings (auto mode), else stop."""
+        if self.gate.auto and self.reviser and not self.check_repair_attempted and feedback:
+            self.check_repair_attempted = True
+            self.gate.allow_recheck()
+            return self._revise_after_failure(key, feedback, message)
+        return Outcome(done=True, message=f"{message}{': ' + detail if detail else ''}.", options=options)
+
+    def _image_failed(self, payload: object) -> Outcome:
+        reason = image_failure(payload)
+        feedback = ""
+        if reason:
+            feedback = (
+                f"{reason}\nThe image is built from the clean commit with the saved Dockerfile. "
+                "Fix the Dockerfile so that build succeeds and repeats (pinned versions, no "
+                "network at run time)."
+            )
+        return self._repair_or_stop(
+            "image", feedback, "Shipd could not use the Docker image", reason,
+            [
+                f"Read the build error: shipd image status {self.c.challenge_id}",
+                "Fix artifacts/Dockerfile, then run again (it pushes the change and rebuilds).",
             ],
         )
 
     def _check_saved(self, *, allow_repush: bool = False) -> Outcome:
         """Read the draft back and re-push once if a field did not land."""
         c = self.c
-        missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
-        if missing and allow_repush:
-            self.log(f"Draft differs in {', '.join(missing)}; pushing again.")
+        missing, extras = field_differences(self.cli.content(c.challenge_id), c.artifacts_dir)
+        if (missing or extras) and allow_repush:
+            self.log(f"Draft differs in {', '.join(missing + extras)}; pushing again.")
             self.cli.push(c.challenge_id, c.artifacts_dir)
-            missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
+            missing, extras = field_differences(self.cli.content(c.challenge_id), c.artifacts_dir)
+        if extras:
+            # Fields the page does not require; the quest may not keep them.
+            self.log(f"Shipd did not keep the optional field(s) {', '.join(extras)}; continuing.")
         if missing:
             return Outcome(
                 done=True,
@@ -374,6 +446,17 @@ class Pipeline:
         if missing:
             return Outcome(done=True, message=f"Content incomplete: {', '.join(missing)}.")
 
+        before = artifacts_hash(c)
+        if c.stage != "verifying" and repair_task_file(c):
+            self.log("Updated task.json to the labels the Shipd editor accepts.")
+            # The labels are not part of what the local gates test, and they
+            # are not the revision a returned draft is waiting for.
+            relabelled = artifacts_hash(c)
+            if c.gates.get("content") == before:
+                c.gates["content"] = relabelled
+            if c.revisions and c.revisions[-1].get("content") == before:
+                c.revisions[-1]["content"] = relabelled
+            c.save()
         current = artifacts_hash(c)
         if c.stage == "revising" and c.revisions and c.revisions[-1].get("content") == current:
             return Outcome(done=True, message="The returned draft needs a content revision before re-running checks.",
@@ -425,6 +508,14 @@ class Pipeline:
                     c.reach("drafted", f"draft {found} recovered")
                     c.save()
                     return CONTINUE  # the next round pushes the content and checks it
+            adopted = self.adopt_draft() if self.adopt_draft is not None else None
+            if adopted:
+                self.log(f"Filling the existing empty draft {adopted} instead of creating a new one.")
+                c.challenge_id = adopted
+                c.pushed_hash = ""
+                c.reach("drafted", f"draft {adopted} adopted")
+                c.save()
+                return CONTINUE  # the next round pushes the content and checks it
             c.create_attempted = True
             c.save()
             payload = self.cli.create(c.artifacts_dir)
@@ -486,12 +577,12 @@ class Pipeline:
         if status == "fail":
             return self._failed(view, "prechecks", "Prechecks")
         if status != "pass":
-            remote_prechecks = view.get("prechecks") or []
-            if status != "active" and not any(
-                item.get("status") in {"pending", "running"} for item in remote_prechecks if isinstance(item, dict)
-            ):
-                self.log("Running prechecks (free).")
-                self.cli.run_prechecks(c.challenge_id)
+            if status != "active" and not prechecks_running(view):
+                outcome = self._paid(
+                    "prechecks", PRECHECKS.tokens, lambda: self.cli.run_prechecks(c.challenge_id)
+                )
+                if outcome.done:
+                    return outcome
             # The image builds while the checks run: 0.5 tokens, and the local
             # gates have already built this Dockerfile.
             stop = self._start_image_build()
@@ -531,10 +622,13 @@ class Pipeline:
             self._wait()
             return CONTINUE
         if quality != "pass":
-            image = image_status_word(self.cli.image_status(c.challenge_id))
+            image_payload = self.cli.image_status(c.challenge_id)
+            image = image_status_word(image_payload)
             if image == "active":
                 self._wait()
                 return CONTINUE
+            if image == "fail":
+                return self._image_failed(image_payload)
             if image != "pass":
                 outcome = self._paid(
                     "image build", IMAGE_BUILD.tokens, lambda: self.cli.image_build(c.challenge_id, confirmed=True)
@@ -553,6 +647,16 @@ class Pipeline:
 
         c.reach("checks_passed", "Shipd prechecks, Scope Gate and quality checks passed")
         c.save()
+
+        # A failed rebuild check blocks the submit however the rollouts go:
+        # settle it before paying for them.
+        for criterion_id in ("rebuildSafe", "harborSafe"):
+            rebuild = criterion_status(view, criterion_id)
+            if rebuild == "fail":
+                return self._failed(view, criterion_id, "The image rebuild check")
+            if rebuild == "active":
+                self._wait()
+                return CONTINUE
 
         return self._rollouts(view)
 
@@ -590,6 +694,13 @@ class Pipeline:
         ):
             # The run list hid a sequence length that Shipd itself has judged.
             decision = RolloutDecision(action="trial_qa", outcome="ok", reason="Shipd: long Orion runs.")
+        if decision.action != "trial_qa" and all(
+            criterion_status(view, cid) == "pass" for cid in ROLLOUT_CRITERIA + ROLLOUT_PASS_CRITERIA
+        ):
+            # Shipd's verdicts win over our reading of the run list (a verdict
+            # word or flag it does not know would otherwise buy more runs).
+            self.log("Shipd reports every rollout criterion as passed.")
+            decision = RolloutDecision(action="trial_qa", outcome="ok", reason="Shipd: rollout criteria passed.")
         if decision.action == "run":
             if parsed.unreadable:
                 return Outcome(

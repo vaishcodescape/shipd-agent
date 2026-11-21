@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from review.config import ReviewConfig, get_review_config
 from review.llm import make_chat_model
 from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS
-from contribute.state import raise_if_stopped
+from contribute.state import STOP_REQUESTED, raise_if_stopped
 from contribute.tui import format_duration
 
 # Builders write whole files in one tool call, so they need far more output
@@ -25,6 +25,8 @@ DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 # Asks the prompt writer aims for: headroom under the description gate's cap,
 # because the critic counts distinct asks its own way.
 TARGET_PROMPT_REQUIREMENTS = 7
+# Waits between tries of a structured call that failed or came back malformed.
+STRUCTURED_RETRY_DELAYS_SEC = (5, 20)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -73,7 +75,7 @@ class LLM:
 
         deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         budget = StepBudget(max_steps, deadline=deadline)
-        agent = create_contribution_harness(make_chat_model(self.config, "explore"), tools, system)
+        agent = create_contribution_harness(make_chat_model(self.config, "explore"), tools, system, budget=budget)
         messages: list[BaseMessage] = []
         limit = f", ≤{format_duration(max_seconds)}" if max_seconds is not None else ""
         self.log(f"[{label}] agent started (≤{max_steps} model calls{limit})")
@@ -96,9 +98,26 @@ class LLM:
         return final_text(messages)
 
     def structured(self, schema: type[BaseModel], system: str, user: str) -> Any:
-        raise_if_stopped()
+        """One structured-output call, retried on rate limits, overloads,
+        timeouts and replies that do not fit the schema."""
+        from contribute.harness import retryable_llm_error
+
         llm = make_chat_model(self.config, "finalize", structured_output=schema)
-        return llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
+        messages = [SystemMessage(content=system), HumanMessage(content=user)]
+        for delay in (*STRUCTURED_RETRY_DELAYS_SEC, None):
+            raise_if_stopped()
+            try:
+                result = llm.invoke(messages)
+                if result is None:
+                    raise ValueError(f"The model returned no {schema.__name__}.")
+                return result
+            except Exception as exc:
+                if delay is None or not retryable_llm_error(exc):
+                    raise
+                self.log(f"[{schema.__name__}] {type(exc).__name__}: {str(exc)[:160]}; trying again in {delay}s")
+                if STOP_REQUESTED.wait(delay):
+                    raise_if_stopped()
+        raise AssertionError("unreachable")
 
     def _log_message(self, label: str, msg: BaseMessage) -> None:
         if isinstance(msg, AIMessage):

@@ -38,9 +38,11 @@ from contribute.shipd_cli import (
     ShipdCli,
     ShipdCliError,
     can_submit,
+    draft_is_empty,
     find_challenge_id,
     readiness_criteria,
     submit_verification,
+    untitled_drafts,
 )
 from contribute.state import (
     STOP_REQUESTED,
@@ -56,6 +58,9 @@ from contribute.state import (
 STATUS_MARKS = {"pass": "✓", "passed": "✓", "fail": "✗", "failed": "✗", "pending": "○"}
 DEFAULT_BATCH_WORKERS = 2
 DEFAULT_REPO_RETRIES = 2
+# Repos a slot may drop before building anything (no idea reached the bar, the
+# prompt would not fit): cheap, so they do not use up the repo retries.
+MAX_EARLY_DROPS = 4
 # Waits before resuming a contribution stopped by Docker, network or API trouble.
 TRANSIENT_RETRY_DELAYS_SEC = (60, 180)
 # Exit codes scripts/shipd.sh reads: a graceful stop keeps the storage; a forced one clears it.
@@ -83,6 +88,54 @@ def ask(question: str) -> str:
 
 def confirm(question: str) -> bool:
     return ask(tui.question(question, "y/N")).lower() in {"y", "yes"}
+
+
+class DraftPool:
+    """Empty drafts that already exist on Shipd, handed to one submission each.
+
+    The page's Create button leaves an "Untitled problem draft" behind every
+    time it is clicked; filling those (and any draft named with --draft)
+    keeps the account from collecting more. A draft that has content is never
+    touched.
+    """
+
+    def __init__(self, cli: ShipdCli, ids: list[str] | None = None, *, discover: bool = True, log=_print) -> None:
+        self.cli = cli
+        self.ids: deque[str] = deque(ids or [])
+        self.discover = discover
+        self.log = log
+        self._lock = threading.Lock()
+
+    def take(self) -> str | None:
+        with self._lock:
+            if self.discover:
+                self.discover = False
+                taken = {c.challenge_id for c in list_contributions() if c.challenge_id}
+                try:
+                    found = untitled_drafts(self.cli.problems_list(status="draft", limit=100))
+                except ShipdCliError as exc:
+                    self.log(f"Could not list the drafts on Shipd ({exc}); creating a new one.")
+                    found = []
+                self.ids.extend(i for i in found if i not in taken and i not in self.ids)
+            while self.ids:
+                draft = self.ids.popleft()
+                try:
+                    if draft_is_empty(self.cli.content(draft)):
+                        return draft
+                except ShipdCliError as exc:
+                    self.log(f"Could not read draft {draft} ({exc}); skipping it.")
+                    continue
+                self.log(f"Draft {draft} already has content; leaving it alone.")
+            return None
+
+
+def reuse_drafts() -> bool:
+    return os.getenv("SHIPD_REUSE_DRAFTS", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def draft_ids(raw: str) -> list[str]:
+    """--draft/--drafts values: ids, or the challenge page's URL."""
+    return [part.strip().rstrip("/").rsplit("/", 1)[-1] for part in (raw or "").split(",") if part.strip()]
 
 
 # --- commands ---------------------------------------------------------------
@@ -503,8 +556,10 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
     saver = "one rollout at a time" if args.token_saver else "all rollouts at once"
     _print(f"Mode: {mode}, {saver}, submit {'automatic' if args.auto_submit else 'asks first'}.")
 
-    gate = SpendGate(c, auto=args.auto, budget=budget, confirm=confirm, log=_print)
+    gate = SpendGate(c, auto=args.auto, budget=budget, confirm=confirm, log=_print,
+                     flexible=args.token_budget is None)
     run_reviewer, reviser = llm_hooks(args)
+    drafts = DraftPool(cli, draft_ids(args.draft), discover=False)
     pipeline = Pipeline(
         c,
         cli,
@@ -518,6 +573,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
         wait_timeout_min=args.wait_timeout,
         confirm=confirm,
         log=_print,
+        adopt_draft=drafts.take,
     )
     outcome = pipeline.run()
     _print(f"\n{'✓' if outcome.ok else '■'} {outcome.message}")
@@ -706,7 +762,8 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         _print(f"  {i:>2}. {c.repo}  ({c.id})")
     _print()
 
-    board = tui.new_board("Today's batch", budget=lambda: (shared.spent, total))
+    board = tui.new_board("Today's batch", budget=lambda: (shared.spent, shared.total))
+    drafts = DraftPool(cli, draft_ids(args.drafts), discover=reuse_drafts(), log=board.print)
 
     # One question on the terminal at a time across workers, with the board
     # hidden while it is asked.
@@ -761,7 +818,8 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 ).run()
                 if not created.ok:
                     return Outcome(done=True, message=f"Content not ready: {created.message}",
-                                   retry_repo=created.retry_repo, transient=created.transient)
+                                   retry_repo=created.retry_repo, transient=created.transient,
+                                   early=created.early)
 
             # Caps are on today's spend: a returned submission already spent
             # its first attempt.
@@ -773,6 +831,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 confirm=locked_confirm,
                 log=log,
                 shared=shared,
+                flexible=args.token_budget is None and args.token_budget_each is None,
             )
             pipeline = Pipeline(
                 c,
@@ -788,6 +847,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 confirm=locked_confirm,
                 log=log,
                 progress=progress,
+                adopt_draft=drafts.take,
             )
             return pipeline.run()
         except StopRequested as exc:
@@ -799,9 +859,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
 
     def run_slot(c: Contribution | None) -> list[tuple[Contribution, Outcome]]:
         results = []
-        for attempt in range(args.repo_retries + 1):
-            if STOP_REQUESTED.is_set():
-                break
+        attempt = 0
+        early_drops = 0
+        while attempt <= args.repo_retries and not STOP_REQUESTED.is_set():
             if c is None:
                 error = llm_setup_error()
                 if error:
@@ -815,8 +875,10 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 except (subprocess.SubprocessError, RuntimeError, OSError, ValueError) as exc:
                     detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else ""
                     board.print(f"! Skipping {repo}: {detail or exc}")
+                    attempt += 1
                     continue
                 if c is None:
+                    attempt += 1
                     continue
             outcome = work(c)
             for retry, delay in enumerate(TRANSIENT_RETRY_DELAYS_SEC, start=1):
@@ -838,9 +900,17 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 c.save()
             except OSError as exc:
                 board.print(f"! Could not save the failure for {c.id}: {exc}")
-            if attempt < args.repo_retries:
-                board.print(f"↻ {c.repo} did not pass. Looking for a replacement "
-                            f"({attempt + 1}/{args.repo_retries})…")
+            # A repo dropped before anything was built cost one scouting pass:
+            # it does not use up a retry.
+            if outcome.early and early_drops < MAX_EARLY_DROPS:
+                early_drops += 1
+                board.print(f"↻ {c.repo} had no task worth building. Trying another repo "
+                            f"({early_drops}/{MAX_EARLY_DROPS} free replacements)…")
+            else:
+                if attempt < args.repo_retries:
+                    board.print(f"↻ {c.repo} did not pass. Looking for a replacement "
+                                f"({attempt + 1}/{args.repo_retries})…")
+                attempt += 1
             c = None
         return results
 
@@ -880,7 +950,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             _print(f"      {line}")
         for option in outcome.options:
             _print(f"      - {option}")
-    _print(f"\n{submitted}/{count} submitted; {shared.spent:g} of {total:g} shared tokens used.")
+    _print(f"\n{submitted}/{count} submitted; {shared.spent:g} of {shared.total:g} shared tokens used.")
     if STOP_REQUESTED.is_set():
         _print("Stopped by request. Run the batch again to resume from the saved steps.")
         return STOPPED_EXIT
@@ -1018,6 +1088,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fast", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--wait-timeout", type=int, default=180,
                    help="Minutes to wait for Shipd jobs per step (default 180)")
+    p.add_argument("--draft", default="",
+                   help="Fill this existing empty Shipd draft (id or page URL) instead of creating one")
 
     p = sub.add_parser(
         "batch",
@@ -1043,6 +1115,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait-timeout", type=int, default=180)
     p.add_argument("--repos", default="",
                    help="owner/name,… to start new contributions from when more are needed")
+    p.add_argument("--drafts", default="",
+                   help="Existing empty Shipd drafts (ids or page URLs, comma separated) to fill first. "
+                   "Untitled empty drafts on the account are reused anyway; SHIPD_REUSE_DRAFTS=0 turns that off")
 
     p = sub.add_parser(
         "create",

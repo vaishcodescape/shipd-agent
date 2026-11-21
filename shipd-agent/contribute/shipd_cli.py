@@ -103,6 +103,14 @@ class ShipdCliError(RuntimeError):
         self.output = output
 
     @property
+    def wait_timed_out(self) -> bool:
+        """`checks wait` gave up while jobs were still active. The CLI reports
+        its own timeout as a refusal (exit 1), not as 124."""
+        if tuple(self.args_list[:2]) != ("checks", "wait"):
+            return False
+        return self.exit_code == 124 or "timed out waiting" in (self.output or "").lower()
+
+    @property
     def transient(self) -> bool:
         """A network or server problem (or no answer) rather than a verdict."""
         wait = tuple(self.args_list[:2]) == ("checks", "wait")
@@ -128,6 +136,8 @@ class PaidStep:
     tokens: float | None
 
 
+# Prices as the challenge page lists them (2026-11-22).
+PRECHECKS = PaidStep("prechecks", 0.5)
 SCOPE_GATE = PaidStep("scope gate", 4)
 IMAGE_BUILD = PaidStep("image build", 0.5)
 QUALITY_CHECKS_STEP = PaidStep("quality checks", None)
@@ -195,6 +205,18 @@ def criterion_status(checks_view: Mapping[str, Any], criterion_id: str) -> str:
         if criterion.id == criterion_id:
             return "pending" if criterion.stale else normalize_status(criterion.status)
     return "pending"
+
+
+def prechecks_running(checks_view: Mapping[str, Any]) -> bool:
+    """A precheck stage is pending or running (`prechecks` is keyed by stage id;
+    older payloads were a list)."""
+    stages = checks_view.get("prechecks") or []
+    if isinstance(stages, Mapping):
+        stages = list(stages.values())
+    return any(
+        isinstance(stage, Mapping) and str(stage.get("status", "")).lower() in {"pending", "running"}
+        for stage in stages
+    )
 
 
 def trial_qa_status(checks_view: Mapping[str, Any]) -> str:
@@ -372,30 +394,111 @@ def find_challenge_id(payload: Any) -> str | None:
     return None
 
 
-def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
-    """Local fields missing or different in `problems pull --json`."""
+# What the challenge page marks required (*): without these it refuses every
+# check. The other fields (difficulty, estimatedLOC, approach, environment,
+# hint) are extras a quest may not keep, so a difference there is only reported.
+REQUIRED_TASK_FIELDS = ("title", "language", "category", "githubRepoUrl", "githubCommitHash")
+REQUIRED_CONTENT_FILES = ("description.md", "Dockerfile", "test.patch", "solution.patch")
+
+
+def _same_value(key: str, local: Any, saved: Any) -> bool:
+    if isinstance(local, str) and isinstance(saved, str):
+        local, saved = local.strip(), saved.strip()
+        if key == "githubRepoUrl":
+            def canonical(url: str) -> str:
+                return url.lower().rstrip("/").removesuffix(".git")
+
+            return canonical(local) == canonical(saved)
+        if key in ("language", "category", "githubCommitHash"):
+            return local.lower() == saved.lower()
+    return local == saved
+
+
+def _same_text(local: str, saved: Any) -> bool:
+    # The editor may normalise line endings and the final newline.
+    return isinstance(saved, str) and local.replace("\r\n", "\n").rstrip() == saved.replace("\r\n", "\n").rstrip()
+
+
+def field_differences(saved: Any, content_dir: Path) -> tuple[list[str], list[str]]:
+    """Local fields missing or different in `problems pull --json`:
+    (required ones, optional ones)."""
     saved = saved if isinstance(saved, Mapping) else {}
     task = saved.get("task") or {}
     files = saved.get("files") or {}
-    missing = []
+    required: list[str] = []
+    optional: list[str] = []
     task_path = content_dir / "task.json"
     try:
         local = json.loads(task_path.read_text(encoding="utf-8")) if task_path.is_file() else {}
     except ValueError:
         local = {}
     for key, value in local.items():
-        if value not in (None, "") and task.get(key) != value:
-            missing.append(key)
+        if value not in (None, "") and not _same_value(key, value, task.get(key)):
+            (required if key in REQUIRED_TASK_FIELDS else optional).append(key)
     for field_name, filename in CONTENT_FIELDS.items():
         path = content_dir / filename
         if path.is_file():
             local_text = path.read_text(encoding="utf-8")
-            saved_text = files.get(field_name) or ""
-            if local_text.strip() and (
-                not isinstance(saved_text, str) or local_text != saved_text.replace("\r\n", "\n")
-            ):
-                missing.append(filename)
-    return missing
+            if local_text.strip() and not _same_text(local_text, files.get(field_name) or ""):
+                (required if filename in REQUIRED_CONTENT_FILES else optional).append(filename)
+    return required, optional
+
+
+def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
+    """Required local fields missing or different in `problems pull --json`."""
+    return field_differences(saved, content_dir)[0]
+
+
+UNTITLED_DRAFT = "Untitled problem draft"
+
+
+def untitled_drafts(payload: Any) -> list[str]:
+    """Ids of the unarchived drafts the page's Create button left untitled,
+    oldest first, from `problems list --json`. Whether one is really empty is
+    for the caller to check with `problems pull`."""
+    items = payload
+    if isinstance(payload, Mapping):
+        items = next((payload[k] for k in ("problems", "items", "data") if isinstance(payload.get(k), list)), [])
+
+    def draft_id(raw: Mapping) -> str | None:
+        return next((found for k in ("_id", "id", "problemId", "challengeId")
+                     if (found := find_challenge_id(raw.get(k)))), None)
+
+    found = [
+        raw for raw in (items if isinstance(items, list) else [])
+        if isinstance(raw, Mapping)
+        and str(raw.get("status", "")).lower() == "draft"
+        and str(raw.get("title", "")).strip() == UNTITLED_DRAFT
+        and not raw.get("archived")
+        and draft_id(raw)
+    ]
+    found.sort(key=lambda raw: raw.get("_creationTime") or 0)
+    return [str(draft_id(raw)) for raw in found]
+
+
+def draft_is_empty(content: Any) -> bool:
+    """A draft nobody has written into: no files and no field but its title."""
+    if not isinstance(content, Mapping):
+        return False
+    task = content.get("task") or {}
+    return not (content.get("files") or {}) and not any(v for k, v in task.items() if k != "title")
+
+
+def image_failure(payload: Any) -> str:
+    """Why Shipd's image is unusable (build error or failed rebuild check), or ""."""
+    if not isinstance(payload, Mapping):
+        return ""
+    image = payload.get("image") or {}
+    build = payload.get("build") or {}
+    parts = []
+    if isinstance(build, Mapping) and build.get("error") and (
+        image.get("lastBuildFailedForCurrentInputs") or normalize_status(build.get("status")) == "fail"
+    ):
+        parts.append(f"Image build failed: {build['error']}")
+    if str(image.get("harborStatus") or "").lower() == "failed":
+        reason = image.get("harborFailureReason") or "; ".join(map(str, image.get("harborWarnings") or []))
+        parts.append(f"Rebuild check failed: {reason or 'no reason given'}")
+    return "\n".join(parts)
 
 
 def parse_json_output(text: str) -> Any:
@@ -437,8 +540,14 @@ class ShipdCli:
         runner: Runner = subprocess.run,
         timeout: int = DEFAULT_TIMEOUT_SEC,
         sleep: Callable[[float], None] = time.sleep,
+        use_general_tokens: bool | None = None,
     ) -> None:
         self.binary = binary or os.getenv("SHIPD_CLI", "").strip() or "shipd"
+        # The page's "use tokens instead" toggle: charge general tokens, not
+        # revision tokens (SHIPD_USE_GENERAL_TOKENS=1).
+        if use_general_tokens is None:
+            use_general_tokens = os.getenv("SHIPD_USE_GENERAL_TOKENS", "").strip().lower() in {"1", "true", "yes"}
+        self.use_general_tokens = use_general_tokens
         self.quest = quest
         self.runner = runner
         self.timeout = timeout
@@ -489,6 +598,9 @@ class ShipdCli:
         if not json_output:
             return result.stdout
         return parse_json_output(result.stdout or "")
+
+    def _charged(self, args: list[str]) -> list[str]:
+        return args + ["--use-general-tokens"] if self.use_general_tokens else args
 
     @staticmethod
     def _require(confirmed: bool, step: PaidStep) -> None:
@@ -543,7 +655,7 @@ class ShipdCli:
             timeout=timeout_min * 60 + 60,
         )
 
-    # --- draft content (free, reversible) -----------------------------------
+    # --- draft content and prechecks (reversible) ----------------------------
 
     def create(self, content_dir: Path) -> Any:
         return self._run(["problems", "create", "-d", str(content_dir)])
@@ -552,13 +664,13 @@ class ShipdCli:
         return self._run(["problems", "push", challenge_id, "-d", str(content_dir)])
 
     def run_prechecks(self, challenge_id: str) -> Any:
-        return self._run(["checks", "run-prechecks", challenge_id])
+        return self._run(self._charged(["checks", "run-prechecks", challenge_id]))
 
     # --- token-spending ------------------------------------------------------
 
     def run_scope_gate(self, challenge_id: str, *, confirmed: bool = False) -> Any:
         self._require(confirmed, SCOPE_GATE)
-        return self._run(["checks", "run-scope-gate", challenge_id])
+        return self._run(self._charged(["checks", "run-scope-gate", challenge_id]))
 
     def image_build(self, challenge_id: str, *, confirmed: bool = False) -> Any:
         self._require(confirmed, IMAGE_BUILD)
@@ -566,13 +678,13 @@ class ShipdCli:
 
     def run_all_checks(self, challenge_id: str, *, confirmed: bool = False) -> Any:
         self._require(confirmed, QUALITY_CHECKS_STEP)
-        return self._run(["checks", "run-all", challenge_id])
+        return self._run(self._charged(["checks", "run-all", challenge_id]))
 
     def run_check(self, challenge_id: str, check: str, *, confirmed: bool = False) -> Any:
         if check not in QUALITY_CHECKS:
             raise ValueError(f"Unknown check {check!r} (expected one of {', '.join(QUALITY_CHECKS)})")
         self._require(confirmed, QUALITY_CHECKS_STEP)
-        return self._run(["checks", "run-check", challenge_id, "--check", check])
+        return self._run(self._charged(["checks", "run-check", challenge_id, "--check", check]))
 
     def runs_start(
         self,
@@ -586,11 +698,11 @@ class ShipdCli:
         args = ["runs", "start", challenge_id, "--mix", format_mix(mix)]
         if batch_name:
             args += ["--batch-name", batch_name]
-        return self._run(args)
+        return self._run(self._charged(args))
 
     def run_trial_qa(self, challenge_id: str, *, confirmed: bool = False) -> Any:
         self._require(confirmed, TRIAL_QA)
-        return self._run(["checks", "run-trial-qa", challenge_id])
+        return self._run(self._charged(["checks", "run-trial-qa", challenge_id]))
 
     def submit(
         self,
