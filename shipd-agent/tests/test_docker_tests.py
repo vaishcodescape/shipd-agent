@@ -306,10 +306,16 @@ class DockerEnvTests(unittest.TestCase):
         helper.write_text("#!/bin/sh\n")
         helper.chmod(0o755)
         env = self.env((self.helpers, self.root / "missing"))
-        self.assertEqual(env["PATH"], f"/usr/bin{os.pathsep}{self.helpers}")
+        self.assertEqual(env["PATH"], f"{self.helpers}{os.pathsep}/usr/bin")
         self.assertEqual(env["DOCKER_CONFIG"], str(self.config))
         self.assertEqual(env["DOCKER_BUILDKIT"], "1")
         self.assertEqual(env["BUILDKIT_PROGRESS"], "plain")
+
+    def test_buildkit_stays_on_when_the_caller_turned_it_off(self) -> None:
+        with patch("review.docker_tests.DOCKER_HELPER_DIRS", ()), \
+                patch("review.docker_tests.Path.home", return_value=self.home):
+            env = docker_env({"PATH": "/usr/bin", "DOCKER_BUILDKIT": "0", "DOCKER_CONFIG": str(self.config)})
+        self.assertEqual(env["DOCKER_BUILDKIT"], "1")
 
     def test_drops_a_helper_that_cannot_run(self) -> None:
         env = self.env((self.helpers,))

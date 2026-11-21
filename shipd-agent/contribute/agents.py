@@ -263,13 +263,14 @@ workspace there can take hours and is the usual reason creation looks stuck:
   Compile only the one package the task touches, and only when that package is
   small. If the build is killed (exit 137), set a lower job count (for example
   ENV CARGO_BUILD_JOBS=1) rather than compiling more of the repo.
-- Call build_image once. The same Dockerfile is not built again; editing source
-  does not require a rebuild, because run_in_container copies the working tree
-  over /app. Call build_image again only after you change the Dockerfile.
+- The image is built from the clean commit, not from files you edit afterwards.
+  Editing source does not require a rebuild: run_in_container copies the
+  working tree over /app.
 
-Steps: read the build/test config, write the Dockerfile with write_artifact, call
-build_image until it exits 0, then use run_in_container to run the existing
-tests of the subsystems listed below offline.
+Steps: read the build/test config, write the Dockerfile with write_artifact,
+then call build_image once. If its first line is not "docker build exit 0",
+change the Dockerfile and call build_image once more. Then use run_in_container
+to run the existing tests of the subsystems listed below offline.
 
 Finish with notes: the exact command(s) that run the relevant existing tests with
 JUnit output, which existing tests are flaky/need network/are broken at base (they

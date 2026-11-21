@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -111,20 +112,28 @@ def _sanitized_docker_config(source: Path, missing: list[str]) -> Path:
             for registry, helper in (config.get("credHelpers") or {}).items()
             if f"docker-credential-{helper}" not in missing
         }
-        (target / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        payload = json.dumps(config, indent=2)
+        destination = target / "config.json"
+        temporary = destination.with_suffix(".json.tmp")
+        temporary.write_text(payload, encoding="utf-8")
+        os.replace(temporary, destination)
         return target
 
 
 def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """Environment for `docker …` that can always resolve credential helpers."""
     env = dict(os.environ if base is None else base)
-    # Content-addressed layers. Without BuildKit, COPY is keyed by file
-    # metadata, so a later `git checkout` rebuilds the dependency compile.
-    env.setdefault("DOCKER_BUILDKIT", "1")
+    # Content-addressed layers, even if the caller left the legacy builder on.
+    # Without BuildKit, COPY is keyed by file metadata, so a later checkout
+    # rebuilds the dependency compile. A Dockerfile outside the context also
+    # requires BuildKit.
+    env["DOCKER_BUILDKIT"] = "1"
     env.setdefault("BUILDKIT_PROGRESS", "plain")
-    parts = env.get("PATH", "").split(os.pathsep)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    # Prepend, so a broken docker-credential-* earlier on PATH is not the one
+    # `which` finds while Desktop's helper sits unused at the end.
     extra = [str(d) for d in DOCKER_HELPER_DIRS if d.is_dir() and str(d) not in parts]
-    env["PATH"] = os.pathsep.join([p for p in parts if p] + extra)
+    env["PATH"] = os.pathsep.join(extra + parts)
     config_dir = _docker_config_dir(env)
     try:
         config = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
@@ -135,7 +144,11 @@ def docker_env(base: dict[str, str] | None = None) -> dict[str, str]:
         try:
             env["DOCKER_CONFIG"] = str(_sanitized_docker_config(config_dir, missing))
         except (OSError, ValueError):
-            pass
+            # A helper that cannot run fails the pull. Dropping the store is
+            # safer than keeping credsStore after the sanitized copy failed.
+            fallback = Path(tempfile.mkdtemp(prefix="shipd-docker-config-"))
+            (fallback / "config.json").write_text("{}\n", encoding="utf-8")
+            env["DOCKER_CONFIG"] = str(fallback)
     return env
 
 
