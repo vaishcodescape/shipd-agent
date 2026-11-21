@@ -140,5 +140,45 @@ class CleanupTests(unittest.TestCase):
         ensure_clone(self.c, url="file:///nonexistent", log=lambda m: None)
 
 
+    def upstream(self) -> Path:
+        upstream = Path(self.tmp.name) / "upstream"
+        upstream.mkdir()
+        git(upstream, "init", "-q")
+        git(upstream, "config", "uploadpack.allowAnySHA1InWant", "true")
+        (upstream / "a.txt").write_text("base\n")
+        git(upstream, "add", ".")
+        git(upstream, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        self.c.base_commit = git(upstream, "rev-parse", "HEAD")
+        return upstream
+
+    def test_a_failed_fetch_leaves_no_half_clone_behind(self) -> None:
+        upstream = self.upstream()
+        with self.assertRaises(subprocess.CalledProcessError):
+            ensure_clone(self.c, url="file:///nonexistent", log=lambda m: None)
+        self.assertFalse(self.c.repo_dir.exists())
+        ensure_clone(self.c, url=f"file://{upstream}", log=lambda m: None)
+        self.assertEqual(git(self.c.repo_dir, "rev-parse", "HEAD"), self.c.base_commit)
+
+    def test_a_clone_with_no_commit_is_fetched_again(self) -> None:
+        # What an interrupted fetch left before this was checked: .git, no HEAD.
+        upstream = self.upstream()
+        self.c.repo_dir.mkdir(parents=True)
+        git(self.c.repo_dir, "init", "-q")
+        ensure_clone(self.c, url=f"file://{upstream}", log=lambda m: None)
+        self.assertEqual((self.c.repo_dir / "a.txt").read_text(), "base\n")
+
+    def test_git_commands_have_a_time_limit(self) -> None:
+        self.c.base_commit = "abc"
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append(kwargs.get("timeout"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch("contribute.cleanup.subprocess.run", side_effect=run):
+            ensure_clone(self.c, url="file:///x", log=lambda m: None)
+        self.assertTrue(seen and all(seen))
+
+
 if __name__ == "__main__":
     unittest.main()

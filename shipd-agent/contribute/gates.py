@@ -76,7 +76,8 @@ def strip_ansi(text: str) -> str:
 
 
 def docker_infrastructure_error(code: int | None, output: str) -> bool:
-    return code in {124, 137} or (code == 127 and "[Errno 2]" in output and "'docker'" in output) or any(
+    # 125: `docker run` itself failed, before the container's command ran.
+    return code in {124, 125, 137} or (code == 127 and "[Errno 2]" in output and "'docker'" in output) or any(
         marker in output.lower() for marker in (
             "docker daemon", "docker api at", "error during connect", "no space left on device",
         )
@@ -111,9 +112,24 @@ QUEST_PATH_RE = re.compile(r"(^|/)[^/]*(challenge|quest|olympus)[^/]*(/|$)", re.
 LOCKFILE_RE = re.compile(
     r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|"
     r"Cargo\.lock|go\.sum|composer\.lock)$"
-    r"|(^|/)(node_modules|vendor|dist|build|target|__pycache__)/",
+    r"|(^|/)(node_modules|__pycache__)/",
     re.I,
 )
+# Build output only where the repo ignores it: src/build/index.ts and a
+# tracked vendor/ are source.
+BUILD_DIR_RE = re.compile(r"(^|/)(vendor|dist|build|target)/", re.I)
+
+
+def git_ignored(repo_dir: Path, path: str) -> bool:
+    """Whether the repo's ignore rules cover ``path`` (True when it can't be asked)."""
+    if not (repo_dir / ".git").exists():
+        return True
+    try:
+        result = subprocess.run(["git", "check-ignore", "-q", "--no-index", "--", path], cwd=repo_dir,
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return result.returncode != 1
 DIFF_FILE_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.M)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 MAX_PATCH_BYTES = 6 * 1024 * 1024
@@ -314,7 +330,10 @@ def patches_gate(c: Contribution) -> GateResult:
                      "No files or directories named challenge, quest or olympus.")
         if QUEST_WORD_RE.search(added_lines(patch)):
             gate.add("BLOCKER", f"Quest leak in {name} content", "mentions Shipd/Olympus")
-        generated = [f for f in files if LOCKFILE_RE.search(f)]
+        generated = [
+            f for f in files
+            if LOCKFILE_RE.search(f) or (BUILD_DIR_RE.search(f) and git_ignored(c.repo_dir, f))
+        ]
         if generated:
             gate.add("MAJOR", f"Generated files or lockfiles in {name}", ", ".join(generated),
                      "Keep lockfiles, build output and vendored deps out of the patches.")

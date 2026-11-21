@@ -38,7 +38,7 @@ def _env_int(name: str, default: int) -> int:
 # bound LLM spend and time). Sized for a TypeScript/Python submission built in
 # about 30 minutes. Override with the CONTRIB_*_MAX_STEPS env vars.
 def step_budget(phase: str) -> int:
-    defaults = {"ideation": 15, "environment": 15, "solution": 45, "tests": 30, "fix": 20}
+    defaults = {"ideation": 15, "environment": 15, "solution": 45, "tests": 30, "fix": 30}
     return _env_int(f"CONTRIB_{phase.upper()}_MAX_STEPS", defaults[phase])
 
 

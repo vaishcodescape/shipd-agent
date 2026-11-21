@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -80,6 +81,10 @@ MIN_BUILD_SECONDS = 900
 MIN_GATE_SECONDS = 900
 # Runs of an agent that ended without the file its phase exists to produce.
 PHASE_ATTEMPTS = 2
+# What a fix round may change; a round that leaves the checks failing where
+# they passed before is undone from a copy of these.
+SNAPSHOT_ARTIFACTS = ("description.md", "Dockerfile", "task.json", "test.patch", "solution.patch")
+SNAPSHOT_NOTES = ("idea", "test_files", "solution_files")
 
 
 def create_minutes() -> float:
@@ -464,22 +469,55 @@ class Creator:
         self.c.artifact("approach.md").write_text(docs.approach.strip() + "\n", encoding="utf-8")
         self.c.artifact("environment.md").write_text(docs.environment.strip() + "\n", encoding="utf-8")
 
-    def critique(self, gate_results: list[GateResult]) -> Critique:
+    def critique(self, gate_results: list[GateResult], previous: list[str] | None = None) -> Critique:
         user = (
             f"Task prompt:\n{self.description()}\n\n"
             f"Local gate results:\n{format_gates(gate_results)}\n\n"
             f"test.patch:\n{_excerpt(self.c.artifact('test.patch').read_text(encoding='utf-8'))}\n\n"
             f"solution.patch:\n{_excerpt(self.c.artifact('solution.patch').read_text(encoding='utf-8'))}"
         )
+        if previous:
+            # Without this every round reads the patches afresh and finds a new
+            # list of things to harden, so the fix rounds never converge.
+            user += (
+                "\n\nYou raised these last round and a repair was made since:\n- " + "\n- ".join(previous)
+                + "\nCheck each against the patches as they are now and report it again only if it still "
+                "holds. Mark a new issue blocking only when you can name a concrete solution the tests "
+                "would grade wrongly; further hardening of tests that already grade correctly is not blocking."
+            )
         return self.llm.structured(Critique, CRITIC_SYSTEM, user)
 
     def fix_seconds(self, rounds_left: int) -> float:
         """A fix round's share: at least the "fix" phase share, or an even split
-        of what is left (minus a final gate run) when a resume left more."""
-        spread = (self.time_left() - FINAL_GATE_RESERVE_SEC) / max(1, rounds_left)
+        of what is left, overtime included (minus a final gate run)."""
+        spread = (self.overtime_left() - FINAL_GATE_RESERVE_SEC) / max(1, rounds_left)
         return max(self.phase_seconds("fix"), min(spread, MAX_FIX_SECONDS))
 
+    def _snapshot(self) -> dict:
+        """The content as it is now, to put back if a fix round makes it worse."""
+        with self._files_lock:
+            return {
+                "artifacts": {
+                    name: self.c.artifact(name).read_bytes()
+                    for name in SNAPSHOT_ARTIFACTS if self.c.artifact(name).is_file()
+                },
+                "notes": {key: copy.deepcopy(self.notes[key]) for key in SNAPSHOT_NOTES if key in self.notes},
+            }
+
+    def _restore(self, snapshot: dict) -> None:
+        with self._files_lock:
+            for name in SNAPSHOT_ARTIFACTS:
+                path = self.c.artifact(name)
+                if name in snapshot["artifacts"]:
+                    path.write_bytes(snapshot["artifacts"][name])
+                else:
+                    path.unlink(missing_ok=True)
+            self.notes.update(copy.deepcopy(snapshot["notes"]))
+            self.save_notes()
+        self.ws.reset_clean()
+
     def fix(self, issues: list[str], *, rounds_left: int = 1) -> None:
+        before = self._snapshot()
         # The patches hold all the work; leftovers from a crashed round would
         # make them fail to apply.
         self.ws.reset_clean()
@@ -489,13 +527,26 @@ class Creator:
             "fix",
             self.ws.read_tools() + self.ws.write_tools() + self.ws.container_tools(with_build=True),
             REPAIR_SYSTEM,
-            f"Task prompt:\n{self.description()}\n\nFix every one of these findings:\n- "
+            f"Task prompt:\n{self.description()}\n\nFix these findings, in this order:\n- "
             + "\n- ".join(issues)
-            + "\n\nRun ./test.sh base and new in the container when done; both must pass.",
+            + "\n\nA failing ./test.sh comes first: get base and new passing with the solution before "
+            "anything else. Then take one finding at a time and rerun the tests it touches before the "
+            "next, so the suite is never left half edited: a repair that ends with a failing suite is "
+            "thrown away whole. Run ./test.sh base and new in the container when done; both must pass.",
             max_steps=step_budget("fix"),
             max_seconds=self.fix_seconds(rounds_left),
         )
         self.package()
+        # An agent stopped mid-rewrite can leave no runner or no solution at all.
+        lost = [
+            what for what, missing in (
+                ("test.sh", "test.sh" not in self.notes.get("test_files", [])),
+                ("the solution", not self.notes.get("solution_files")),
+            ) if missing
+        ]
+        if lost:
+            self.log(f"The fix round removed {' and '.join(lost)}; keeping the content from before it.")
+            self._restore(before)
 
     # --- driver ------------------------------------------------------------------
 
@@ -577,6 +628,14 @@ class Creator:
             self.progress("idea")
             self.log("Scouting the repo for task ideas…")
             ideas = self.notes.get("ideas") or self.ideate()
+            if not ideas:
+                # A scout cut off by its budget leaves notes too thin to turn
+                # into ideas: that says nothing about the repo.
+                self.log("The scout came back with no idea; scouting once more…")
+                ideas = self.ideate()
+            if not ideas:
+                return CreateResult(False, "The scout found no idea in this repo (two passes).",
+                                    retry_repo=True, early=True)
             self.notes["ideas"] = ideas
             self.save_notes()
             choice = self.pick(ideas)
@@ -667,14 +726,14 @@ class Creator:
 
         return self.self_check()
 
-    def _check_round(self) -> tuple[list[GateResult], Critique]:
+    def _check_round(self, previous: list[str] | None = None) -> tuple[list[GateResult], Critique]:
         """One round's local gates and critique, side by side.
 
         The critic reads the prompt and the patches, not the Docker runs, so
         it does not wait for them; it is told what the static checks found.
         """
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="critic") as pool:
-            critique = pool.submit(lambda: self.critique(run_static_gates(self.c)))
+            critique = pool.submit(lambda: self.critique(run_static_gates(self.c), previous))
             results = self.gates(
                 self.c, deadline=self._keep_docker(MIN_GATE_SECONDS) if self.deadline is not None else None,
                 log=self.log,
@@ -691,10 +750,14 @@ class Creator:
         gate_issues: list[str] = []
         prompt_issues: list[str] = []
         code_issues: list[str] = []
+        # What the critic asked for last round, and the last content whose
+        # gates passed (with that round's findings).
+        asked: list[str] = []
+        passing: tuple[dict, list[str], list[str], list[str]] | None = None
         self.progress("self_check")
         for round_no in range(self.critic_rounds + 1):
             self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
-            results, critique = self._check_round()
+            results, critique = self._check_round(asked)
             if not gates_passed(results) and any(r.infrastructure_error for r in results):
                 return CreateResult(False, "Local Docker checks interrupted; resume to retry:\n" + format_gates(results),
                                     transient=True)
@@ -714,6 +777,19 @@ class Creator:
             ]
             self.notes["last_critique"] = critique.model_dump()
             self.save_notes()
+            asked = [f"[{i.area}] {i.problem}" for i in critique.blocking]
+            undone = ""
+            if gates_passed(results):
+                passing = (self._snapshot(), list(prompt_issues), list(code_issues), list(asked))
+            elif passing is not None:
+                # The repair broke checks that passed: go back to the content
+                # that passed them rather than stop on (or build on) the wreck.
+                undone = gate_issues[0][:600]
+                self.log("The last fix round left the local checks failing; going back to the content that passed.")
+                snapshot = passing[0]
+                prompt_issues, code_issues, asked = (list(found) for found in passing[1:])
+                self._restore(snapshot)
+                gate_issues, docker_issues = [], []
             if gates_passed(results) and not critique.blocking:
                 from contribute.pipeline import artifacts_hash
 
@@ -749,7 +825,11 @@ class Creator:
                 self.note(environment=self.environment("\n".join(docker_issues)))
             if code_issues:
                 self.log(f"Fixing {len(code_issues)} finding(s)…")
-                self.fix(code_issues, rounds_left=self.critic_rounds - round_no)
+                retry = [
+                    "[repair] The previous repair of these findings was discarded because it left the "
+                    f"checks failing: {undone}. Change less at a time and rerun the tests as you go."
+                ] if undone else []
+                self.fix(code_issues + retry, rounds_left=self.critic_rounds - round_no)
 
         remaining = list(dict.fromkeys(gate_issues + prompt_issues + code_issues))
         return CreateResult(

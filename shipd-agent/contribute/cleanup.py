@@ -171,6 +171,9 @@ def free_disk_warning(path: Path) -> str | None:
     )
 
 
+CLONE_TIMEOUT_SEC = 300
+
+
 def ensure_clone(c: Contribution, *, url: str = "", log: Callable[[str], None] = print) -> None:
     """Fetch the base commit again if release_disk removed the clone.
 
@@ -178,14 +181,25 @@ def ensure_clone(c: Contribution, *, url: str = "", log: Callable[[str], None] =
     solution) never lands in .git, same as the original single-branch clone.
     """
     if (c.repo_dir / ".git").exists():
-        return
-    log(f"Fetching {c.repo} at {c.base_commit[:12]} again (the clone was cleaned up after submit)…")
+        head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=c.repo_dir,
+                              capture_output=True, text=True, timeout=60)
+        if head.returncode == 0:
+            return
+        # A fetch that failed or was interrupted left a repo with no commit;
+        # taken for a clone, every later git and Docker step fails on it.
+        shutil.rmtree(c.repo_dir, ignore_errors=True)
+    log(f"Fetching {c.repo} at {c.base_commit[:12]} again (the clone was cleaned up)…")
     c.repo_dir.mkdir(parents=True, exist_ok=True)
     url = url or f"https://github.com/{c.repo}.git"
-    for args in (
-        ["init", "-q"],
-        ["remote", "add", "origin", url],
-        ["fetch", "-q", "--depth", "1", "origin", c.base_commit],
-        ["checkout", "-q", "FETCH_HEAD"],
-    ):
-        subprocess.run(["git", *args], cwd=c.repo_dir, check=True, capture_output=True, text=True)
+    try:
+        for args in (
+            ["init", "-q"],
+            ["remote", "add", "origin", url],
+            ["fetch", "-q", "--depth", "1", "origin", c.base_commit],
+            ["checkout", "-q", "FETCH_HEAD"],
+        ):
+            subprocess.run(["git", *args], cwd=c.repo_dir, check=True, capture_output=True, text=True,
+                           timeout=CLONE_TIMEOUT_SEC)
+    except (subprocess.SubprocessError, OSError):
+        shutil.rmtree(c.repo_dir, ignore_errors=True)
+        raise
