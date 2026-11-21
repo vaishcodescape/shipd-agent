@@ -352,11 +352,16 @@ def discover(
     min_stars: int = 500,
     max_stars: int = 60_000,
     exclude: set[str] | None = None,
+    skip: set[str] | None = None,
     gh_json: GhJson = _default_gh_json,
     log: Callable[[str], None] = print,
 ) -> list[RepoCandidate]:
-    """Search, measure and rank. Rejected repos are kept with their reason."""
+    """Search, measure and rank. Rejected repos are kept with their reason.
+
+    ``skip`` repos (measured in an earlier round) are dropped unmeasured.
+    """
     exclude = {r.lower() for r in (exclude or set())}
+    skip = {r.lower() for r in (skip or set())}
     candidates: list[RepoCandidate] = []
     for language in languages:
         log(f"Searching {language} repos ({min_stars}–{max_stars} stars, active in the last year)…")
@@ -366,6 +371,7 @@ def discover(
             )
         except RuntimeError as exc:
             log(f"  search failed: {exc}")
+    candidates = [c for c in candidates if c.repo not in skip]
     for candidate in candidates:
         if candidate.repo in exclude:
             candidate.rejected = "already used by one of your contributions"
@@ -384,6 +390,39 @@ def discover(
         except RuntimeError as exc:
             log(f"  {candidate.repo}: issues unavailable ({exc})")
         log(f"  {candidate.repo}: depth {candidate.depth.score}, {len(candidate.opportunities)} open feature request(s) without PRs")
+    return sorted(candidates, key=lambda c: c.score, reverse=True)
+
+
+def discover_enough(
+    need: int,
+    languages: list[str],
+    *,
+    per_language: int = 8,
+    max_per_language: int = 64,
+    exclude: set[str] | None = None,
+    gh_json: GhJson = _default_gh_json,
+    log: Callable[[str], None] = print,
+) -> list[RepoCandidate]:
+    """Search GitHub wider until ``need`` usable repos turn up.
+
+    Most top results are too thin or already used, so one fixed page can come
+    back with nothing usable. Each round doubles the page and measures only the
+    repos not seen yet; it stops at ``max_per_language`` or when GitHub has no
+    more matches.
+    """
+    candidates: list[RepoCandidate] = []
+    limit = per_language
+    while True:
+        found = discover(
+            languages, per_language=limit, exclude=exclude, skip={c.repo for c in candidates},
+            gh_json=gh_json, log=log,
+        )
+        candidates += found
+        usable = sum(1 for c in candidates if not c.rejected)
+        if usable >= need or not found or limit >= max_per_language:
+            break
+        limit = min(limit * 2, max_per_language)
+        log(f"{usable} of {need} usable repo(s) so far; searching wider ({limit} per language)…")
     return sorted(candidates, key=lambda c: c.score, reverse=True)
 
 
@@ -428,14 +467,21 @@ def save_discovery(candidates: list[RepoCandidate], languages: list[str]) -> Non
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
-def cached_repo_ranking(*, now: datetime | None = None) -> list[str] | None:
-    """Ranked, non-rejected repos from a discovery run under a day old."""
+def cached_repo_ranking(
+    *, languages: list[str] | None = None, now: datetime | None = None
+) -> list[str] | None:
+    """Ranked, non-rejected repos from a discovery run under a day old.
+
+    None when there is no such run, or it did not search all of ``languages``.
+    """
     path = cache_path()
     if not path.is_file():
         return None
     payload = json.loads(path.read_text(encoding="utf-8"))
     at = datetime.fromisoformat(payload["at"])
     if (now or datetime.now(timezone.utc)) - at > CACHE_MAX_AGE:
+        return None
+    if languages and not set(languages) <= set(payload.get("languages") or []):
         return None
     # A ranking from before the language list changed can hold Rust or Go repos.
     return [

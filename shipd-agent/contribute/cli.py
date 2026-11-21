@@ -489,16 +489,21 @@ def cmd_discover(args: argparse.Namespace, cli: ShipdCli) -> int:
 
 
 def discovered_repos(need: int, *, used: set[str]) -> list[str]:
-    """The top ``need`` discovered repos not used yet (cached for a day)."""
-    from contribute.discover import cached_repo_ranking, discover, save_discovery
+    """Unused discovered repos, best first: ``need`` of them plus any spares.
 
-    ranking = cached_repo_ranking()
-    if ranking is None:
-        _print("Discovering repos deep enough for Olympus difficulty…")
-        candidates = discover(ALL_LANGUAGES, per_language=8, exclude=used, log=_print)
+    A discovery under a day old is reused while it still holds ``need`` unused
+    repos; otherwise GitHub is searched again, wider until enough turn up.
+    Spares stand in for repos that fail the eligibility check or the clone.
+    """
+    from contribute.discover import cached_repo_ranking, discover_enough, save_discovery
+
+    ranking = [r for r in cached_repo_ranking(languages=ALL_LANGUAGES) or [] if r not in used]
+    if len(ranking) < need:
+        _print("Searching GitHub for repos deep enough for Olympus difficulty…")
+        candidates = discover_enough(need, ALL_LANGUAGES, exclude=used, log=_print)
         save_discovery(candidates, ALL_LANGUAGES)
         ranking = [c.repo for c in candidates if not c.rejected]
-    return [repo for repo in ranking if repo not in used][:need]
+    return ranking
 
 
 def needs_content(c: Contribution) -> bool:
@@ -579,7 +584,11 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         if not repo_list:
             used = {c.repo for c in list_contributions()}
             repo_list = discovered_repos(need, used=used)
-            _print("Using discovered repos: " + (", ".join(repo_list) or "none found"))
+            spares = len(repo_list) - need
+            _print(
+                "Using discovered repos: " + (", ".join(repo_list[:need]) or "none found")
+                + (f" (+{spares} spare if any are skipped)" if spares > 0 else "")
+            )
         for repo in repo_list:
             if len(chosen) >= count:
                 break

@@ -15,6 +15,7 @@ from contribute.discover import (
     cached_repo_ranking,
     classify_issue,
     discover,
+    discover_enough,
     measure_depth,
     save_discovery,
     search_repos,
@@ -172,6 +173,48 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(ranked[0].opportunities[0].title, "Add distinct aggregations")
 
 
+def paged_gh(search_rows, trees):
+    """Fake `gh` whose search honours --limit, like GitHub's ranked pages."""
+    calls = []
+
+    def gh_json(args):
+        calls.append(args)
+        if args[:2] == ["search", "repos"]:
+            return search_rows[: int(args[args.index("--limit") + 1])]
+        if args[0] == "api" and "/git/trees/" in args[1]:
+            repo = args[1].split("/")[1] + "/" + args[1].split("/")[2]
+            return {"tree": [{"path": p, "type": "blob"} for p in trees[repo]], "truncated": False}
+        if args[:2] == ["api", "graphql"]:
+            return {"data": {"repository": {"issues": {"nodes": []}}}}
+        raise AssertionError(args)
+
+    gh_json.calls = calls  # type: ignore[attr-defined]
+    return gh_json
+
+
+class DiscoverEnoughTests(unittest.TestCase):
+    def test_searches_wider_until_enough_usable_repos(self) -> None:
+        rows = [row(f"thin/lib{i}") for i in range(4)] + [row("deep/a"), row("deep/b")]
+        trees = {f"thin/lib{i}": py_tree(40, 10, 2) for i in range(4)}
+        trees |= {"deep/a": py_tree(1500, 300, 10), "deep/b": py_tree(800, 100, 8)}
+        gh = paged_gh(rows, trees)
+        ranked = discover_enough(2, ["Python"], per_language=2, gh_json=gh, log=lambda m: None)
+        self.assertEqual([c.repo for c in ranked if not c.rejected], ["deep/a", "deep/b"])
+        limits = [a[a.index("--limit") + 1] for a in gh.calls if a[:2] == ["search", "repos"]]
+        self.assertEqual(limits, ["2", "4", "8"])
+        # Each repo's tree is fetched once, not once per round.
+        trees_fetched = [a[1] for a in gh.calls if a[0] == "api" and "/git/trees/" in a[1]]
+        self.assertEqual(len(trees_fetched), len(set(trees_fetched)))
+        self.assertEqual(len(ranked), 6)
+
+    def test_stops_when_github_has_no_more(self) -> None:
+        gh = paged_gh([row("thin/lib")], {"thin/lib": py_tree(40, 10, 2)})
+        ranked = discover_enough(3, ["Python"], per_language=1, max_per_language=64,
+                                 gh_json=gh, log=lambda m: None)
+        self.assertEqual([c.repo for c in ranked if not c.rejected], [])
+        self.assertEqual(sum(1 for a in gh.calls if a[:2] == ["search", "repos"]), 2)
+
+
 class CacheTests(unittest.TestCase):
     def test_cache_fresh_then_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CONTRIBUTIONS_DIR": tmp}):
@@ -189,6 +232,12 @@ class CacheTests(unittest.TestCase):
                                            default_branch="main", pushed_at="2026-11-01T00:00:00Z")
             save_discovery(candidates + [rust], ["Python", "Rust"])
             self.assertEqual(cached_repo_ranking(), ["deep/engine"])
+
+    def test_cache_from_other_languages_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"CONTRIBUTIONS_DIR": tmp}):
+            save_discovery([], ["Rust"])
+            self.assertEqual(cached_repo_ranking(), [])
+            self.assertIsNone(cached_repo_ranking(languages=["TypeScript", "Python"]))
 
 
 class IdeaDifficultyTests(unittest.TestCase):
