@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -42,6 +43,7 @@ from contribute.shipd_cli import (
     extract_feedback,
     criterion_status,
     find_challenge_id,
+    find_draft_by_title,
     image_status_word,
     normalize_status,
     parse_agent_runs,
@@ -50,7 +52,7 @@ from contribute.shipd_cli import (
     trial_qa_status,
     unsaved_fields,
 )
-from contribute.state import Contribution
+from contribute.state import Contribution, StopRequested, raise_if_stopped
 
 if TYPE_CHECKING:
     from contribute.create import CreateResult
@@ -74,6 +76,8 @@ ROLLOUT_CRITERIA = (
 )
 
 DEFAULT_MAX_ROUNDS = 40
+# Longest single `checks wait`; the wait loops until wait_timeout_min.
+WAIT_CHUNK_MIN = 10
 EXIT_WAIT_NOTES = {1: "something finished as failed", 124: "timed out"}
 
 
@@ -179,6 +183,8 @@ class Outcome:
     options: list[str] = field(default_factory=list)
     retry_repo: bool = False
     pending: bool = False
+    # Docker, network or server trouble: resuming the same contribution can get past it.
+    transient: bool = False
 
 
 CONTINUE = Outcome(done=False)
@@ -229,15 +235,28 @@ class Pipeline:
 
     def _wait(self) -> None:
         self.log(f"Waiting for Shipd (up to {self.wait_timeout_min} min)…")
-        try:
-            self.cli.wait(self.c.challenge_id, timeout_min=self.wait_timeout_min)
-        except ShipdCliError as exc:
-            # 1: a check or run finished as failed (a failed rollout is often
-            # the goal); 124: still running. Either way the next round reads
-            # Shipd's verdicts instead of stopping on the exit code.
-            if exc.exit_code not in (1, 124):
-                raise
-            self.log(f"Wait ended ({EXIT_WAIT_NOTES[exc.exit_code]}); reading Shipd's verdicts.")
+        # In chunks, so a stop request is noticed within WAIT_CHUNK_MIN.
+        deadline = time.monotonic() + self.wait_timeout_min * 60
+        while True:
+            raise_if_stopped()
+            chunk = max(1, min(WAIT_CHUNK_MIN, round((deadline - time.monotonic()) / 60)))
+            started = time.monotonic()
+            try:
+                self.cli.wait(self.c.challenge_id, timeout_min=chunk)
+                return
+            except ShipdCliError as exc:
+                # Only a wait that used its chunk is "still running"; a quick
+                # 124 would otherwise poll Shipd in a tight loop.
+                used_chunk = time.monotonic() - started >= chunk * 60 - 30
+                if exc.exit_code == 124 and used_chunk and time.monotonic() < deadline - 30:
+                    continue
+                # 1: a check or run finished as failed (a failed rollout is often
+                # the goal); 124: still running. Either way the next round reads
+                # Shipd's verdicts instead of stopping on the exit code.
+                if exc.exit_code not in (1, 124):
+                    raise
+                self.log(f"Wait ended ({EXIT_WAIT_NOTES[exc.exit_code]}); reading Shipd's verdicts.")
+                return
 
     def _paid(
         self,
@@ -261,6 +280,7 @@ class Pipeline:
                     "Change the content in artifacts/ to run it again.",
                 ],
             )
+        raise_if_stopped()
         if not self.gate.approve(step, tokens):
             return Outcome(done=True, message=f"Stopped before {step} (not approved).")
         try:
@@ -364,6 +384,9 @@ class Pipeline:
         if c.gates.get("content") != current or c.gates.get("infrastructure_error"):
             self.log("Running local gates (free) on the current content…")
             results = self.gates(c)
+            # A Ctrl+C on the plain board also kills the gate's containers:
+            # their exit codes are not a verdict to cache for this content.
+            raise_if_stopped()
             infrastructure_error = any(r.infrastructure_error for r in results)
             c.gates = {
                 "content": current,
@@ -378,6 +401,7 @@ class Pipeline:
                     message="Local gates failed; nothing was pushed or spent.\n" + format_gates(results),
                     options=["Fix artifacts/ and run again."],
                     retry_repo=not infrastructure_error,
+                    transient=infrastructure_error,
                 )
             c.reach("gates_passed", "local gates passed")
             c.save()
@@ -389,6 +413,20 @@ class Pipeline:
                 retry_repo=True,
             )
         if not c.challenge_id:
+            try:
+                title = str(json.loads(c.artifact("task.json").read_text(encoding="utf-8")).get("title") or "")
+            except (OSError, ValueError):
+                title = ""
+            if c.create_attempted:
+                found = find_draft_by_title(self.cli.problems_list(status="draft"), title)
+                if found:
+                    self.log(f"Found the draft {found} an interrupted create made; using it.")
+                    c.challenge_id = found
+                    c.reach("drafted", f"draft {found} recovered")
+                    c.save()
+                    return CONTINUE  # the next round pushes the content and checks it
+            c.create_attempted = True
+            c.save()
             payload = self.cli.create(c.artifacts_dir)
             challenge_id = find_challenge_id(payload)
             if not challenge_id:
@@ -684,6 +722,7 @@ class Pipeline:
                     message=f"Shipd has not confirmed submission of {c.challenge_id} yet.",
                     options=[f"Resume: ./run.sh --mode contributor run {c.id} --auto --auto-submit"],
                 )
+            raise_if_stopped()
             time.sleep(min(30, remaining))
             view = None
 
@@ -752,17 +791,21 @@ class Pipeline:
             )
         result = self.reviser(c, feedback)
         if not result.ok:
-            return Outcome(done=True, message=f"Revision did not pass the self-check: {result.message}")
+            return Outcome(done=True, message=f"Revision did not pass the self-check: {result.message}",
+                           transient=result.transient)
         self.log("Revision ready; re-running the Shipd steps on the new content.")
         return CONTINUE
 
     def run(self, *, max_rounds: int = DEFAULT_MAX_ROUNDS) -> Outcome:
         for _ in range(max_rounds):
             try:
+                raise_if_stopped()
                 outcome = self.step()
+            except StopRequested as exc:
+                outcome = Outcome(done=True, message=str(exc))
             except ShipdCliError as exc:
                 hint = ["Sign in again: shipd login"] if exc.exit_code == 2 else []
-                outcome = Outcome(done=True, message=str(exc), options=hint)
+                outcome = Outcome(done=True, message=str(exc), options=hint, transient=exc.transient)
             if outcome.done:
                 break
         else:

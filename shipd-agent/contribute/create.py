@@ -43,10 +43,12 @@ from contribute.gates import (
 )
 from contribute.scout import ALLOWED_LANGUAGES
 from contribute.state import Contribution, task_defaults
-from contribute.workspace import Workspace, github_search, is_test_path
+from contribute.workspace import Workspace, github_search, is_test_path, search_failed
 
 PATCH_EXCERPT_CHARS = 40_000
 DEFAULT_CRITIC_ROUNDS = 2
+# Rewrites of a prompt that fails the description gate before the repo is dropped.
+PROMPT_REPAIRS = 2
 # Auto mode never builds an idea below this checked difficulty (1–5): a task
 # Nova solves on its first run wastes every token spent before it.
 DEFAULT_MIN_DIFFICULTY = 4
@@ -63,6 +65,9 @@ PHASE_TIME_SHARES = {
 }
 # An agent always gets this long, even once the budget is spent.
 MIN_PHASE_SECONDS = 120
+# Kept back from fix rounds for the gate run that judges the last fix.
+FINAL_GATE_RESERVE_SEC = 240
+MAX_FIX_SECONDS = 600
 
 
 def create_minutes() -> float:
@@ -115,9 +120,11 @@ def rank_ideas(ideas: list[dict]) -> list[dict]:
 
 
 def auto_pick(ideas: list[dict]) -> int | None:
-    """The top-ranked idea, only if it reaches the difficulty bar."""
-    if ideas and ideas[0]["effective_difficulty"] >= min_difficulty():
-        return 0
+    """The top-ranked idea that reaches the difficulty bar and whose duplicate
+    searches all ran (a failed search proves nothing about existing PRs)."""
+    for i, idea in enumerate(ideas):
+        if idea["effective_difficulty"] >= min_difficulty() and not idea.get("duplicate_check_failed"):
+            return i
     return None
 
 
@@ -136,6 +143,8 @@ class CreateResult:
     ok: bool
     message: str
     retry_repo: bool = False
+    # Docker or network trouble, not the content: resume it.
+    transient: bool = False
 
 
 def _count_hits(search_output: str) -> int:
@@ -173,14 +182,18 @@ class Creator:
         llm: LLM,
         workspace: Workspace | None = None,
         pick: Callable[[list[dict]], int | None],
-        gates: Callable[[Contribution], list[GateResult]] = run_local_gates,
+        gates: Callable[..., list[GateResult]] = run_local_gates,
         critic_rounds: int = DEFAULT_CRITIC_ROUNDS,
         log: Callable[[str], None] = print,
         progress: Callable[[str], None] = lambda step: None,
+        rescout_on_reject: bool = False,
     ) -> None:
         self.c = c
         self.llm = llm
-        self.ws = workspace or Workspace(c)
+        # Auto mode: rejected ideas are set aside so a resume scouts again. By
+        # hand they stay, to pick from next time without paying for ideation.
+        self.rescout_on_reject = rescout_on_reject
+        self.ws = workspace or Workspace(c, log=log)
         self.pick = pick
         self.gates = gates
         self.critic_rounds = critic_rounds
@@ -268,7 +281,10 @@ class Creator:
             data = idea.model_dump()
             if not issue_re.match(data.get("issue_url", "").strip()):
                 data["issue_url"] = ""
-            ranked.append(assess_idea(self.ws.repo, {**data, "duplicate_hits": hits, "searches": searches}))
+            ranked.append(assess_idea(self.ws.repo, {
+                **data, "duplicate_hits": hits, "searches": searches,
+                "duplicate_check_failed": any(search_failed(out) for out in searches.values()),
+            }))
         return rank_ideas(ranked)
 
     def environment(self, build_error: str = "") -> str:
@@ -292,7 +308,8 @@ class Creator:
         )
         return notes
 
-    def write_description(self, feedback: str = "") -> None:
+    def write_description(self, feedback: str = "") -> list[str]:
+        """Write description.md; returns the behaviours it narrowed the task to, if it cut any."""
         idea = self.idea
         user = (
             f"Repository: {self.c.repo}\nIdea title: {idea.title}\nAsk: {idea.ask}\n"
@@ -306,6 +323,14 @@ class Creator:
         result: TaskDescription = self.llm.structured(TaskDescription, DESCRIPTION_SYSTEM, user)
         self.c.artifact("description.md").write_text(result.description.strip() + "\n", encoding="utf-8")
         self.update_task(title=result.title.strip())
+        kept = [b.strip() for b in result.behaviours if b.strip()]
+        if not kept or len(kept) >= len(idea.behaviours):
+            return []
+        # The tests cover only what the prompt states.
+        self.log(f"Narrowed the task to {len(kept)} of {len(idea.behaviours)} behaviours to fit the ask limit.")
+        self.notes["idea"]["behaviours"] = kept
+        self.save_notes()
+        return kept
 
     def implement(self) -> str:
         self.ws.write_policy = lambda path: (
@@ -390,7 +415,13 @@ class Creator:
         )
         return self.llm.structured(Critique, CRITIC_SYSTEM, user)
 
-    def fix(self, issues: list[str]) -> None:
+    def fix_seconds(self, rounds_left: int) -> float:
+        """A fix round's share: at least the "fix" phase share, or an even split
+        of what is left (minus a final gate run) when a resume left more."""
+        spread = (self.time_left() - FINAL_GATE_RESERVE_SEC) / max(1, rounds_left)
+        return max(self.phase_seconds("fix"), min(spread, MAX_FIX_SECONDS))
+
+    def fix(self, issues: list[str], *, rounds_left: int = 1) -> None:
         # The patches hold all the work; leftovers from a crashed round would
         # make them fail to apply.
         self.ws.reset_clean()
@@ -404,7 +435,7 @@ class Creator:
             + "\n- ".join(issues)
             + "\n\nRun ./test.sh base and new in the container when done; both must pass.",
             max_steps=step_budget("fix"),
-            max_seconds=self.phase_seconds("fix"),
+            max_seconds=self.fix_seconds(rounds_left),
         )
         self.package()
 
@@ -442,11 +473,22 @@ class Creator:
             self.save_notes()
             choice = self.pick(ideas)
             if choice is None:
-                return CreateResult(False, "No idea picked; ideas are saved in notes.json.", retry_repo=True)
+                if not self.rescout_on_reject:
+                    return CreateResult(False, "No idea picked; ideas are saved in notes.json.", retry_repo=True)
+                # Otherwise a resumed run would re-reject the same ideas forever.
+                self.notes.setdefault("rejected_ideas", []).extend(self.notes.pop("ideas"))
+                self.save_notes()
+                return CreateResult(False, "No idea reached the bar; a resumed run scouts again "
+                                    "(they are kept under rejected_ideas in notes.json).", retry_repo=True)
             self.notes["idea"] = ideas[choice]
             self.save_notes()
             if ideas[choice].get("issue_url"):
                 self.update_task(githubIssueUrl=ideas[choice]["issue_url"])
+            else:
+                # A re-picked idea must not keep the previous idea's issue.
+                task = self.task()
+                if task.pop("githubIssueUrl", None) is not None:
+                    self.c.artifact("task.json").write_text(json.dumps(task, indent=2) + "\n", encoding="utf-8")
             c.task_title = ideas[choice]["title"]
             c.reach("task_approved", ideas[choice]["title"])
             c.save()
@@ -472,8 +514,9 @@ class Creator:
             if exit_code not in {124, 137} and not infrastructure_error:
                 self.notes.pop("environment", None)
                 self.save_notes()
-            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:],
-                                retry_repo=not infrastructure_error)
+            headline = "Docker build interrupted; resume to retry:" if infrastructure_error else "The Dockerfile does not build:"
+            return CreateResult(False, headline + "\n" + build[-1500:],
+                                retry_repo=not infrastructure_error, transient=bool(infrastructure_error))
         c.reach("building", "environment ready")
         c.save()
 
@@ -484,7 +527,11 @@ class Creator:
 
         if "solution_files" not in self.notes:
             prompt_gate = description_gate(c)
-            if prompt_gate.blocking and self.time_left() > 0:
+            # A structured call is cheap next to dropping the repo after its
+            # clone, ideas and image are done.
+            for _ in range(PROMPT_REPAIRS):
+                if not prompt_gate.blocking or self.time_left() <= 0:
+                    break
                 self.log("Repairing the task prompt before implementing it…")
                 self.write_description(format_gates([prompt_gate]))
                 prompt_gate = description_gate(c)
@@ -531,9 +578,10 @@ class Creator:
         self.progress("self_check")
         for round_no in range(self.critic_rounds + 1):
             self.log(f"Self-check round {round_no + 1}: local gates + Trial-QA critic…")
-            results = self.gates(c)
+            results = self.gates(c, deadline=self.deadline, log=self.log)
             if not gates_passed(results) and any(r.infrastructure_error for r in results):
-                return CreateResult(False, "Local Docker unavailable:\n" + format_gates(results))
+                return CreateResult(False, "Local Docker checks interrupted; resume to retry:\n" + format_gates(results),
+                                    transient=True)
             critique = self.critique(results)
             by_gate = {
                 r.name: [f"[{r.name}] {f.finding} — {f.evidence}. {f.suggested_fix}".strip() for f in r.blocking]
@@ -575,14 +623,19 @@ class Creator:
                 break
             if prompt_issues:
                 self.log("Rewriting the task prompt from the critic's findings…")
-                self.write_description("\n".join(prompt_issues))
+                kept = self.write_description("\n".join(prompt_issues))
+                if kept:
+                    code_issues.append(
+                        "[tests] The prompt now states only these behaviours: " + "; ".join(kept)
+                        + ". Remove or rewrite the tests that check anything else."
+                    )
             if docker_issues:
                 self.log("Repairing the Dockerfile from its validation findings…")
                 self.notes["environment"] = self.environment("\n".join(docker_issues))
                 self.save_notes()
             if code_issues:
                 self.log(f"Fixing {len(code_issues)} finding(s)…")
-                self.fix(code_issues)
+                self.fix(code_issues, rounds_left=self.critic_rounds - round_no)
 
         remaining = list(dict.fromkeys(gate_issues + prompt_issues + code_issues))
         return CreateResult(
@@ -605,7 +658,8 @@ class Creator:
         ensure_clone(self.c, log=self.log)
         build = self.ws.ensure_image()
         if build_exit_code(build) != 0:
-            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:])
+            interrupted = docker_infrastructure_error(build_exit_code(build), build)
+            return CreateResult(False, "The Dockerfile does not build:\n" + build[-1500:], transient=interrupted)
         plan: Critique = self.llm.structured(
             Critique,
             REVISION_SYSTEM,

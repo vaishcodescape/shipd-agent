@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from contribute.gates import GateResult
-from contribute.pipeline import Pipeline, SharedBudget, SpendGate, artifacts_hash
+from contribute.pipeline import WAIT_CHUNK_MIN, Pipeline, SharedBudget, SpendGate, artifacts_hash
 from contribute.shipd_cli import CONTENT_FIELDS, ShipdCliError
-from contribute.state import ARTIFACT_FILES, Contribution, load_contribution
+from contribute.state import ARTIFACT_FILES, STOP_REQUESTED, Contribution, load_contribution
 
 CHALLENGE = "a" * 32
 LONG = 300_000
@@ -573,6 +573,74 @@ class PipelineTests(unittest.TestCase):
 
         outcome = self.make(BrokenWait()).run()
         self.assertIn("exit 2", outcome.message)
+
+    def test_a_stop_request_ends_the_run_before_the_next_paid_step(self) -> None:
+        class StopWhileWaiting(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                super().wait(challenge_id, timeout_min=timeout_min)
+                STOP_REQUESTED.set()
+
+        shipd = StopWhileWaiting(run_script=GOOD_SCRIPT)
+        try:
+            outcome = self.make(shipd, auto_submit=True).run()
+        finally:
+            STOP_REQUESTED.clear()
+        self.assertFalse(outcome.ok)
+        self.assertIn("Stopped by request", outcome.message)
+        self.assertFalse(shipd.submitted)
+        self.assertFalse(outcome.transient)
+
+    def test_wait_is_chunked_and_a_quick_timeout_does_not_spin(self) -> None:
+        waits = []
+
+        class QuickTimeout(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                waits.append(timeout_min)
+                raise ShipdCliError(["checks", "wait"], 124, "still running")
+
+        pipeline = self.make(QuickTimeout())
+        pipeline.c.challenge_id = "ch1"
+        pipeline._wait()
+        self.assertEqual(waits, [WAIT_CHUNK_MIN])  # returned instead of re-asking at once
+
+    def test_a_stopped_gate_run_is_not_cached_as_a_failure(self) -> None:
+        def interrupted_gates(c):
+            STOP_REQUESTED.set()  # the Ctrl+C also killed the gate's containers
+            return [GateResult("tests in Docker")]
+
+        pipeline = self.make(FakeShipd())
+        pipeline.gates = interrupted_gates
+        try:
+            outcome = pipeline.run()
+        finally:
+            STOP_REQUESTED.clear()
+        self.assertIn("Stopped by request", outcome.message)
+        self.assertEqual(self.c.gates, {})
+
+    def test_a_lost_create_answer_reuses_the_draft_it_made(self) -> None:
+        class LostAnswer(FakeShipd):
+            def __init__(self):
+                super().__init__(run_script=GOOD_SCRIPT)
+                self.creates = 0
+
+            def create(self, content_dir):
+                self.creates += 1
+                if self.creates == 1:
+                    super().create(content_dir)  # the draft exists on Shipd…
+                    raise ShipdCliError(["problems", "create"], 1, "socket hang up")  # …the answer is lost
+                return super().create(content_dir)
+
+            def problems_list(self, *, status=None, limit=None):
+                return {"problems": [{"id": CHALLENGE, "title": "t", "status": "draft"},
+                                     {"id": "b" * 32, "title": "another task", "status": "draft"}]}
+
+        shipd = LostAnswer()
+        first = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(first.transient, first.message)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.creates, 1)  # no second draft
+        self.assertEqual(load_contribution(self.c.id).challenge_id, CHALLENGE)
 
     def test_running_prechecks_are_waited_for_not_rerun(self) -> None:
         class AsyncPrechecks(FakeShipd):

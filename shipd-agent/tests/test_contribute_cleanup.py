@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -5,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from contribute.cleanup import ensure_clone, free_disk_warning, release_disk
+from contribute.cleanup import ensure_clone, free_disk_warning, reclaim_disk, release_after_interrupt, release_disk
 from contribute.gates import image_tag
 from contribute.state import Contribution
 
@@ -49,6 +50,64 @@ class CleanupTests(unittest.TestCase):
         self.assertIn(["docker", "volume", "rm", "-f", f"{tag}-target", f"{tag}-gate-1-abc"], calls)
         self.assertIn("300 B", logs[0])
         self.assertIn(["docker", "builder", "prune", "-f"], calls)
+
+    def test_forced_stop_clears_everything_but_unpackaged_work(self) -> None:
+        packaged = self.c
+        unpackaged = Contribution(id="acme-gadgets-1", repo="acme/gadgets")
+        for c, notes in ((packaged, {"solution_files": ["a.go"], "packaged": True}),
+                         (unpackaged, {"solution_files": ["a.go"]})):
+            for rel in ("repo/src/a.go", "gate-runs/base.xml", "artifacts/description.md"):
+                path = c.root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("x" * 100)
+            (c.root / "notes.json").write_text(json.dumps(notes))
+            c.save()
+        scratch = Path(self.tmp.name) / "tmp"
+        (scratch / "shipd-docker-abc").mkdir(parents=True)
+        (scratch / "shipd-docker-abc" / "a.go").write_text("x" * 50)
+        (scratch / "unrelated").mkdir()
+        calls, logs = [], []
+        listings = {
+            "ps": "docker ps → exit 0\ncontrib-dev-acme-widgets-1-dev\ncontrib-dev-acme-widgets-1-gate-1a2b",
+            "images": "docker images → exit 0\ncontrib-dev-acme-widgets-1:latest",
+            "volume": "docker volume ls → exit 0\ncontrib-dev-acme-gadgets-1-target",
+        }
+
+        def docker(argv, **kw):
+            calls.append(argv)
+            if argv[1] in listings and argv[2] in ("-a", "--filter", "ls"):
+                return 0, listings[argv[1]]
+            return 0, ""
+
+        with patch("contribute.cleanup.tempfile.gettempdir", return_value=str(scratch)):
+            release_after_interrupt([packaged, unpackaged], run_cmd=docker, log=logs.append)
+
+        self.assertIn(["docker", "rm", "-f", "contrib-dev-acme-widgets-1-dev",
+                       "contrib-dev-acme-widgets-1-gate-1a2b"], calls)
+        self.assertIn(["docker", "rmi", "-f", "contrib-dev-acme-widgets-1:latest"], calls)
+        self.assertIn(["docker", "volume", "rm", "-f", "contrib-dev-acme-gadgets-1-target"], calls)
+        self.assertIn(["docker", "builder", "prune", "-f"], calls)
+        self.assertEqual(sorted(p.name for p in packaged.root.iterdir()), ["artifacts", "notes.json", "state.json"])
+        # The unpackaged solution lives only in the clone.
+        self.assertTrue((unpackaged.root / "repo" / "src" / "a.go").is_file())
+        self.assertFalse((unpackaged.root / "gate-runs").exists())
+        self.assertEqual(sorted(p.name for p in scratch.iterdir()), ["unrelated"])
+        self.assertIn("2 container(s), 1 image(s), 1 volume(s)", logs[0])
+        self.assertIn("acme-gadgets-1", logs[1])
+
+    def test_reclaim_frees_only_finished_work(self) -> None:
+        done = Contribution(id="acme-done-1", repo="acme/done", stage="submitted")
+        live = Contribution(id="acme-live-1", repo="acme/live", stage="building")
+        for c in (done, live):
+            (c.root / "repo").mkdir(parents=True)
+            c.save()
+        calls = []
+        reclaim_disk([done, live], finished={"submitted"}, run_cmd=lambda argv, **kw: calls.append(argv) or (0, ""),
+                     log=lambda m: None)
+        self.assertFalse((done.root / "repo").exists())
+        self.assertTrue((live.root / "repo").exists())
+        self.assertIn(["docker", "builder", "prune", "-f"], calls)
+        self.assertNotIn(["docker", "rmi", "-f", image_tag(live)], calls)
 
     def test_low_disk_is_reported(self) -> None:
         Usage = type("Usage", (), {})

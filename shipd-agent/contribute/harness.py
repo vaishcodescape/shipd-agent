@@ -14,6 +14,8 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.callbacks import BaseCallbackHandler
 
+from contribute.state import raise_if_stopped
+
 
 class ContributionBudgetExceeded(RuntimeError):
     """This contribution has used its model-call or time budget."""
@@ -86,6 +88,7 @@ class StepBudget:
             run_inline = True
 
             def on_chat_model_start(self, serialized: dict, messages: list, *, run_id: Any, **kwargs: Any) -> None:
+                raise_if_stopped()
                 with budget._lock:
                     if run_id in budget._started:
                         return

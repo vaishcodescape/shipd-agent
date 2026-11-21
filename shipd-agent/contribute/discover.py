@@ -15,13 +15,14 @@ import json
 import math
 import re
 import subprocess
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import Any, Callable
 
 from contribute.scout import ALLOWED_LANGUAGES, PERMISSIVE_LICENSES, load_blocklist
-from contribute.workspace import is_test_path
+from contribute.workspace import SEARCH_RATE_LIMIT_RE, SEARCH_RETRY_WAIT_SEC, is_test_path, throttle_search
 
 LANGUAGE_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "Go": (".go",),
@@ -97,13 +98,20 @@ query($owner: String!, $name: String!, $count: Int!) {
 
 
 def _default_gh_json(args: list[str]) -> Any:
-    try:
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"gh {' '.join(args[:3])} timed out after {exc.timeout:g}s") from exc
-    if result.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args[:3])} failed: {result.stderr.strip()[:300]}")
-    return json.loads(result.stdout or "null")
+    search = args[:1] == ["search"]
+    for attempt in range(3):
+        if search:
+            throttle_search()  # shares the 30-a-minute search limit with ideation
+        try:
+            result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"gh {' '.join(args[:3])} timed out after {exc.timeout:g}s") from exc
+        if result.returncode == 0:
+            return json.loads(result.stdout or "null")
+        if attempt == 2 or not SEARCH_RATE_LIMIT_RE.search(result.stderr or ""):
+            break
+        time.sleep(SEARCH_RETRY_WAIT_SEC * (attempt + 1))
+    raise RuntimeError(f"gh {' '.join(args[:3])} failed: {result.stderr.strip()[:300]}")
 
 
 @dataclass

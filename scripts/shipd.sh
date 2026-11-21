@@ -1680,9 +1680,21 @@ run_contributor() {
     if use_ts_tui; then
         cmd=(node "${TUI_DIR}/dist/index.js" -- "${cmd[@]}")
     fi
+    # Outlive a Ctrl+C on the plain board so the cleanup below still runs.
+    trap ':' INT
     (
         cd "${AGENT_DIR}" && PYTHONUNBUFFERED=1 PYTHONPATH="${AGENT_DIR}" "${cmd[@]}"
     ) || rc=$?
+    trap - INT
+    # A forced stop (the second Ctrl+C, on either board, exits 137) kills the
+    # agents mid-step, so clear what they left. The first Ctrl+C stops
+    # gracefully (exit 130) and keeps the storage for the resume.
+    if [[ "${rc}" -eq 137 ]]; then
+        log "Forced stop: clearing contributor containers, images, volumes, build cache and clones"
+        (
+            cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.cli clean --interrupted
+        ) || log "WARNING: cleanup failed; run ./run.sh --mode contributor clean --interrupted"
+    fi
     exit "${rc}"
 }
 

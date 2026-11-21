@@ -17,17 +17,17 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from review.docker_tests import docker_cli_available, parse_dockerfile_workdir
+from review.docker_tests import docker_cli_available, docker_env, parse_dockerfile_workdir
 from review.prompt_checks import count_words, extract_requirements
 from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS, MAX_PROMPT_WORDS
 from review.schemas import Finding
 from contribute.scout import ALLOWED_LANGUAGES
-from contribute.state import Contribution
+from contribute.state import Contribution, raise_if_stopped
 
 BASE_IMAGE_RE = re.compile(
     r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp)(:\S+)?\s*$",
@@ -37,6 +37,7 @@ BASE_IMAGE_RE = re.compile(
 # Shipd runs; without this, docker on Apple Silicon finds no arm64 manifest.
 PLATFORM = "linux/amd64"
 DOCKERFILE_LABEL = "contrib.dockerfile"
+DEFAULT_GATE_TIMEOUT = 30 * 60
 
 
 def _build_slots() -> int:
@@ -50,12 +51,6 @@ def _build_slots() -> int:
 # memory (one Rust workspace build can use all of it) and all slow down or get
 # OOM-killed, so builds take turns. SHIPD_DOCKER_BUILDS raises the limit.
 BUILD_SLOTS = threading.BoundedSemaphore(_build_slots())
-# BuildKit cache kept after each build: enough for the last few images' layers,
-# so a Dockerfile edit only rebuilds the lines after it.
-BUILD_CACHE_CAP = os.environ.get("SHIPD_BUILD_CACHE", "").strip() or "8gb"
-BASE_IMAGE = "public.ecr.aws/d3j8x8q7/olympus-base-{base}:latest"
-
-
 def _gate_parallel() -> int:
     try:
         return max(1, int(os.environ.get("SHIPD_GATE_PARALLEL", "2")))
@@ -67,22 +62,21 @@ def _gate_parallel() -> int:
 DOCKER_WORK_SLOTS = threading.BoundedSemaphore(_gate_parallel())
 
 
-def prefetch_base_images(run_cmd=None, bases=("python", "typescript")) -> None:
-    """Pull the base images ahead of the first build (they are a few hundred MB)."""
-    from review.docker_tests import _default_run_cmd
+def docker_seconds(deadline: float | None, limit: int) -> int:
+    return limit if deadline is None else min(limit, max(0, math.ceil(deadline - time.monotonic())))
 
-    run_cmd = run_cmd or _default_run_cmd
-    for base in bases:
-        image = BASE_IMAGE.format(base=base)
-        with DOCKER_WORK_SLOTS:
-            code, platform = run_cmd(["docker", "image", "inspect", "--format",
-                                      "{{.Os}}/{{.Architecture}}", image], timeout=30)
-            if code != 0 or platform.strip().splitlines()[-1:] != [PLATFORM]:
-                run_cmd(["docker", "pull", "--platform", PLATFORM, image], timeout=1800)
+
+# Colour and cursor codes from test runners: noise in findings, the board and
+# every LLM prompt that quotes a log.
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
 
 
 def docker_infrastructure_error(code: int | None, output: str) -> bool:
-    return (code == 127 and "[Errno 2]" in output and "'docker'" in output) or any(
+    return code in {124, 137} or (code == 127 and "[Errno 2]" in output and "'docker'" in output) or any(
         marker in output.lower() for marker in (
             "docker daemon", "docker api at", "error during connect", "no space left on device",
         )
@@ -408,6 +402,38 @@ def junit_outcomes(path: Path) -> dict[str, str] | None:
     return outcomes
 
 
+# XML 1.0 forbids these control characters, raw or as references like &#x1B;.
+# ANSI colour codes in failure messages put them in a report.
+_XML_CONTROL_RE = re.compile(
+    r"&#(?:x0*(?:[0-8bcef]|1[0-9a-f])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));|[\x00-\x08\x0b\x0c\x0e-\x1f]",
+    re.I,
+)
+
+
+def junit_problem(path: Path) -> tuple[str, str]:
+    """Why ``junit_outcomes`` rejected ``path``, and the fix to suggest."""
+    import xml.etree.ElementTree as ET
+
+    write_it = "Write JUnit XML to --output_path in every mode."
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "no file at --output_path", write_it
+    if not text.strip():
+        return "the file is empty", write_it
+    if _XML_CONTROL_RE.search(text):
+        return (
+            "it contains control characters (ANSI colour codes such as &#x1B;), which XML forbids",
+            "Export NO_COLOR=1 FORCE_COLOR=0 in test.sh and pass the runner's no-colour flag, "
+            "or strip control characters from the report before exiting.",
+        )
+    try:
+        ET.parse(path)
+    except ET.ParseError as exc:
+        return f"it is not well-formed XML ({exc})", write_it
+    return "unreadable", write_it
+
+
 def image_tag(c: Contribution) -> str:
     """One image per contribution, shared by the agents' workspace and the gates."""
     slug = re.sub(r"[^a-z0-9-]", "-", c.id.lower())
@@ -421,7 +447,7 @@ def dockerfile_digest(c: Contribution) -> str:
     return hashlib.sha256(c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
 
 
-def _head_tree(repo: Path) -> tuple[Path | None, str]:
+def _head_tree(repo: Path, *, deadline: float) -> tuple[Path | None, str]:
     """A temp checkout of HEAD, or (None, "") when ``repo`` is not a git clone.
 
     The build context has to be the clean commit. Building the working tree
@@ -431,39 +457,102 @@ def _head_tree(repo: Path) -> tuple[Path | None, str]:
     """
     if not repo.is_dir() or not (repo / ".git").exists():
         return None, ""
-    archived = subprocess.run(
-        ["git", "archive", "--format=tar", "HEAD"], cwd=repo, capture_output=True,
-    )
-    if archived.returncode != 0:
-        detail = archived.stderr.decode(errors="replace").strip() or "git archive HEAD failed"
-        return None, detail
     dest = Path(tempfile.mkdtemp(prefix="shipd-docker-"))
-    extracted = subprocess.run(["tar", "-x", "-C", str(dest)], input=archived.stdout)
-    if extracted.returncode != 0:
-        shutil.rmtree(dest, ignore_errors=True)
-        return None, "could not extract the clean tree"
-    ignore = dest / ".dockerignore"
-    text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
-    if not re.search(r"(?m)^\s*\.git\s*$", text):
-        if text and not text.endswith("\n"):
-            text += "\n"
-        ignore.write_text(text + ".git\n**/.git\n", encoding="utf-8")
-    return dest, ""
+    success = False
+    try:
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(
+                ["git", "archive", "--format=tar", "HEAD"], cwd=repo, stdout=subprocess.PIPE, stderr=errors,
+            ) as archive:
+                try:
+                    with archive.stdout:
+                        extracted = subprocess.run(
+                            ["tar", "-x", "-C", str(dest)], stdin=archive.stdout, capture_output=True,
+                            timeout=max(0, deadline - time.monotonic()),
+                        )
+                    archive.wait(timeout=max(0, deadline - time.monotonic()))
+                finally:
+                    if archive.poll() is None:
+                        archive.kill()
+            if extracted.returncode != 0 or archive.returncode != 0:
+                errors.seek(0)
+                detail = errors.read().decode(errors="replace").strip()
+                return None, detail or extracted.stderr.decode(errors="replace").strip() or "Could not archive HEAD."
+        ignore = dest / ".dockerignore"
+        text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
+        if not re.search(r"(?m)^\s*\.git\s*$", text):
+            if text and not text.endswith("\n"):
+                text += "\n"
+            ignore.write_text(text + ".git\n**/.git\n", encoding="utf-8")
+        success = True
+        return dest, ""
+    finally:
+        if not success:
+            shutil.rmtree(dest, ignore_errors=True)
 
 
-def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[int, str]:
+def run_build_with_progress(argv, *, cwd: Path, timeout: int, log) -> tuple[int, str]:
+    """Report BuildKit's latest output without holding the whole log in memory."""
+    with tempfile.TemporaryFile() as output:
+        try:
+            with subprocess.Popen(
+                argv, cwd=cwd, env=docker_env(), stdout=output, stderr=subprocess.STDOUT,
+            ) as process:
+                deadline = time.monotonic() + timeout
+                try:
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        try:
+                            process.wait(timeout=min(30, remaining))
+                            break
+                        except subprocess.TimeoutExpired:
+                            end = os.fstat(output.fileno()).st_size
+                            offset = max(0, end - 4096)
+                            lines = os.pread(output.fileno(), end - offset, offset).decode(errors="replace").splitlines()
+                            detail = next((line.strip() for line in reversed(lines) if line.strip()), "")
+                            log(f"Docker build still running. {detail[:240]}".rstrip())
+                    if process.returncode is None:
+                        process.kill()
+                        process.wait()
+                        code = 124
+                    else:
+                        code = process.returncode
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+        except FileNotFoundError as exc:
+            return 127, str(exc)
+        end = os.fstat(output.fileno()).st_size
+        offset = max(0, end - 8000)
+        tail = os.pread(output.fileno(), end - offset, offset).decode(errors="replace").strip()
+        if code == 124:
+            tail = f"Docker build timed out after {timeout}s.\n{tail}"
+        return code, tail
+
+
+def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int, log=None) -> tuple[int, str]:
     argv = [
         "docker", "build", "--platform", PLATFORM,
         "--label", f"{DOCKERFILE_LABEL}={dockerfile_digest(c)}",
         "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()),
     ]
     deadline = time.monotonic() + timeout
+    if log is not None:
+        log("Waiting for a Docker build slot…")
     with ExitStack() as slots:
         for slot in (BUILD_SLOTS, DOCKER_WORK_SLOTS):
             if not slot.acquire(timeout=max(0, deadline - time.monotonic())):
                 return 124, "Timed out waiting for an available Docker build slot."
             slots.callback(slot.release)
-        tree, err = _head_tree(c.repo_dir)
+        if log is not None:
+            log("Preparing the clean Docker build context…")
+        if time.monotonic() >= deadline:
+            return 124, "Docker build budget expired before preparing the build context."
+        try:
+            tree, err = _head_tree(c.repo_dir, deadline=deadline)
+        except subprocess.TimeoutExpired:
+            return 124, "Docker build budget expired while preparing the build context."
+        except OSError as exc:
+            return 1, f"Could not prepare the Docker build context: {exc}"
         if err:
             return 1, f"docker build exit 1\n{err}"
         context = tree if tree is not None else c.repo_dir
@@ -471,20 +560,16 @@ def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[i
             remaining = math.ceil(deadline - time.monotonic())
             if remaining <= 0:
                 return 124, "Docker build budget expired while preparing the build context."
+            if log is not None:
+                log(f"Building the Docker image (up to {remaining}s)…")
             code, out = run_cmd(argv + [str(context)], cwd=context, timeout=remaining)
         finally:
             if tree is not None:
                 shutil.rmtree(tree, ignore_errors=True)
-        if code == 0:
-            # A rebuild leaves the replaced image's layers in BuildKit's cache:
-            # a few rebuilds of a Rust image once filled a 228 GB disk with 16 GB.
-            # Capping it keeps the recent layers warm for the next rebuild.
-            run_cmd(["docker", "builder", "prune", "-f", "--max-used-space", BUILD_CACHE_CAP], timeout=300)
-            run_cmd(["docker", "image", "prune", "-f"], timeout=300)
         return code, out
 
 
-def inspect_built_image(run_cmd, tag: str) -> tuple[bool, str | None]:
+def inspect_built_image(run_cmd, tag: str, *, timeout: int = 30) -> tuple[bool, str | None]:
     """(image exists, Dockerfile label).
 
     The label is the first line after ``_default_run_cmd``'s header. A later
@@ -494,7 +579,7 @@ def inspect_built_image(run_cmd, tag: str) -> tuple[bool, str | None]:
     """
     code, out = run_cmd(
         ["docker", "image", "inspect", "--format", f'{{{{ index .Config.Labels "{DOCKERFILE_LABEL}" }}}}', tag],
-        timeout=60,
+        timeout=timeout,
     )
     if code != 0:
         return False, None
@@ -507,9 +592,9 @@ def inspect_built_image(run_cmd, tag: str) -> tuple[bool, str | None]:
     return True, label
 
 
-def built_dockerfile(run_cmd, tag: str) -> str | None:
+def built_dockerfile(run_cmd, tag: str, *, timeout: int = 30) -> str | None:
     """Dockerfile digest the image was built from, or None when it cannot be reused."""
-    _exists, label = inspect_built_image(run_cmd, tag)
+    _exists, label = inspect_built_image(run_cmd, tag, timeout=timeout)
     return label
 
 
@@ -521,24 +606,38 @@ class PatchedImageRunner:
     next fix round instead of being removed and exported again.
     """
 
-    def __init__(self, c: Contribution, *, run_cmd=None, build_timeout: int = 3600, run_timeout: int = 1800) -> None:
+    def __init__(
+        self, c: Contribution, *, run_cmd=None, build_timeout: int = 3600, run_timeout: int = 1800,
+        deadline: float | None = None, log=None,
+    ) -> None:
         from review.docker_tests import _default_run_cmd
 
         self.c = c
         self.run_cmd = run_cmd or _default_run_cmd
+        self.run_build = self.run_cmd
+        if run_cmd is None and log is not None:
+            self.run_build = lambda argv, **kwargs: run_build_with_progress(argv, log=log, **kwargs)
         self.build_timeout = build_timeout
         self.run_timeout = run_timeout
+        self.deadline = deadline
+        self.log = log
         self.tag = image_tag(c)
         self.had_image = False
 
     def build(self) -> tuple[int, str]:
-        exists, label = inspect_built_image(self.run_cmd, self.tag)
+        timeout = docker_seconds(self.deadline, 30)
+        if not timeout:
+            return 124, "The creation budget expired before the Docker image check."
+        exists, label = inspect_built_image(self.run_cmd, self.tag, timeout=timeout)
         self.had_image = exists
         # The workspace already built this exact Dockerfile from the clean
         # commit. Building again re-uploads the context and can recompile.
         if label == dockerfile_digest(self.c):
             return 0, "reused the existing image for this Dockerfile"
-        code, out = docker_build(self.run_cmd, self.c, self.tag, timeout=self.build_timeout)
+        code, out = docker_build(
+            self.run_build, self.c, self.tag,
+            timeout=docker_seconds(self.deadline, self.build_timeout), log=self.log,
+        )
         # A successful build is the workspace's image too. Removing it here
         # makes the next fix round compile the repo again.
         if code == 0:
@@ -557,16 +656,23 @@ class PatchedImageRunner:
         script = "cd /app && " + " && ".join(steps)
         name = f"{self.tag}-gate-{uuid.uuid4().hex[:8]}"
         argv = [
-            "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--network", "none",
+            "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--pull", "never", "--network", "none",
             "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
             "-v", f"{output.parent}:{output.parent}",
             self.tag, "/bin/bash", "-c", script,
         ]
-        with DOCKER_WORK_SLOTS:
-            code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
+        if not DOCKER_WORK_SLOTS.acquire(timeout=docker_seconds(self.deadline, self.run_timeout)):
+            return 124, "Timed out waiting for a Docker test slot."
+        try:
+            timeout = docker_seconds(self.deadline, self.run_timeout)
+            if not timeout:
+                return 124, "The creation budget expired before this Docker test could start."
+            code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=timeout)
             if code == 124:
                 # Killing the docker client leaves the container running.
-                self.run_cmd(["docker", "rm", "-f", name], timeout=60)
+                self.run_cmd(["docker", "rm", "-f", name], timeout=10)
+        finally:
+            DOCKER_WORK_SLOTS.release()
         return code, out
 
     def cleanup(self) -> None:
@@ -581,6 +687,8 @@ def mechanical_gate(
     repeats: int = 3,
     work_dir: Path | None = None,
     parallel: int | None = None,
+    deadline: float | None = None,
+    log=None,
 ) -> GateResult:
     """Verify Tests + Verify Solution + Verify Flakiness, locally.
 
@@ -592,11 +700,18 @@ def mechanical_gate(
     """
     gate = GateResult("tests in Docker")
     if runner is None:
-        if not docker_cli_available():
+        from review.docker_tests import _default_run_cmd
+
+        timeout = docker_seconds(deadline, 30)
+        if not timeout:
+            gate.infrastructure_error = True
+            gate.add("BLOCKER", "No time remains for local Docker tests", "", "Resume the contribution to retry.")
+            return gate
+        if not docker_cli_available(run_cmd=lambda argv, **kw: _default_run_cmd(argv, timeout=timeout)):
             gate.skipped = "Docker is not running"
             gate.infrastructure_error = True
             return gate
-        runner = PatchedImageRunner(c)
+        runner = PatchedImageRunner(c, deadline=deadline, log=log)
     try:
         junit = json.loads(_read(c.artifact("task.json")) or "{}").get("testOutputMode") == "junit_xml"
     except json.JSONDecodeError:
@@ -617,72 +732,95 @@ def mechanical_gate(
             gate.add("BLOCKER", "Docker image does not build from the clean repo", out[-2000:],
                      "Install every dependency at build time; the build must not need the patches.")
             return gate
-        attempts = range(max(1, repeats))
-
         def xml_path(mode: str, with_solution: bool, attempt: int) -> Path:
             return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
 
-        jobs = [(mode, with_solution, attempt) for mode, with_solution, _, _ in expectations for attempt in attempts]
-        for job in jobs:
-            xml_path(*job).unlink(missing_ok=True)
-        with ThreadPoolExecutor(max_workers=parallel or _gate_parallel()) as pool:
-            finished = dict(zip(jobs, pool.map(
-                lambda job: runner.run(job[0], with_solution=job[1], output=xml_path(*job)), jobs
-            )))
-        for mode, with_solution, should_pass, rule in expectations:
-            label = f"{mode} {'with' if with_solution else 'without'} solution"
-            seen: list[tuple[int, dict[str, str] | None]] = []
-            for attempt in attempts:
-                xml = xml_path(mode, with_solution, attempt)
-                code, out = finished[(mode, with_solution, attempt)]
+        def run_job(job):
+            raise_if_stopped()
+            mode, with_solution, attempt = job
+            xml = xml_path(*job)
+            xml.unlink(missing_ok=True)
+            return runner.run(mode, with_solution=with_solution, output=xml)
+
+        def collect(pool, jobs):
+            futures = {pool.submit(run_job, job): job for job in jobs}
+            finished = {}
+            for future in as_completed(futures):
+                mode, with_solution, attempt = job = futures[future]
+                code, out = future.result()
+                out = strip_ansi(out)
+                label = f"{mode} {'with' if with_solution else 'without'} solution"
                 gate.infrastructure_error |= docker_infrastructure_error(code, out)
                 gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
-                outcomes = junit_outcomes(xml) if junit else {}
-                seen.append((code, outcomes))
-                if attempt == 0:
-                    if code in {124, 125, 126, 127, 137, 143}:
-                        gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
-                        break
-                    if (code == 0) != should_pass:
-                        gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
-                        break
-                    if junit and outcomes is None:
-                        gate.add("BLOCKER", f"test.sh {label} wrote no valid JUnit XML", str(xml),
-                                 "Write JUnit XML to --output_path in every mode.")
-                        break
-                    if junit and outcomes == {}:
-                        gate.add("BLOCKER", f"test.sh {label} reported no tests", str(xml))
-                        break
-                    if junit and not with_solution and mode == "new" and "failed" not in outcomes.values():
+                if log is not None:
+                    log(f"Docker {label}, run {attempt + 1}/{max(1, repeats)} finished (exit {code}).")
+                outcomes = junit_outcomes(xml_path(*job)) if junit else {}
+                finished[job] = (code, outcomes, out)
+            return finished
+
+        if log is not None:
+            log("Running the four base/new checks in fresh Docker containers…")
+        with ThreadPoolExecutor(max_workers=parallel or _gate_parallel()) as pool:
+            first = collect(pool, [(mode, sol, 0) for mode, sol, _, _ in expectations])
+            for mode, sol, should_pass, rule in expectations:
+                code, outcomes, out = first[(mode, sol, 0)]
+                label = f"{mode} {'with' if sol else 'without'} solution"
+                xml = str(xml_path(mode, sol, 0))
+                if code in {124, 125, 126, 127, 137, 143}:
+                    gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
+                elif (code == 0) != should_pass:
+                    gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
+                elif junit and outcomes is None:
+                    problem, fix = junit_problem(xml_path(mode, sol, 0))
+                    gate.add("BLOCKER", f"test.sh {label} wrote no valid JUnit XML", f"{xml}: {problem}", fix)
+                elif junit and not outcomes:
+                    gate.add("BLOCKER", f"test.sh {label} reported no tests", xml)
+                elif outcomes:
+                    if should_pass and ("failed" in outcomes.values() or "passed" not in outcomes.values()):
+                        gate.add("BLOCKER", f"test.sh {label} exited 0 without a passing test suite", xml)
+                    if not should_pass and "failed" not in outcomes.values():
                         gate.add("MAJOR", "new fails without the solution but no test is marked failed",
-                                 str(xml), "Fail on missing behaviour, not a broken harness.")
-                    skipped = [k for k, v in (outcomes or {}).items() if v == "skipped"]
+                                 xml, "Fail on missing behaviour, not a broken harness.")
+                    skipped = [key for key, status in outcomes.items() if status == "skipped"]
                     if skipped and mode == "new":
                         gate.add("MAJOR", "New tests are skipped", ", ".join(skipped[:5]))
-            first_code, first = seen[0]
-            for code, outcomes in seen[1:]:
-                if code != first_code or (junit and outcomes != first):
-                    flipped = sorted(
-                        k for k in set(first or {}) | set(outcomes or {})
-                        if (first or {}).get(k) != (outcomes or {}).get(k)
-                    )
-                    gate.add("BLOCKER", f"Flaky: {label} changed between identical runs",
-                             ", ".join(flipped[:10]) or f"exit {first_code} then {code}",
-                             "Remove timing, randomness, ordering and machine dependence.")
+            # A broken first pass is already actionable. Do not spend another
+            # eight container runs repeating it while the contributor waits.
+            for attempt in range(1, repeats):
+                if gate.blocking:
                     break
+                if log is not None:
+                    log(f"Running Docker flake check {attempt + 1}/{repeats}…")
+                reruns = collect(pool, [(mode, sol, attempt) for mode, sol, _, _ in expectations])
+                for mode, sol, _, _ in expectations:
+                    code, outcomes, out = reruns[(mode, sol, attempt)]
+                    first_code, expected, _ = first[(mode, sol, 0)]
+                    label = f"{mode} {'with' if sol else 'without'} solution"
+                    if code in {124, 125, 126, 127, 137, 143}:
+                        gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
+                    elif (code, outcomes) != (first_code, expected):
+                        flipped = sorted(
+                            k for k in set(expected or {}) | set(outcomes or {})
+                            if (expected or {}).get(k) != (outcomes or {}).get(k)
+                        )
+                        gate.add("BLOCKER", f"Flaky: {label} changed between identical runs",
+                                 ", ".join(flipped[:10]) or f"exit {first_code} then {code}",
+                                 "Remove timing, randomness, ordering and machine dependence.")
     finally:
         runner.cleanup()
     return gate
 
 
 def run_local_gates(
-    c: Contribution, *, require_docker: bool = True, repeats: int = 3
+    c: Contribution, *, require_docker: bool = True, repeats: int = 3, deadline: float | None = None, log=None,
 ) -> list[GateResult]:
     """Static prechecks first; the Docker run only once those are clean."""
     results = run_static_gates(c)
     if any(r.blocking for r in results):
         return results
-    docker = mechanical_gate(c, repeats=repeats)
+    if deadline is None:
+        deadline = time.monotonic() + DEFAULT_GATE_TIMEOUT
+    docker = mechanical_gate(c, repeats=repeats, deadline=deadline, log=log)
     if docker.skipped and require_docker:
         docker.add(
             "BLOCKER",

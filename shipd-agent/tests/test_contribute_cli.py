@@ -12,9 +12,11 @@ from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from contribute.state import STOP_REQUESTED, StopRequested
+
 import subprocess
 
-from contribute.cli import build_parser, find_challenge_id, main
+from contribute.cli import batch_preflight, build_parser, find_challenge_id, main
 from contribute.create import CreateResult
 from contribute.pipeline import Outcome
 from contribute.state import Contribution, load_contribution
@@ -62,8 +64,16 @@ class OfflineCommandTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.env = patch.dict(os.environ, {"CONTRIBUTIONS_DIR": self.tmp.name})
         self.env.start()
+        # A low host disk would make batch prune the real Docker build cache.
+        self.disk = patch("contribute.cli.free_disk_warning", return_value=None)
+        self.disk.start()
+        # Batch preflight would run the real docker, gh and shipd.
+        self.preflight = patch("contribute.cli.batch_preflight", return_value=[])
+        self.preflight.start()
 
     def tearDown(self) -> None:
+        self.preflight.stop()
+        self.disk.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -178,7 +188,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.make_creator", side_effect=creator), \
                 patch("contribute.cli.Pipeline") as pipeline:
@@ -196,7 +205,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.start_contribution", side_effect=[clone_error, None]) as start:
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--repos", "a/broken,b/fine")
         self.assertEqual(start.call_count, 2)  # kept going after the failed clone
@@ -225,7 +233,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.discovered_repos", side_effect=[
                     ["a/broken", "a/slow"], ["a/spare"],
@@ -246,7 +253,6 @@ class OfflineCommandTests(unittest.TestCase):
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
-                patch("contribute.cli.prefetch_base_images"), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.discovered_repos") as discover, \
                 patch("contribute.cli.start_contribution", return_value=Contribution(id="one", repo="a/one")) as start, \
@@ -267,7 +273,6 @@ class OfflineCommandTests(unittest.TestCase):
                 with patch("contribute.cli.ShipdCli.available", return_value=True), \
                         patch("contribute.cli.follow_up_submitted", return_value=[]), \
                         patch("contribute.cli.llm_setup_error", return_value=None), \
-                        patch("contribute.cli.prefetch_base_images"), \
                         patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                         patch("contribute.cli.start_contribution", return_value=c) as start, \
                         patch("contribute.cli.make_creator") as creator:
@@ -275,6 +280,105 @@ class OfflineCommandTests(unittest.TestCase):
                     code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one,a/spare", *options)
                 self.assertEqual(code, 1, out)
                 start.assert_called_once()
+
+    def test_batch_resumes_the_same_contribution_after_transient_trouble(self) -> None:
+        failures = (
+            CreateResult(False, "Docker build interrupted; resume to retry", transient=True),
+            RuntimeError("anthropic.InternalServerError: overloaded"),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure):
+                c = Contribution(id=f"one-{type(failure).__name__}", repo="a/one")
+                with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                        patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                        patch("contribute.cli.llm_setup_error", return_value=None), \
+                        patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                        patch("contribute.cli.free_disk_warning", return_value=None), \
+                        patch("contribute.cli.time.sleep") as sleep, \
+                        patch("contribute.cli.start_contribution", return_value=c) as start, \
+                        patch("contribute.cli.make_creator") as creator:
+                    creator.return_value.run.side_effect = [failure, CreateResult(False, "local failure", retry_repo=True)]
+                    code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one",
+                                             "--repo-retries", "0")
+                self.assertEqual(code, 1, out)
+                start.assert_called_once()  # same clone, resumed
+                self.assertEqual(creator.return_value.run.call_count, 2)
+                sleep.assert_called_once_with(60)
+
+    def test_batch_gives_up_after_the_transient_retries(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+        stuck = CreateResult(False, "Docker build interrupted; resume to retry", transient=True)
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.free_disk_warning", return_value=None), \
+                patch("contribute.cli.time.sleep"), \
+                patch("contribute.cli.start_contribution", return_value=c) as start, \
+                patch("contribute.cli.make_creator") as creator:
+            creator.return_value.run.return_value = stuck
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one,a/two")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(creator.return_value.run.call_count, 3)  # first try + 2 resumes
+        start.assert_called_once()  # Docker trouble does not burn the next repo
+
+    def test_batch_stops_before_cloning_when_the_disk_stays_full(self) -> None:
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.free_disk_warning", return_value="Only 2.0 GB free"), \
+                patch("contribute.cli.free_gb", return_value=2.0), \
+                patch("contribute.cli.reclaim_disk") as reclaim, \
+                patch("contribute.cli.start_contribution") as start:
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one")
+        self.assertEqual(code, 1)
+        reclaim.assert_called_once()
+        start.assert_not_called()
+        self.assertIn("Still under 5 GB free", out)
+
+    def test_a_stop_request_ends_the_batch_without_resuming_or_new_repos(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+
+        def stopped():
+            STOP_REQUESTED.set()
+            raise StopRequested("Stopped by request; resume to continue from the last saved step.")
+
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.time.sleep") as sleep, \
+                patch("contribute.cli.start_contribution", return_value=c) as start, \
+                patch("contribute.cli.make_creator") as creator:
+            creator.return_value.run.side_effect = stopped
+            try:
+                code, out = self.run_cli("batch", "--count", "2", "--parallel", "1", "--auto",
+                                         "--repos", "a/one,a/two")
+            finally:
+                STOP_REQUESTED.clear()
+        self.assertEqual(code, 130, out)
+        start.assert_called_once()  # the second slot never started a repo
+        sleep.assert_not_called()
+        self.assertIn("Run the batch again to resume", out)
+
+    def test_preflight_reports_what_would_stop_the_batch_midway(self) -> None:
+        self.preflight.stop()
+        try:
+            cli = SimpleNamespace(whoami=lambda: {"daysLeft": 0.4})
+            with patch("contribute.cli._tool_ok", side_effect=lambda argv: argv[0] != "docker"):
+                problems = batch_preflight(cli)
+        finally:
+            self.preflight.start()
+        self.assertEqual(len(problems), 2)
+        self.assertIn("Docker is not running", problems[0])
+        self.assertIn("expires within a day", problems[1])
+
+    def test_batch_stops_before_cloning_when_preflight_fails(self) -> None:
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.batch_preflight", return_value=["Docker is not running: start it."]), \
+                patch("contribute.cli.start_contribution") as start:
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one")
+        self.assertEqual(code, 1)
+        start.assert_not_called()
+        self.assertIn("Docker is not running", out)
 
     def test_missing_contribution_is_an_error_not_a_crash(self) -> None:
         code, out = self.run_cli("status", "nope")

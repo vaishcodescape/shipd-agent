@@ -22,6 +22,8 @@ from contribute.gates import (
     dockerfile_gate,
     gates_passed,
     junit_outcomes,
+    junit_problem,
+    strip_ansi,
     mechanical_gate,
     patches_gate,
     repo_gate,
@@ -273,8 +275,21 @@ class MechanicalGateTests(GateFixture):
         self.assertEqual(result.status, "PASS", self.findings(result))
 
     def test_new_passing_without_solution_blocks(self) -> None:
-        result = self.run_gate({**GOOD_RUNS, ("new", False): [(0, {"distinct": "passed"})]})
+        runner = FakeRunner({**GOOD_RUNS, ("new", False): [(0, {"distinct": "passed"})]})
+        with patch.object(runner, "run", wraps=runner.run) as run:
+            result = mechanical_gate(self.c, runner=runner, repeats=3)
         self.assertIn("new without solution exited 0", self.findings(result))
+        self.assertEqual(run.call_count, 4)
+
+    def test_pass_exit_with_failed_junit_report_blocks(self) -> None:
+        result = self.run_gate({**GOOD_RUNS, ("new", True): [(0, {"distinct": "failed"})]})
+        self.assertIn("exited 0 without a passing test suite", self.findings(result))
+
+    def test_test_timeout_is_resumable_and_skips_repeats(self) -> None:
+        result = self.run_gate({**GOOD_RUNS, ("new", False): [(124, {"distinct": "failed"})]})
+        self.assertTrue(result.infrastructure_error)
+        self.assertIn("did not complete (exit 124)", self.findings(result))
+        self.assertNotIn("#2:", result.log)
 
     def test_flaky_test_blocks(self) -> None:
         flaky = [(0, {"distinct": "passed"}), (1, {"distinct": "failed"})]
@@ -411,10 +426,8 @@ class ImageReuseTests(GateFixture):
         self.assertEqual(argv[argv.index("--platform") + 1], "linux/amd64")
         self.assertIn(f"contrib.dockerfile={dockerfile_digest(self.c)}", argv)
         self.assertFalse(docker.slot_free_during_build)
-        # The replaced image's layers do not pile up in BuildKit's cache, but
-        # the recent ones stay warm for the next rebuild.
-        self.assertEqual(docker.ran("docker", "builder", "prune"),
-                         [["docker", "builder", "prune", "-f", "--max-used-space", "8gb"]])
+        self.assertEqual(docker.ran("docker", "builder", "prune"), [])
+        self.assertEqual(docker.ran("docker", "image", "prune"), [])
 
     def test_gate_keeps_an_image_the_workspace_already_had(self) -> None:
         docker = FakeDocker(label="whatever")
@@ -525,6 +538,23 @@ class JunitTests(unittest.TestCase):
             path.write_text("not xml")
             self.assertIsNone(junit_outcomes(path))
             self.assertIsNone(junit_outcomes(Path(tmp) / "missing.xml"))
+
+    def test_strip_ansi(self) -> None:
+        text = "\x1b[31m\x1b[1mCaused by: Error\x1b[22m: no jsdom\x1b[39m \x1b]8;;http://x\x07link\x1b]8;;\x07"
+        self.assertEqual(strip_ansi(text), "Caused by: Error: no jsdom link")
+
+    def test_problem_names_ansi_codes_in_the_report(self) -> None:
+        # mocha's xunit reporter escapes ESC as &#x1B;, which XML 1.0 forbids.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.xml"
+            path.write_text('<testsuite><testcase name="a"><failure>&#x1B;[31mboom</failure></testcase></testsuite>')
+            self.assertIsNone(junit_outcomes(path))
+            problem, fix = junit_problem(path)
+            self.assertIn("control characters", problem)
+            self.assertIn("NO_COLOR=1", fix)
+            path.write_text('<testsuite><testcase name="a"><failure>tab&#x9;ok</failure>')
+            self.assertIn("not well-formed", junit_problem(path)[0])
+            self.assertEqual(junit_problem(Path(tmp) / "missing.xml")[0], "no file at --output_path")
 
     def test_gates_passed(self) -> None:
         self.assertTrue(gates_passed([]))
