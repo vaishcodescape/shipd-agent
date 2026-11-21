@@ -22,7 +22,7 @@ from contribute.run_rules import (
     rule_for,
     tokens_spent_on_runs,
 )
-from contribute.scout import check_repo_eligibility, is_blocked, normalize_repo
+from contribute.scout import check_repo_eligibility, is_blocked
 from contribute.shipd_cli import (
     INSTALL_HINT,
     ShipdCli,
