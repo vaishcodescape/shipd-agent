@@ -78,6 +78,15 @@ class WorkspaceTests(Fixture):
         self.assertIn("occurs 0 times", self.ws.edit_file("src/agg.go", "nope", "x"))
         self.assertIn("Edited", self.ws.edit_file("src/agg.go", "func Sum() {}", "func Sum() int { return 0 }"))
 
+    def test_artifact_tools_reject_invalid_dockerfile_and_keep_the_saved_file(self) -> None:
+        valid = ('FROM public.ecr.aws/d3j8x8q7/olympus-base-python:latest\n'
+                 'WORKDIR /app\nRUN pip install pytest\nCMD ["/bin/bash"]\n')
+        tools = {tool.name: tool for tool in self.ws.container_tools(with_build=True)}
+        self.assertIn("Wrote", tools["write_artifact"].invoke({"name": "Dockerfile", "content": valid}))
+        result = tools["write_artifact"].invoke({"name": "Dockerfile", "content": "FROM python:3.12-bookworm\n"})
+        self.assertIn("Not built FROM an Olympus base image", result)
+        self.assertEqual(tools["read_artifact"].invoke({"name": "Dockerfile"}), valid)
+
     def test_diff_includes_new_files_and_leaves_index_alone(self) -> None:
         self.ws.write_file("src/agg.go", "package src\n\nfunc Sum() int { return 1 }\n")
         self.ws.write_file("src/distinct.go", "package src\n")
@@ -268,6 +277,7 @@ class CreatorTests(Fixture):
         test_patch = self.c.artifact("test.patch").read_text()
         solution_patch = self.c.artifact("solution.patch").read_text()
         self.assertIn("b/test.sh", test_patch)
+        self.assertIn("diff --git a/test.sh b/test.sh\nnew file mode 100755", test_patch)
         self.assertIn("b/src/distinct_test.go", test_patch)
         self.assertNotIn("distinct_test.go", solution_patch)
         self.assertIn("b/src/distinct.go", solution_patch)
@@ -308,10 +318,13 @@ class CreatorTests(Fixture):
         with patch("contribute.create.github_search", return_value=""), \
                 patch("contribute.create.fetch_opportunities", return_value=[]):
             self.make(llm, critic_rounds=0).run()
+        path = self.c.artifact("test.patch")
+        path.write_text(path.read_text().replace("b/test.sh\nnew file mode 100755", "b/test.sh\nnew file mode 100644"))
         again = FakeLLM(self.ws, [PASS])
         result = self.make(again).run()
         self.assertTrue(result.ok, result.message)
         self.assertEqual(again.labels, [])  # nothing re-generated
+        self.assertIn("b/test.sh\nnew file mode 100755", path.read_text())
 
     def test_no_pick_stops_and_keeps_ideas(self) -> None:
         llm = FakeLLM(self.ws, [])
@@ -394,12 +407,12 @@ class CreatorTests(Fixture):
 
     def test_no_fix_round_once_time_is_up(self) -> None:
         llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
-        with patch.dict(os.environ, {"CONTRIB_CREATE_MINUTES": "0"}), \
+        with patch.object(Creator, "time_left", return_value=0), \
                 patch("contribute.create.github_search", return_value=""), \
                 patch("contribute.create.fetch_opportunities", return_value=[]):
             result = self.make(llm).run()
         self.assertFalse(result.ok)
-        self.assertEqual(llm.labels.count("fix"), 1)  # one fix round always runs
+        self.assertNotIn("fix", llm.labels)
         self.assertEqual(llm.time_limits["solution"], 120)  # the per-phase floor
 
     def test_solution_loc_counts_added_code_lines(self) -> None:

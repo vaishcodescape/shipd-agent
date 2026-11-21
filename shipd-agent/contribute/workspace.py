@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -21,15 +23,18 @@ from pydantic import BaseModel, Field
 from review.docker_tests import _default_run_cmd
 from review.token_budget import truncate_text
 from contribute.gates import (
+    DOCKER_WORK_SLOTS,
     PLATFORM,
     QUEST_PATH_RE,
     QUEST_WORD_RE,
     built_dockerfile,
     docker_build,
     dockerfile_digest,
+    dockerfile_gate,
+    format_gates,
     image_tag,
 )
-from contribute.state import Contribution
+from contribute.state import ARTIFACT_FILES, Contribution
 
 READ_MAX_CHARS = 16_000
 OUTPUT_MAX_CHARS = 8_000
@@ -103,6 +108,7 @@ class Workspace:
         self.dev_tag = image_tag(c)
         # Write policy for the current phase: None = any path.
         self.write_policy: Callable[[str], str | None] | None = None
+        self.deadline: float | None = None
         # Whether this object started the dev container, and every path synced
         # into it (a path reverted on the host must be synced back).
         self._live = False
@@ -190,6 +196,8 @@ class Workspace:
             return f"Error: {exc}"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+        if target == self.repo.resolve() / "test.sh":
+            target.chmod(target.stat().st_mode | 0o111)
         return f"Wrote {path} ({len(content.splitlines())} lines)."
 
     def edit_file(self, path: str, old: str, new: str) -> str:
@@ -227,11 +235,27 @@ class Workspace:
     def write_artifact(self, name: str, content: str) -> str:
         if name not in WRITABLE_ARTIFACTS:
             return f"Refused: only {', '.join(WRITABLE_ARTIFACTS)} can be written here."
+        path = self.c.artifact(name)
+        if path.is_symlink() or path.resolve().parent != self.c.root.resolve() / "artifacts":
+            return "Refused: the artifact must be kept in this contribution's artifacts directory."
         if QUEST_WORD_RE.search(re.sub(r"olympus-base-\w+", "", content)):
             return "Refused: content mentions Shipd/Olympus."
+        gate = dockerfile_gate(self.c, text=content)
+        if gate.blocking:
+            return "Refused: fix the Dockerfile before saving it.\n" + format_gates([gate])
         self.c.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        self.c.artifact(name).write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8")
         return f"Wrote artifacts/{name}."
+
+    def read_artifact(self, name: str) -> str:
+        if name not in ARTIFACT_FILES:
+            return "Error: use one of " + ", ".join(ARTIFACT_FILES)
+        path = self.c.artifact(name)
+        if path.is_symlink() or path.resolve().parent != self.c.root.resolve() / "artifacts":
+            return "Refused: the artifact must be kept in this contribution's artifacts directory."
+        if not path.is_file():
+            return f"Error: artifacts/{name} has not been written yet."
+        return truncate_text(path.read_text(encoding="utf-8"), READ_MAX_CHARS, label=name)
 
     # --- containers -------------------------------------------------------------
 
@@ -242,7 +266,10 @@ class Workspace:
         # into /app. Rebuilding the same Dockerfile re-uploads the context.
         if built_dockerfile(self.run_cmd, self.dev_tag) == dockerfile_digest(self.c):
             return "docker build exit 0\n(reused the existing image for this Dockerfile)"
-        code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=3600)
+        timeout = 3600 if self.deadline is None else min(3600, math.ceil(self.deadline - time.monotonic()))
+        if timeout <= 0:
+            return "docker build exit 124\nThe creation budget expired before the build could start."
+        code, out = docker_build(self.run_cmd, self.c, self.dev_tag, timeout=timeout)
         if code == 0:
             self._stop_container()  # it runs the old image
         tail = out[-OUTPUT_MAX_CHARS:]
@@ -265,6 +292,10 @@ class Workspace:
         self.run_cmd(["docker", "rm", "-f", self.container_name], timeout=60)
         self._live = False
         self._synced = set()
+
+    def close(self) -> None:
+        if self._live:
+            self._stop_container()
 
     def _start_container(self) -> tuple[int, str]:
         # One left by an earlier process may hold stale files or an old image.
@@ -314,9 +345,10 @@ class Workspace:
             f"timeout -k 10 {inner} bash -c {shlex.quote(command)}; rc=$?; "
             f'[ "$rc" = 124 ] && echo "timed out after {inner}s"; exit "$rc"'
         )
-        code, out = self.run_cmd(
-            ["docker", "exec", self.container_name, "/bin/bash", "-c", script], cwd=self.repo, timeout=timeout_sec,
-        )
+        with DOCKER_WORK_SLOTS:
+            code, out = self.run_cmd(
+                ["docker", "exec", self.container_name, "/bin/bash", "-c", script], cwd=self.repo, timeout=timeout_sec,
+            )
         if code == 124 or "is not running" in out or "No such container" in out:
             # Stragglers die with the container; the next call starts a fresh one.
             self._stop_container()
@@ -412,8 +444,14 @@ class Workspace:
         ]
         if with_build:
             tools += [
+                StructuredTool.from_function(
+                    self.read_artifact, name="read_artifact",
+                    description="Read a saved contribution artifact by name, such as Dockerfile or test.patch.",
+                ),
                 StructuredTool.from_function(self.write_artifact, name="write_artifact",
-                                             description="Write the Dockerfile.", args_schema=WriteArtifactInput),
+                                             description="Validate and save a complete Dockerfile. If rejected, repair "
+                                             "the findings and try again; the previous file stays on disk.",
+                                             args_schema=WriteArtifactInput),
                 StructuredTool.from_function(self.build_image, name="build_image",
                                              description="Build the dev image from the Dockerfile."),
             ]

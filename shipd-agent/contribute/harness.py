@@ -54,7 +54,8 @@ created and solved at the same time by other agents, each on its own clone.
 Do not try to split this contribution.
 
 The repository changes only through read_repo, list_directory, search_repo,
-write_repo, edit_repo, delete_repo, and write_artifact.
+write_repo, edit_repo, delete_repo, and write_artifact. Use read_artifact when
+available to inspect the saved contribution files during a repair.
 The built-in read_file, write_file, edit_file, ls, glob, and grep tools are
 private scratch. Writing there does not change the repo, the patches, or the
 Docker image.

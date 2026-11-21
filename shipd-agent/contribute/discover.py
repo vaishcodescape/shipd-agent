@@ -97,7 +97,10 @@ query($owner: String!, $name: String!, $count: Int!) {
 
 
 def _default_gh_json(args: list[str]) -> Any:
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    try:
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"gh {' '.join(args[:3])} timed out after {exc.timeout:g}s") from exc
     if result.returncode != 0:
         raise RuntimeError(f"gh {' '.join(args[:3])} failed: {result.stderr.strip()[:300]}")
     return json.loads(result.stdout or "null")
@@ -475,17 +478,18 @@ def cached_repo_ranking(
     None when there is no such run, or it did not search all of ``languages``.
     """
     path = cache_path()
-    if not path.is_file():
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        at = datetime.fromisoformat(payload["at"])
+        if (now or datetime.now(timezone.utc)) - at > CACHE_MAX_AGE:
+            return None
+        if languages and not set(languages) <= set(payload.get("languages") or []):
+            return None
+        # A ranking from before the language list changed can hold Rust or Go repos.
+        return [
+            c["repo"] for c in payload["candidates"]
+            if not c.get("rejected") and c.get("language") in ALLOWED_LANGUAGES
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        # An interrupted write or old cache format should never prevent discovery.
         return None
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    at = datetime.fromisoformat(payload["at"])
-    if (now or datetime.now(timezone.utc)) - at > CACHE_MAX_AGE:
-        return None
-    if languages and not set(languages) <= set(payload.get("languages") or []):
-        return None
-    # A ranking from before the language list changed can hold Rust or Go repos.
-    return [
-        c["repo"]
-        for c in payload["candidates"]
-        if not c.get("rejected") and c.get("language") in ALLOWED_LANGUAGES
-    ]

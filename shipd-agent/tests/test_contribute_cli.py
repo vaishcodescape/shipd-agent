@@ -5,15 +5,19 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import subprocess
 
 from contribute.cli import build_parser, find_challenge_id, main
-from contribute.state import Contribution
+from contribute.create import CreateResult
+from contribute.pipeline import Outcome
+from contribute.state import Contribution, load_contribution
 
 
 class ParserTests(unittest.TestCase):
@@ -157,8 +161,6 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(gate.budget, 194.5 + 162.5)
 
     def test_batch_runs_one_agent_per_contribution(self) -> None:
-        from contribute.create import CreateResult
-
         for i, language in enumerate(("Python", "TypeScript", "Rust")):
             c = Contribution(id=f"acme-widgets-{i}", repo=f"acme/w{i}", stage="created")
             c.artifacts_dir.mkdir(parents=True)
@@ -200,6 +202,79 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(start.call_count, 2)  # kept going after the failed clone
         self.assertIn("Skipping a/broken", out)
         self.assertEqual(code, 1)
+
+    def test_batch_replaces_a_broken_repo_while_the_other_worker_is_running(self) -> None:
+        replacement_started = threading.Event()
+
+        def start(repo, **kwargs):
+            c = Contribution(id=repo.replace("/", "-"), repo=repo)
+            c.save()
+            return c
+
+        def create(c, **kwargs):
+            def run():
+                if c.repo == "a/broken":
+                    return CreateResult(False, "build failed", retry_repo=True)
+                if c.repo == "a/slow" and not replacement_started.wait(5):
+                    return CreateResult(False, "replacement did not start while the slow job was running")
+                if c.repo == "a/spare":
+                    replacement_started.set()
+                return CreateResult(True, "ready")
+            return SimpleNamespace(run=run)
+
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.prefetch_base_images"), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.discovered_repos", side_effect=[
+                    ["a/broken", "a/slow"], ["a/spare"],
+                ]) as discover, \
+                patch("contribute.cli.start_contribution", side_effect=start), \
+                patch("contribute.cli.make_creator", side_effect=create), \
+                patch("contribute.cli.Pipeline") as pipeline:
+            pipeline.return_value.run.return_value = Outcome(done=True, ok=True, message="submitted")
+            code, out = self.run_cli("batch", "--count", "2", "--auto", "--repo-retries", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("2/2 submitted", out)
+        self.assertIn("of 325 shared tokens used", out)
+        self.assertEqual(discover.call_args.kwargs["used"], {"a/broken", "a/slow"})
+        self.assertTrue(load_contribution("a-broken").batch_failure)
+        self.assertEqual(len({id(call.args[2].shared) for call in pipeline.call_args_list}), 1)
+
+    def test_batch_reports_the_original_target_when_repos_run_out(self) -> None:
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.prefetch_base_images"), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.discovered_repos") as discover, \
+                patch("contribute.cli.start_contribution", return_value=Contribution(id="one", repo="a/one")) as start, \
+                patch("contribute.cli.make_creator") as creator, \
+                patch("contribute.cli.Pipeline") as pipeline:
+            creator.return_value.run.return_value = CreateResult(True, "ready")
+            pipeline.return_value.run.return_value = Outcome(done=True, ok=True)
+            code, out = self.run_cli("batch", "--count", "2", "--auto", "--repos", "A/One,https://github.com/a/one")
+        self.assertEqual(code, 1, out)
+        self.assertIn("1/2 submitted", out)
+        start.assert_called_once()
+        discover.assert_not_called()
+
+    def test_batch_preserves_drafts_and_respects_the_retry_limit(self) -> None:
+        for options, draft in ((["--repo-retries", "0"], ""), ([], "existing-draft")):
+            with self.subTest(options=options, draft=draft):
+                c = Contribution(id="one", repo="a/one", challenge_id=draft)
+                with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                        patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                        patch("contribute.cli.llm_setup_error", return_value=None), \
+                        patch("contribute.cli.prefetch_base_images"), \
+                        patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                        patch("contribute.cli.start_contribution", return_value=c) as start, \
+                        patch("contribute.cli.make_creator") as creator:
+                    creator.return_value.run.return_value = CreateResult(False, "local failure", retry_repo=True)
+                    code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one,a/spare", *options)
+                self.assertEqual(code, 1, out)
+                start.assert_called_once()
 
     def test_missing_contribution_is_an_error_not_a_crash(self) -> None:
         code, out = self.run_cli("status", "nope")

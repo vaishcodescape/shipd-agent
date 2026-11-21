@@ -61,8 +61,9 @@ def make_patch(files: dict[str, str]) -> str:
     chunks = []
     for path, body in files.items():
         lines = body.splitlines()
+        mode = "100755" if path == "test.sh" else "100644"
         chunks.append(
-            f"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            f"diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n"
             f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join("+" + line for line in lines) + "\n"
         )
     return "".join(chunks)
@@ -293,6 +294,18 @@ class MechanicalGateTests(GateFixture):
         with patch("contribute.gates.docker_cli_available", return_value=False):
             result = mechanical_gate(self.c)
         self.assertEqual(result.status, "SKIP")
+
+    def test_missing_xml_cannot_reuse_a_previous_runs_report(self) -> None:
+        self.assertEqual(self.run_gate(GOOD_RUNS).status, "PASS")
+
+        class MissingReport(FakeRunner):
+            def run(self, mode, *, with_solution, output):
+                if mode == "new" and not with_solution:
+                    return 1, "runner failed before writing junit"
+                return super().run(mode, with_solution=with_solution, output=output)
+
+        result = mechanical_gate(self.c, runner=MissingReport(GOOD_RUNS))
+        self.assertIn("wrote no valid JUnit XML", self.findings(result))
 
 
 class RunnerCommandTests(GateFixture):

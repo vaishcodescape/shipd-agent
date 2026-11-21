@@ -143,14 +143,16 @@ def readiness_criteria(checks_view: Mapping[str, Any]) -> list[Criterion]:
 
 
 def can_submit(checks_view: Mapping[str, Any]) -> bool:
-    return bool((checks_view.get("readiness") or {}).get("canSubmit"))
+    return (checks_view.get("readiness") or {}).get("canSubmit") is True
 
 
 # Status words normalised to pass / fail / active / pending. Only "pending"
 # and "not_run" were seen live (2026-11-21); the rest are tolerant guesses.
-_PASS_WORDS = {"pass", "passed", "met", "ok", "success", "succeeded", "done", "complete", "completed", "ready", "built"}
+_PASS_WORDS = {"pass", "passed", "met", "ok", "success", "succeeded", "done", "complete", "completed", "ready", "built",
+               "verified"}
 _FAIL_WORDS = {"fail", "failed", "error", "errored", "unmet", "blocked", "rejected"}
-_ACTIVE_WORDS = {"running", "in_progress", "queued", "building", "starting", "waiting", "active", "dispatched"}
+_ACTIVE_WORDS = {"running", "in_progress", "queued", "building", "starting", "waiting", "active", "dispatched",
+                 "verifying"}
 
 
 def normalize_status(raw: Any) -> str:
@@ -194,6 +196,18 @@ def _find_status_value(payload: Any, depth: int = 0) -> Any:
 
 def image_status_word(payload: Any) -> str:
     """pass (image ready) | active (building) | fail | pending (no image)."""
+    if isinstance(payload, Mapping) and "build" in payload:
+        build = payload.get("build") or {}
+        image = payload.get("image") or {}
+        build_status = build.get("status")
+        if build_status == "pending" or normalize_status(build_status) == "active":
+            return "active"
+        if image.get("lastBuildFailedForCurrentInputs"):
+            return "fail"
+        if "hasImage" in image:
+            if image.get("hasImage") and not image.get("stale"):
+                return "pass"
+            return "fail" if normalize_status(build_status) == "fail" else "pending"
     return normalize_status(_find_status_value(payload))
 
 
@@ -251,13 +265,13 @@ def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns
         if status in {"cancelled", "canceled", "stale"}:
             continue
         # Editing content stales every run; stale runs stop counting.
-        if raw.get("stale") or raw.get("isStale") or raw.get("hinted") or raw.get("isHinted"):
+        if raw.get("stale") or raw.get("isStale") or raw.get("hinted") or raw.get("isHinted") or raw.get("scratched"):
             continue
         run_version = _first(raw, "version", "problemVersion", "versionNumber")
         if current_version is not None and run_version is not None and run_version != current_version:
             continue
         try:
-            agent = rule_for(str(_first(raw, "codename", "agentCodename", "agent", "solver") or "")).name
+            agent = rule_for(str(_first(raw, "taskAgentCodename", "codename", "agentCodename", "agent", "solver") or "")).name
         except ValueError:
             parsed.unreadable += 1
             continue
@@ -275,6 +289,8 @@ def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns
                 sequence = int(value)
                 break
         flags = _flag_words(raw)
+        if isinstance(raw.get("fault"), str):
+            flags.append(raw["fault"].lower())
         parsed.ids.append(str(_first(raw, "runId", "id", "_id") or ""))
         parsed.runs.append(
             RolloutRun(
@@ -294,7 +310,7 @@ def find_challenge_id(payload: Any) -> str | None:
     if isinstance(payload, str):
         return payload if _CHALLENGE_ID_RE.match(payload) else None
     if isinstance(payload, dict):
-        for key in ("challengeId", "problemId", "id"):
+        for key in ("challengeId", "problemId", "id", "_id"):
             found = find_challenge_id(payload.get(key))
             if found:
                 return found
@@ -311,7 +327,7 @@ def find_challenge_id(payload: Any) -> str | None:
 
 
 def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
-    """Fields filled in ``content_dir`` that the draft (`problems pull --json`) lacks."""
+    """Local fields missing or different in `problems pull --json`."""
     saved = saved if isinstance(saved, Mapping) else {}
     task = saved.get("task") or {}
     files = saved.get("files") or {}
@@ -322,12 +338,17 @@ def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
     except ValueError:
         local = {}
     for key, value in local.items():
-        if value not in (None, "") and task.get(key) in (None, ""):
+        if value not in (None, "") and task.get(key) != value:
             missing.append(key)
     for field_name, filename in CONTENT_FIELDS.items():
         path = content_dir / filename
-        if path.is_file() and path.read_text(encoding="utf-8").strip() and not str(files.get(field_name) or "").strip():
-            missing.append(filename)
+        if path.is_file():
+            local_text = path.read_text(encoding="utf-8")
+            saved_text = files.get(field_name) or ""
+            if local_text.strip() and (
+                not isinstance(saved_text, str) or local_text != saved_text.replace("\r\n", "\n")
+            ):
+                missing.append(filename)
     return missing
 
 
@@ -513,9 +534,16 @@ class ShipdCli:
 # Challenge lifecycle words. Only "draft" was seen live (2026-11-21); the rest
 # are tolerant guesses at how Shipd names a submitted / returned challenge.
 _ACCEPTED_STATUS_RE = re.compile(r"accept|approved|paid|complete", re.I)
-_RETURNED_STATUS_RE = re.compile(r"revert|return|changes?.?request|request.?changes|reject|needs?.?(work|changes)|rework", re.I)
+_RETURNED_STATUS_RE = re.compile(
+    r"revert|return|revision.?request|changes?.?request|request.?changes|reject|needs?.?(work|changes)|rework", re.I,
+)
 _PENDING_STATUS_RE = re.compile(r"submit|review|verif|pending|queued|in.?progress", re.I)
 _FEEDBACK_KEY_RE = re.compile(r"feedback|review|reason|note|comment|finding|message|revert", re.I)
+
+
+def submit_verification(problem_view: Any) -> tuple[str, str]:
+    verification = (problem_view.get("submitVerification") or {}) if isinstance(problem_view, Mapping) else {}
+    return str(verification.get("status") or ""), str(verification.get("failureSummary") or "")
 
 
 def challenge_status(problem_view: Any) -> str:

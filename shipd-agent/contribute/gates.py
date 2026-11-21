@@ -7,14 +7,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,9 +58,13 @@ BASE_IMAGE = "public.ecr.aws/d3j8x8q7/olympus-base-{base}:latest"
 
 def _gate_parallel() -> int:
     try:
-        return max(1, int(os.environ.get("SHIPD_GATE_PARALLEL", "4")))
+        return max(1, int(os.environ.get("SHIPD_GATE_PARALLEL", "2")))
     except ValueError:
-        return 4
+        return 2
+
+
+# Shared by all contributions in this process, including agent commands and builds.
+DOCKER_WORK_SLOTS = threading.BoundedSemaphore(_gate_parallel())
 
 
 def prefetch_base_images(run_cmd=None, bases=("python", "typescript")) -> None:
@@ -65,9 +73,26 @@ def prefetch_base_images(run_cmd=None, bases=("python", "typescript")) -> None:
 
     run_cmd = run_cmd or _default_run_cmd
     for base in bases:
-        run_cmd(["docker", "pull", "--platform", PLATFORM, BASE_IMAGE.format(base=base)], timeout=1800)
+        image = BASE_IMAGE.format(base=base)
+        with DOCKER_WORK_SLOTS:
+            code, platform = run_cmd(["docker", "image", "inspect", "--format",
+                                      "{{.Os}}/{{.Architecture}}", image], timeout=30)
+            if code != 0 or platform.strip().splitlines()[-1:] != [PLATFORM]:
+                run_cmd(["docker", "pull", "--platform", PLATFORM, image], timeout=1800)
+
+
+def docker_infrastructure_error(code: int | None, output: str) -> bool:
+    return (code == 127 and "[Errno 2]" in output and "'docker'" in output) or any(
+        marker in output.lower() for marker in (
+            "docker daemon", "docker api at", "error during connect", "no space left on device",
+        )
+    )
+
+
 TEST_COMMAND_RE = re.compile(
-    r"\b(pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
+    r"(?:^RUN\s+|&&\s*|\|\|\s*|[;|]\s*)"
+    r"(?:(?:uv\s+run|poetry\s+run|python[\d.]*\s+-m|npx)\s+)?"
+    r"(?:pytest|go\s+test|cargo\s+(?:test|nextest)|npm\s+(?:run\s+)?test|yarn\s+test|pnpm\s+test|"
     r"jest|vitest|mocha|mvn\s+(?:\S+\s+)*test|gradle\w*\s+(?:\S+\s+)*test|ctest|\./test\.sh|tox)\b",
     re.I,
 )
@@ -107,6 +132,7 @@ class GateResult:
     findings: list[Finding] = field(default_factory=list)
     log: str = ""
     skipped: str = ""
+    infrastructure_error: bool = False
 
     @property
     def blocking(self) -> list[Finding]:
@@ -136,13 +162,22 @@ def added_lines(patch_text: str) -> str:
     )
 
 
+TEST_SH_DIFF = re.compile(r"^diff --git a/test\.sh b/test\.sh\n.*?(?=^diff --git |\Z)", re.M | re.S)
+NON_EXECUTABLE_MODE = re.compile(r"^(?:(?:new file|new) mode|index [^\n]+) 100644$", re.M)
+
+
 def extract_test_sh(patch_text: str) -> str | None:
-    """The full test.sh a test patch creates at the repo root, if any."""
-    blocks = re.split(r"(?=^diff --git )", patch_text, flags=re.M)
-    for block in blocks:
-        if re.match(r"^diff --git a/test\.sh b/test\.sh$", block, re.M):
-            return added_lines(block)
-    return None
+    """The changed lines of the root test.sh in the test patch, if any."""
+    match = TEST_SH_DIFF.search(patch_text)
+    return added_lines(match[0]) if match else None
+
+
+def make_test_sh_executable(patch_text: str) -> str:
+    """Repair the mode of an existing generated patch without changing its contents."""
+    return TEST_SH_DIFF.sub(
+        lambda match: re.sub(r"^new file mode 100644$", "new file mode 100755", match[0], count=1, flags=re.M),
+        patch_text, count=1,
+    )
 
 
 def _read(path: Path) -> str:
@@ -211,9 +246,10 @@ def description_gate(c: Contribution) -> GateResult:
     return gate
 
 
-def dockerfile_gate(c: Contribution) -> GateResult:
+def dockerfile_gate(c: Contribution, *, text: str | None = None) -> GateResult:
     gate = GateResult("Dockerfile")
-    text = _read(c.artifact("Dockerfile"))
+    if text is None:
+        text = _read(c.artifact("Dockerfile"))
     instructions = [
         line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")
     ]
@@ -289,10 +325,14 @@ def patches_gate(c: Contribution) -> GateResult:
             gate.add("MAJOR", f"Generated files or lockfiles in {name}", ", ".join(generated),
                      "Keep lockfiles, build output and vendored deps out of the patches.")
 
-    script = extract_test_sh(test_patch)
-    if script is None:
+    test_sh = TEST_SH_DIFF.search(test_patch)
+    if test_sh is None:
         gate.add("BLOCKER", "test.patch does not create test.sh at the repo root", "no diff for test.sh")
         return gate
+    if NON_EXECUTABLE_MODE.search(test_sh[0]):
+        gate.add("BLOCKER", "test.sh is not executable", "test.patch records mode 100644",
+                 "Make test.sh executable and regenerate test.patch.")
+    script = added_lines(test_sh[0])
     if "--output_path" not in script:
         gate.add("BLOCKER", "test.sh ignores --output_path", "test.sh")
     if not (re.search(r"\bbase\b", script) and re.search(r"\bnew\b", script)):
@@ -370,7 +410,11 @@ def junit_outcomes(path: Path) -> dict[str, str] | None:
 
 def image_tag(c: Contribution) -> str:
     """One image per contribution, shared by the agents' workspace and the gates."""
-    return "contrib-dev-" + re.sub(r"[^a-z0-9-]", "-", c.id.lower())[:48]
+    slug = re.sub(r"[^a-z0-9-]", "-", c.id.lower())
+    if len(slug) > 48:
+        digest = hashlib.sha256(c.id.encode()).hexdigest()[:12]
+        slug = f"{slug[:35]}-{digest}"
+    return f"contrib-dev-{slug}"
 
 
 def dockerfile_digest(c: Contribution) -> str:
@@ -413,13 +457,21 @@ def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int) -> tuple[i
         "--label", f"{DOCKERFILE_LABEL}={dockerfile_digest(c)}",
         "-t", tag, "-f", str(c.artifact("Dockerfile").resolve()),
     ]
-    with BUILD_SLOTS:
+    deadline = time.monotonic() + timeout
+    with ExitStack() as slots:
+        for slot in (BUILD_SLOTS, DOCKER_WORK_SLOTS):
+            if not slot.acquire(timeout=max(0, deadline - time.monotonic())):
+                return 124, "Timed out waiting for an available Docker build slot."
+            slots.callback(slot.release)
         tree, err = _head_tree(c.repo_dir)
         if err:
             return 1, f"docker build exit 1\n{err}"
         context = tree if tree is not None else c.repo_dir
         try:
-            code, out = run_cmd(argv + [str(context)], cwd=context, timeout=timeout)
+            remaining = math.ceil(deadline - time.monotonic())
+            if remaining <= 0:
+                return 124, "Docker build budget expired while preparing the build context."
+            code, out = run_cmd(argv + [str(context)], cwd=context, timeout=remaining)
         finally:
             if tree is not None:
                 shutil.rmtree(tree, ignore_errors=True)
@@ -501,7 +553,7 @@ class PatchedImageRunner:
         steps = [f'apply_patch() {{ {apply}; }}', f"apply_patch {PATCH_MOUNT}/test.patch"]
         if with_solution:
             steps.append(f"apply_patch {PATCH_MOUNT}/solution.patch")
-        steps.append(f"./test.sh --output_path {output} {mode}")
+        steps.append(f"./test.sh --output_path {shlex.quote(str(output))} {mode}")
         script = "cd /app && " + " && ".join(steps)
         name = f"{self.tag}-gate-{uuid.uuid4().hex[:8]}"
         argv = [
@@ -510,10 +562,11 @@ class PatchedImageRunner:
             "-v", f"{output.parent}:{output.parent}",
             self.tag, "/bin/bash", "-c", script,
         ]
-        code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
-        if code == 124:
-            # Killing the docker client leaves the container running.
-            self.run_cmd(["docker", "rm", "-f", name], timeout=60)
+        with DOCKER_WORK_SLOTS:
+            code, out = self.run_cmd(argv, cwd=self.c.repo_dir, timeout=self.run_timeout)
+            if code == 124:
+                # Killing the docker client leaves the container running.
+                self.run_cmd(["docker", "rm", "-f", name], timeout=60)
         return code, out
 
     def cleanup(self) -> None:
@@ -533,14 +586,15 @@ def mechanical_gate(
 
     Without the solution base passes and new fails; with it both pass. Each of
     those runs is repeated ``repeats`` times and every test must keep its result.
-    The runs are independent containers, so up to ``parallel`` run at once
-    (SHIPD_GATE_PARALLEL, default 4); running side by side also shakes out
+    The runs are independent containers, with a shared Docker limit
+    (SHIPD_GATE_PARALLEL, default 2); running side by side also shakes out
     timing-dependent tests.
     """
     gate = GateResult("tests in Docker")
     if runner is None:
         if not docker_cli_available():
             gate.skipped = "Docker is not running"
+            gate.infrastructure_error = True
             return gate
         runner = PatchedImageRunner(c)
     try:
@@ -559,6 +613,7 @@ def mechanical_gate(
         code, out = runner.build()
         gate.log = out
         if code != 0:
+            gate.infrastructure_error = docker_infrastructure_error(code, out)
             gate.add("BLOCKER", "Docker image does not build from the clean repo", out[-2000:],
                      "Install every dependency at build time; the build must not need the patches.")
             return gate
@@ -568,6 +623,8 @@ def mechanical_gate(
             return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
 
         jobs = [(mode, with_solution, attempt) for mode, with_solution, _, _ in expectations for attempt in attempts]
+        for job in jobs:
+            xml_path(*job).unlink(missing_ok=True)
         with ThreadPoolExecutor(max_workers=parallel or _gate_parallel()) as pool:
             finished = dict(zip(jobs, pool.map(
                 lambda job: runner.run(job[0], with_solution=job[1], output=xml_path(*job)), jobs
@@ -578,10 +635,14 @@ def mechanical_gate(
             for attempt in attempts:
                 xml = xml_path(mode, with_solution, attempt)
                 code, out = finished[(mode, with_solution, attempt)]
+                gate.infrastructure_error |= docker_infrastructure_error(code, out)
                 gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
                 outcomes = junit_outcomes(xml) if junit else {}
                 seen.append((code, outcomes))
                 if attempt == 0:
+                    if code in {124, 125, 126, 127, 137, 143}:
+                        gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
+                        break
                     if (code == 0) != should_pass:
                         gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
                         break

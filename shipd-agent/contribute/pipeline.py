@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
@@ -45,6 +46,7 @@ from contribute.shipd_cli import (
     normalize_status,
     parse_agent_runs,
     readiness_criteria,
+    submit_verification,
     trial_qa_status,
     unsaved_fields,
 )
@@ -175,6 +177,8 @@ class Outcome:
     ok: bool = False
     message: str = ""
     options: list[str] = field(default_factory=list)
+    retry_repo: bool = False
+    pending: bool = False
 
 
 CONTINUE = Outcome(done=False)
@@ -215,6 +219,7 @@ class Pipeline:
         # Frees the clone, dev image and caches once submitted (cleanup.release_disk).
         self.cleanup = cleanup
         self.wait_timeout_min = wait_timeout_min
+        self.check_repair_attempted = False
         self.confirm = confirm
         self.log = log
         # Reports the step being worked on (contribute/tui.py STEPS).
@@ -274,6 +279,13 @@ class Pipeline:
         detail = next(
             (c.detail for c in readiness_criteria(view) if c.id == criterion_id), ""
         )
+        if self.gate.auto and self.reviser and not self.check_repair_attempted and criterion_id in {
+            "prechecks", "dynamicChecks",
+        }:
+            feedback = "\n".join(x for x in (detail, extract_feedback(view.get(criterion_id))) if x)
+            if feedback:
+                self.check_repair_attempted = True
+                return self._revise_after_failure(criterion_id, feedback, f"{what} failed on Shipd")
         return Outcome(
             done=True,
             message=f"{what} failed on Shipd{': ' + detail if detail else ''}.",
@@ -283,20 +295,22 @@ class Pipeline:
             ],
         )
 
-    def _check_saved(self) -> Outcome:
+    def _check_saved(self, *, allow_repush: bool = False) -> Outcome:
         """Read the draft back and re-push once if a field did not land."""
         c = self.c
         missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
-        if missing:
-            self.log(f"Draft is missing {', '.join(missing)}; pushing again.")
+        if missing and allow_repush:
+            self.log(f"Draft differs in {', '.join(missing)}; pushing again.")
             self.cli.push(c.challenge_id, c.artifacts_dir)
             missing = unsaved_fields(self.cli.content(c.challenge_id), c.artifacts_dir)
         if missing:
             return Outcome(
                 done=True,
-                message=f"Shipd did not save {', '.join(missing)} on draft {c.challenge_id}.",
+                message=f"Shipd did not save matching values for {', '.join(missing)} on draft {c.challenge_id}.",
                 options=[f"Compare: shipd problems pull {c.challenge_id} --json"],
             )
+        c.verified_hash = c.pushed_hash
+        c.save()
         return CONTINUE
 
     def _start_image_build(self) -> Outcome | None:
@@ -328,6 +342,8 @@ class Pipeline:
 
     def step(self) -> Outcome:
         c = self.c
+        if c.stage == "verifying" and c.challenge_id:
+            return self._follow_verification()
         if c.stage == "submitted" and c.challenge_id:
             self.progress("submit")
             return self._after_submit()
@@ -339,15 +355,20 @@ class Pipeline:
             return Outcome(done=True, message=f"Content incomplete: {', '.join(missing)}.")
 
         current = artifacts_hash(c)
+        if c.stage == "revising" and c.revisions and c.revisions[-1].get("content") == current:
+            return Outcome(done=True, message="The returned draft needs a content revision before re-running checks.",
+                           options=[f"Revise: ./run.sh --mode contributor revise {c.id}"])
         if not c.challenge_id or c.pushed_hash != current:
             self.progress("draft")
         # Free local gates, once per content version, before anything is pushed.
-        if c.gates.get("content") != current:
+        if c.gates.get("content") != current or c.gates.get("infrastructure_error"):
             self.log("Running local gates (free) on the current content…")
             results = self.gates(c)
+            infrastructure_error = any(r.infrastructure_error for r in results)
             c.gates = {
                 "content": current,
                 "ok": gates_passed(results),
+                "infrastructure_error": infrastructure_error,
                 "results": {r.name: r.status for r in results},
             }
             c.save()
@@ -356,6 +377,7 @@ class Pipeline:
                     done=True,
                     message="Local gates failed; nothing was pushed or spent.\n" + format_gates(results),
                     options=["Fix artifacts/ and run again."],
+                    retry_repo=not infrastructure_error,
                 )
             c.reach("gates_passed", "local gates passed")
             c.save()
@@ -364,6 +386,7 @@ class Pipeline:
                 done=True,
                 message="Local gates failed on this content; nothing was pushed or spent.",
                 options=["Fix artifacts/ and run again."],
+                retry_repo=True,
             )
         if not c.challenge_id:
             payload = self.cli.create(c.artifacts_dir)
@@ -375,7 +398,7 @@ class Pipeline:
             c.reach("drafted", f"draft {challenge_id} created")
             c.save()
             self.log(f"Created Shipd draft {challenge_id}.")
-            return self._check_saved()
+            return self._check_saved(allow_repush=True)
         if c.pushed_hash != current:
             # Editing any field stales every finished rollout (their tokens are
             # lost) and an edit during a batch stales it all. Results first,
@@ -410,16 +433,25 @@ class Pipeline:
             c.pushed_hash = current
             c.save()
             self.log("Pushed changed content to the Shipd draft.")
-            return self._check_saved()
+            return self._check_saved(allow_repush=True)
+        if c.verified_hash != current:
+            saved = self._check_saved()
+            if saved.done:
+                return saved
 
         self.progress("checks")
         view = self.cli.checks_view(c.challenge_id)
+        if can_submit(view) and trial_qa_status(view) == "pass":
+            return self._submit()
 
         status = criterion_status(view, "prechecks")
         if status == "fail":
             return self._failed(view, "prechecks", "Prechecks")
         if status != "pass":
-            if status != "active":
+            remote_prechecks = view.get("prechecks") or []
+            if status != "active" and not any(
+                item.get("status") in {"pending", "running"} for item in remote_prechecks if isinstance(item, dict)
+            ):
                 self.log("Running prechecks (free).")
                 self.cli.run_prechecks(c.challenge_id)
             # The image builds while the checks run: 0.5 tokens, and the local
@@ -436,6 +468,8 @@ class Pipeline:
             return CONTINUE
 
         status = criterion_status(view, "scopeGate")
+        if (view.get("scopeGate") or {}).get("inFlight"):
+            status = "active"
         if status == "fail":
             return self._failed(view, "scopeGate", "Scope Gate")
         if status not in ("pass", "active"):
@@ -494,8 +528,7 @@ class Pipeline:
             return CONTINUE
         if parsed.unreadable:
             self.log(
-                f"WARNING: {parsed.unreadable} finished run(s) could not be read; "
-                "Shipd's criteria below still decide."
+                f"Shipd returned {parsed.unreadable} finished run(s) with an unreadable model or verdict."
             )
         c.rollouts = [run.to_dict() for run in parsed.runs]
         c.save()
@@ -520,6 +553,11 @@ class Pipeline:
             # The run list hid a sequence length that Shipd itself has judged.
             decision = RolloutDecision(action="trial_qa", outcome="ok", reason="Shipd: long Orion runs.")
         if decision.action == "run":
+            if parsed.unreadable:
+                return Outcome(
+                    done=True, message="Shipd returned unreadable finished rollouts. Resolve their verdicts before launching more.",
+                    options=[f"Inspect: shipd runs list {c.challenge_id} --json"],
+                )
             if self.token_saver:
                 mix = {rule_for(decision.agent).name: 1}  # type: ignore[arg-type]
             else:
@@ -555,30 +593,99 @@ class Pipeline:
             blocked = self._review_rollouts(parsed)
             if blocked is not None:
                 return blocked
-            outcome = self._paid(
-                "Trial QA", trial_qa_cost(runs), lambda: self.cli.run_trial_qa(c.challenge_id, confirmed=True)
-            )
+            cost = (view.get("trialQa") or {}).get("tokenCost")
+            if type(cost) not in (int, float) or cost < 0:
+                cost = trial_qa_cost(runs)
+            outcome = self._paid("Trial QA", cost, lambda: self.cli.run_trial_qa(c.challenge_id, confirmed=True))
             if not outcome.done:
                 self._wait()
             return outcome
 
+        remaining = [
+            x.label for x in readiness_criteria(view) if x.stale or normalize_status(x.status) != "pass"
+        ]
+        return Outcome(
+            done=True,
+            message="Shipd does not allow submitting yet: " + (", ".join(remaining) or "see checks view") + ".",
+        )
+
+    def _submit(self) -> Outcome:
+        c = self.c
         self.progress("submit")
-        if not can_submit(view):
-            pending = [
-                x.label for x in readiness_criteria(view) if normalize_status(x.status) != "pass"
-            ]
-            return Outcome(
-                done=True,
-                message="Shipd does not allow submitting yet: " + (", ".join(pending) or "see checks view") + ".",
-            )
+        saved = self._check_saved()
+        if saved.done:
+            return saved
         if not (self.auto_submit or self.confirm(f"Submit {c.challenge_id} to Olympus? This cannot be undone.")):
             return Outcome(done=True, message="Ready to submit; not submitted (not confirmed).")
-        self.cli.submit(c.challenge_id, as_quest="olympus", confirm_submit=True)
-        c.reach("submitted", "submitted on Shipd")
+        # Save the handoff before dispatch. A timeout can happen after Shipd
+        # received the request, and restarting must check the receipt first.
+        c.reach("verifying", "submit requested")
+        c.save()
+        try:
+            receipt = self.cli.submit(c.challenge_id, as_quest="olympus", confirm_submit=True)
+        except ShipdCliError as exc:
+            if exc.exit_code in {1, 2, 3}:
+                c.advance("rollouts_done", "Shipd refused the submit request")
+                c.save()
+            if exc.exit_code != 124:
+                raise
+            self.log("The submit command timed out. Checking whether Shipd received it…")
+            return CONTINUE
+        if isinstance(receipt, dict) and receipt.get("outcome") == "submitted":
+            return self._submitted()
+        self.log("Submit requested. Waiting for Shipd to confirm verification…")
+        return CONTINUE
+
+    def _submitted(self, *, accepted: bool = False) -> Outcome:
+        c = self.c
+        c.reach("accepted" if accepted else "submitted", "Shipd confirmed submission")
         c.save()
         if self.cleanup is not None:
-            self.cleanup(c)
+            try:
+                self.cleanup(c)
+            except OSError as exc:
+                self.log(f"Submitted successfully; local cleanup failed: {exc}")
         return Outcome(done=True, ok=True, message=f"Submitted {c.challenge_id}.")
+
+    def _follow_verification(self, view=None) -> Outcome:
+        c = self.c
+        self.progress("submit")
+        deadline = time.monotonic() + self.wait_timeout_min * 60
+        reported = None
+        while True:
+            if view is None:
+                view = self.cli.problems_view(c.challenge_id)
+            verification, detail = submit_verification(view)
+            status = challenge_status(view)
+            if status == "accepted":
+                return self._submitted(accepted=True)
+            submitted_status = view.get("status") in {"submitted", "pending_review", "in_review", "under_review",
+                                                        "finalizing_review"}
+            if verification in {"failed", "errored", "voided"} or status == "returned":
+                message = f"Shipd submission verification {verification or 'failed'}"
+                if verification == "failed" or status == "returned":
+                    feedback = detail or (extract_feedback(view) if status == "returned" else "")
+                    return self._revise_after_failure(status, feedback, message)
+                c.advance("rollouts_done", message)
+                c.verified_hash = ""
+                c.save()
+                return Outcome(done=True, message=f"{message}: {detail}" if detail else message + ".",
+                               options=[f"Inspect: shipd problems view {c.challenge_id}"])
+            if verification == "submitted" or (not verification and submitted_status):
+                return self._submitted()
+            progress = (view.get("submitVerification") or {}).get("progressStep")
+            if progress and progress != reported:
+                self.log(f"Shipd verification: {progress}")
+                reported = progress
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return Outcome(
+                    done=True, pending=True,
+                    message=f"Shipd has not confirmed submission of {c.challenge_id} yet.",
+                    options=[f"Resume: ./run.sh --mode contributor run {c.id} --auto --auto-submit"],
+                )
+            time.sleep(min(30, remaining))
+            view = None
 
     def _review_rollouts(self, parsed: ParsedRuns) -> Outcome | None:
         """Judge every grade ourselves before Trial QA; stop on a misgraded run."""
@@ -613,6 +720,11 @@ class Pipeline:
         """Follow a submitted challenge: accepted, still processing, or returned."""
         c = self.c
         view = self.cli.problems_view(c.challenge_id)
+        verification, _ = submit_verification(view)
+        if verification == "verifying":
+            c.advance("verifying", "Shipd is still verifying the submission")
+            c.save()
+            return self._follow_verification(view)
         status = challenge_status(view)
         if status == "accepted":
             c.reach("accepted", "accepted on Shipd")
@@ -624,14 +736,18 @@ class Pipeline:
                 message=f"Submitted; Shipd is still processing it (status: {status}). Run again later.",
             )
         feedback = extract_feedback(view) or extract_feedback(self.cli.checks_view(c.challenge_id))
-        c.revisions.append({"status": status, "feedback": feedback})
-        c.advance("revising", "returned after submit")
+        return self._revise_after_failure(status, feedback, "The submission came back from review")
+
+    def _revise_after_failure(self, status: str, feedback: str, message: str) -> Outcome:
+        c = self.c
+        c.revisions.append({"status": status, "feedback": feedback, "content": c.pushed_hash})
+        c.advance("revising", message)
         c.save()
-        self.log("The submission came back from review" + (":\n" + feedback[:1500] if feedback else "."))
+        self.log(message + (":\n" + feedback[:1500] if feedback else "."))
         if self.reviser is None or not feedback:
             return Outcome(
                 done=True,
-                message="Returned for changes. Revise it, then run again.",
+                message=f"{message}. Revise the draft, then resume." + (f"\n{feedback}" if feedback else ""),
                 options=[f"./run.sh --mode contributor revise {c.id} --feedback-file <file with the reviewer's notes>"],
             )
         result = self.reviser(c, feedback)
@@ -646,7 +762,11 @@ class Pipeline:
                 outcome = self.step()
             except ShipdCliError as exc:
                 hint = ["Sign in again: shipd login"] if exc.exit_code == 2 else []
-                return Outcome(done=True, message=str(exc), options=hint)
+                outcome = Outcome(done=True, message=str(exc), options=hint)
             if outcome.done:
-                return outcome
-        return Outcome(done=True, message=f"Stopped after {max_rounds} rounds without finishing.")
+                break
+        else:
+            outcome = Outcome(done=True, message=f"Stopped after {max_rounds} rounds without finishing.")
+        self.c.last_blocker = "" if outcome.ok else outcome.message
+        self.c.save()
+        return outcome
