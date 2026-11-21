@@ -83,16 +83,17 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("--count", out)
 
-    def test_no_command_starts_an_auto_batch(self) -> None:
-        answers = iter(["2", "n"])
-        with patch("contribute.cli.ask", side_effect=lambda q: next(answers)), \
+    def test_no_command_asks_only_the_count_then_runs_unattended(self) -> None:
+        with patch("contribute.cli.ask", return_value="2") as ask, \
                 patch("contribute.cli.cmd_batch", return_value=0) as batch:
             code, _ = self.run_cli()
         self.assertEqual(code, 0)
+        ask.assert_called_once()
+        self.assertIn("How many submissions", ask.call_args.args[0])
         args = batch.call_args.args[0]
         self.assertEqual(args.count, 2)
         self.assertTrue(args.auto)
-        self.assertFalse(args.auto_submit)
+        self.assertTrue(args.auto_submit)
         self.assertEqual(args.repos, "")
         self.assertEqual(args.critic_rounds, 2)
 
