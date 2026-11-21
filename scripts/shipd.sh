@@ -71,8 +71,8 @@ Mode:
                        with the Shipd CLI. Everything after it goes to the
                        contributor CLI (try: --mode contributor --help).
                        With no command it sets up the LLM if needed, asks how
-                       many submissions to make, then builds and drives them
-                       in auto mode. A bare ./run.sh on a terminal asks which
+                       many submissions to make, then builds, drives and
+                       submits them unattended (auto mode). A bare ./run.sh on a terminal asks which
                        mode to use.
 
 Setup & diagnostics:
