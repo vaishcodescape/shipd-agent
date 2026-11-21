@@ -16,6 +16,7 @@ from contribute.shipd_cli import (
     extract_feedback,
     format_mix,
     parse_agent_runs,
+    parse_json_output,
     readiness_criteria,
 )
 
@@ -150,6 +151,56 @@ class ShipdCliTests(unittest.TestCase):
             format_mix({"Nova": 0})
         with self.assertRaises(ValueError):
             format_mix({})
+
+
+class Flaky:
+    """Fails with ``errors`` first, then answers ``stdout``."""
+
+    def __init__(self, errors: list[tuple[int, str]], stdout: str = "{}") -> None:
+        self.errors = list(errors)
+        self.stdout = stdout
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(argv)
+        if self.errors:
+            code, stderr = self.errors.pop(0)
+            return subprocess.CompletedProcess(argv, code, "", stderr)
+        return subprocess.CompletedProcess(argv, 0, self.stdout, "")
+
+
+class RetryTests(unittest.TestCase):
+    def test_reads_retry_network_errors(self) -> None:
+        runner, slept = Flaky([(1, "TypeError: fetch failed"), (1, "HTTP 503 Service Unavailable")], '{"v": 1}'), []
+        cli = ShipdCli(runner=runner, sleep=slept.append)
+        self.assertEqual(cli.checks_view("ch1"), {"v": 1})
+        self.assertEqual(len(runner.calls), 3)
+        self.assertEqual(slept, [5, 20])
+
+    def test_a_verdict_is_not_retried(self) -> None:
+        runner = Flaky([(1, "Prechecks failed: URL in description")])
+        with self.assertRaises(ShipdCliError) as caught:
+            ShipdCli(runner=runner, sleep=lambda s: None).checks_view("ch1")
+        self.assertFalse(caught.exception.transient)
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_paid_steps_are_never_resent(self) -> None:
+        # A lost answer may still have dispatched (and charged) the step.
+        runner = Flaky([(1, "socket hang up")])
+        with self.assertRaises(ShipdCliError) as caught:
+            ShipdCli(runner=runner, sleep=lambda s: None).run_all_checks("ch1", confirmed=True)
+        self.assertTrue(caught.exception.transient)  # the batch resumes it after re-reading Shipd
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_wait_timeout_is_a_result_not_a_glitch(self) -> None:
+        self.assertFalse(ShipdCliError(["checks", "wait", "ch1"], 124, "still running").transient)
+        self.assertTrue(ShipdCliError(["checks", "view", "ch1"], 124, "no answer after 300s").transient)
+
+    def test_json_after_a_notice_line(self) -> None:
+        self.assertEqual(parse_json_output('Update available: 0.4.1\n{"id": "ch1"}\n'), {"id": "ch1"})
+        self.assertIsNone(parse_json_output("  "))
+        with self.assertRaises(ValueError):
+            parse_json_output("not json")
 
 
 class TimeoutTests(unittest.TestCase):

@@ -22,6 +22,8 @@ from contribute.gates import (
     dockerfile_gate,
     gates_passed,
     junit_outcomes,
+    junit_problem,
+    strip_ansi,
     mechanical_gate,
     patches_gate,
     repo_gate,
@@ -536,6 +538,23 @@ class JunitTests(unittest.TestCase):
             path.write_text("not xml")
             self.assertIsNone(junit_outcomes(path))
             self.assertIsNone(junit_outcomes(Path(tmp) / "missing.xml"))
+
+    def test_strip_ansi(self) -> None:
+        text = "\x1b[31m\x1b[1mCaused by: Error\x1b[22m: no jsdom\x1b[39m \x1b]8;;http://x\x07link\x1b]8;;\x07"
+        self.assertEqual(strip_ansi(text), "Caused by: Error: no jsdom link")
+
+    def test_problem_names_ansi_codes_in_the_report(self) -> None:
+        # mocha's xunit reporter escapes ESC as &#x1B;, which XML 1.0 forbids.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.xml"
+            path.write_text('<testsuite><testcase name="a"><failure>&#x1B;[31mboom</failure></testcase></testsuite>')
+            self.assertIsNone(junit_outcomes(path))
+            problem, fix = junit_problem(path)
+            self.assertIn("control characters", problem)
+            self.assertIn("NO_COLOR=1", fix)
+            path.write_text('<testsuite><testcase name="a"><failure>tab&#x9;ok</failure>')
+            self.assertIn("not well-formed", junit_problem(path)[0])
+            self.assertEqual(junit_problem(Path(tmp) / "missing.xml")[0], "no file at --output_path")
 
     def test_gates_passed(self) -> None:
         self.assertTrue(gates_passed([]))

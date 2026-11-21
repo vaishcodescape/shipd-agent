@@ -12,9 +12,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from contribute.agents import Critique, IdeaList, Issue, SubmissionDocs, TaskDescription, TaskIdea
-from contribute.create import Creator, solution_loc
+from contribute.create import Creator, auto_pick, solution_loc
 from contribute.state import Contribution, load_contribution
-from contribute.workspace import Workspace, github_search, is_test_path
+from contribute import workspace as workspace_module
+from contribute.workspace import Workspace, github_search, is_test_path, search_failed, throttle_search
 
 
 def git(repo: Path, *args: str) -> str:
@@ -188,6 +189,48 @@ class WorkspaceTests(Fixture):
                            if argv[:2] == ["docker", "run"] else (1, "build failed"))
         self.assertIn("rebuilding it failed", broken.run_in_container("cargo check"))
 
+    def test_github_search_waits_out_the_rate_limit_and_caches(self) -> None:
+        workspace_module._search_cache.clear()
+        calls, slept = [], []
+
+        def runner(argv, **kw):
+            calls.append(argv[2])
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "HTTP 403: API rate limit exceeded for user ID 1.")
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        out = github_search("acme/db", "rate-limited query", runner=runner, sleep=slept.append)
+        self.assertEqual(out, "(no matching PRs or issues)")
+        self.assertFalse(search_failed(out))
+        self.assertEqual(calls, ["prs", "prs", "issues"])
+        self.assertIn(30, slept)
+        github_search("acme/db", "rate-limited query", runner=runner, sleep=slept.append)
+        self.assertEqual(len(calls), 3)  # answered from the cache
+
+    def test_a_search_that_keeps_failing_is_not_a_clean_duplicate_check(self) -> None:
+        workspace_module._search_cache.clear()
+        runner = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "HTTP 403: API rate limit exceeded")
+        out = github_search("acme/db", "always limited", runner=runner, sleep=lambda s: None)
+        self.assertTrue(search_failed(out))
+        unchecked = {"effective_difficulty": 5, "duplicate_check_failed": True}
+        checked = {"effective_difficulty": 4, "duplicate_check_failed": False}
+        self.assertEqual(auto_pick([unchecked, checked]), 1)
+        self.assertIsNone(auto_pick([unchecked]))
+
+    def test_search_throttle_holds_the_per_minute_limit(self) -> None:
+        workspace_module._search_times.clear()
+        clock, slept = [1000.0], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += seconds
+
+        for _ in range(workspace_module.SEARCH_PER_MINUTE + 1):
+            throttle_search(now=lambda: clock[0], sleep=sleep)
+        self.assertEqual(len(slept), 1)
+        self.assertGreaterEqual(clock[0] - 1000.0, 60)
+        workspace_module._search_times.clear()
+
     def test_github_search_formats_hits(self) -> None:
         def runner(argv, **kw):
             kind = argv[2]
@@ -326,6 +369,17 @@ class CreatorTests(Fixture):
         self.assertEqual(again.labels, [])  # nothing re-generated
         self.assertIn("b/test.sh\nnew file mode 100755", path.read_text())
 
+    def test_auto_mode_scouts_again_after_rejecting_every_idea(self) -> None:
+        llm = FakeLLM(self.ws, [])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: None, rescout_on_reject=True,
+                             gates=lambda c, **kwargs: [], log=lambda m: None).run()
+        self.assertFalse(result.ok)
+        notes = json.loads((self.c.root / "notes.json").read_text())
+        self.assertNotIn("ideas", notes)
+        self.assertEqual(notes["rejected_ideas"][0]["title"], "Distinct aggregations")
+
     def test_no_pick_stops_and_keeps_ideas(self) -> None:
         llm = FakeLLM(self.ws, [])
         with patch("contribute.create.github_search", return_value=""), \
@@ -404,6 +458,82 @@ class CreatorTests(Fixture):
             self.assertTrue(self.make(llm).run().ok)
         task = json.loads(self.c.artifact("task.json").read_text())
         self.assertEqual((task["category"], task["difficulty"]), ("Bug Fix", "Medium"))
+
+    def scripted(self, llm: FakeLLM, idea: TaskIdea, descriptions: list[TaskDescription]) -> dict[str, str]:
+        """Serve ``idea`` and ``descriptions`` in order; returns each agent's last user message."""
+        users: dict[str, str] = {}
+        agent, structured = llm.agent, llm.structured
+
+        def scripted_structured(schema, system, user):
+            if schema is IdeaList:
+                return IdeaList(ideas=[idea])
+            if schema is TaskDescription:
+                return descriptions.pop(0)
+            return structured(schema, system, user)
+
+        def recording_agent(label, tools, system, user, **kwargs):
+            users[label] = user
+            return agent(label, tools, system, user, **kwargs)
+
+        llm.structured, llm.agent = scripted_structured, recording_agent
+        return users
+
+    def test_prompt_over_the_ask_limit_is_narrowed_before_building(self) -> None:
+        wide = IDEA.model_copy(update={"behaviours": [
+            "count(distinct x) counts different non-null values per group",
+            "count(distinct x) over an empty group is 0",
+            "a group of only nulls counts 0",
+        ]})
+        sprawl = " ".join(f"It must handle case {i}." for i in range(12))
+        replies = [
+            TaskDescription(title="Distinct", description=sprawl),
+            TaskDescription(title="Distinct", description=sprawl),
+            TaskDescription(title="Distinct", description="Add count(distinct x) to grouped queries.",
+                            behaviours=wide.behaviours[:1]),
+        ]
+        llm = FakeLLM(self.ws, [PASS])
+        users = self.scripted(llm, wide, replies)
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = self.make(llm).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(replies, [])  # the second repair got it under the limit
+        notes = json.loads((self.c.root / "notes.json").read_text())
+        self.assertEqual(notes["idea"]["behaviours"], wide.behaviours[:1])
+        self.assertNotIn("empty group", users["tests"])
+
+    def test_narrowing_the_prompt_in_self_check_tells_the_fix_to_follow(self) -> None:
+        wide = IDEA.model_copy(update={"behaviours": [
+            "count(distinct x) counts different non-null values per group",
+            "count(distinct x) over an empty group is 0",
+        ]})
+        too_many = Critique(
+            requirement_coverage=[],
+            issues=[Issue(area="prompt", problem="too many asks", fix="cut the empty-group case", blocking=True)],
+            summary="scope",
+        )
+        replies = [
+            TaskDescription(title="Distinct", description="Add count(distinct x) to grouped queries."),
+            TaskDescription(title="Distinct", description="Add count(distinct x) to grouped queries.",
+                            behaviours=wide.behaviours[:1]),
+        ]
+        llm = FakeLLM(self.ws, [too_many, PASS])
+        users = self.scripted(llm, wide, replies)
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = self.make(llm).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("now states only these behaviours", users["fix"])
+
+    def test_fix_rounds_use_the_time_a_resume_left(self) -> None:
+        creator = self.make(FakeLLM(self.ws, []))
+        with patch.object(Creator, "time_left", return_value=25 * 60):
+            self.assertEqual(creator.fix_seconds(2), 600)  # capped, not 3.6 min
+            self.assertEqual(creator.fix_seconds(1), 600)
+        with patch.object(Creator, "time_left", return_value=10 * 60):
+            self.assertAlmostEqual(creator.fix_seconds(2), 216)  # the fix share is the floor
+        with patch.object(Creator, "time_left", return_value=0):
+            self.assertEqual(creator.fix_seconds(2), 120)
 
     def test_no_fix_round_once_time_is_up(self) -> None:
         llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])

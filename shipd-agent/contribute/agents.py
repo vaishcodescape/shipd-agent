@@ -15,11 +15,16 @@ from pydantic import BaseModel, Field
 
 from review.config import ReviewConfig, get_review_config
 from review.llm import make_chat_model
+from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS
+from contribute.state import raise_if_stopped
 from contribute.tui import format_duration
 
 # Builders write whole files in one tool call, so they need far more output
 # than the review explore pass (4,096 tokens).
 DEFAULT_MAX_OUTPUT_TOKENS = 16_000
+# Asks the prompt writer aims for: headroom under the description gate's cap,
+# because the critic counts distinct asks its own way.
+TARGET_PROMPT_REQUIREMENTS = 7
 
 
 def _env_int(name: str, default: int) -> int:
@@ -91,6 +96,7 @@ class LLM:
         return final_text(messages)
 
     def structured(self, schema: type[BaseModel], system: str, user: str) -> Any:
+        raise_if_stopped()
         llm = make_chat_model(self.config, "finalize", structured_output=schema)
         return llm.invoke([SystemMessage(content=system), HumanMessage(content=user)])
 
@@ -142,15 +148,22 @@ def final_text(messages: list[BaseMessage]) -> str:
 class TaskIdea(BaseModel):
     title: str = Field(description="Short issue-style title")
     ask: str = Field(description="2–4 sentences, maintainer voice, opening with the ask itself")
-    behaviours: list[str] = Field(description="Observable behaviours the hidden tests will check")
+    behaviours: list[str] = Field(
+        description="3–6 observable behaviours the hidden tests will check, each ONE checkable thing "
+        "(no bundles joined by 'and' or semicolons). Not 'X stays unchanged' guarantees: the "
+        "existing tests already cover regressions."
+    )
     subsystems: list[str] = Field(description="Existing repo paths (directories or files) the change must modify")
     why_hard: str = Field(description="Why agents must explore widely (long sequence length)")
     search_terms: list[str] = Field(description="2–4 short queries for duplicate search")
     risks: str = Field(description="Ambiguity, fairness or duplicate risks")
     difficulty: int = Field(
         default=3, ge=1, le=5,
-        description="1 = an agent solves it from one file; 3 = several files in one subsystem; "
-        "5 = coordinated changes across ≥3 subsystems with interacting edge cases",
+        description="Rate the code an agent must read and keep consistent, not how many requirements "
+        "the prompt lists: 1 = an agent solves it from one file; 3 = several files in one subsystem; "
+        "4 = one invariant that must hold across 2 subsystems; 5 = one change that must pass through "
+        "≥3 subsystems (e.g. build-time generator → runtime loader → renderer) where the obvious first "
+        "attempt breaks a stated edge case. A task within the scope budget can be a 5.",
     )
     files_touched: int = Field(default=0, description="Estimated files the golden solution changes")
     agent_traps: str = Field(
@@ -168,6 +181,11 @@ class IdeaList(BaseModel):
 class TaskDescription(BaseModel):
     title: str
     description: str = Field(description="The task prompt: prose only, no headings, lists or code")
+    behaviours: list[str] = Field(
+        default_factory=list,
+        description="The behaviours this prompt states, which the tests will cover: the given list, "
+        "minus any you dropped to stay within the ask limit",
+    )
 
 
 class SubmissionDocs(BaseModel):
@@ -197,7 +215,7 @@ class Critique(BaseModel):
 
 # --- prompts -------------------------------------------------------------------------
 
-GUIDE_TASK_RULES = """\
+GUIDE_TASK_RULES = f"""\
 What makes an accepted Olympus task (from the contributor guide):
 - It must be genuinely hard for frontier coding agents. If you think you know what
   "challenging" means, bump it up a notch. Nova (weakest) should almost never solve
@@ -207,7 +225,7 @@ What makes an accepted Olympus task (from the contributor guide):
   reading two files fails the bar.
 - Cross-cutting changes across several layers/subsystems are the best lever.
 - One coherent change with a few load-bearing details — not a list of small asks
-  (the description check fails tasks with too many distinct asks).
+  (the description check fails a prompt with more than {MAX_PROMPT_REQUIREMENTS} distinct asks).
 - R2/P2: no existing PR solves it — open, merged OR closed/unmerged.
 - R3: maintainers haven't declined it (check issues and discussions too).
 - R4/P1: it fits the project's philosophy; no nonsensical features.
@@ -215,7 +233,7 @@ What makes an accepted Olympus task (from the contributor guide):
 - No lines-of-code floor: difficulty for agents is what counts.
 """
 
-DIFFICULTY_CALIBRATION = """\
+DIFFICULTY_CALIBRATION = f"""\
 Difficulty calibration. Frontier agents routinely solve, so these FAIL the bar:
 - a feature confined to one file or one layer, or an option/flag threaded
   through a single code path;
@@ -226,9 +244,9 @@ Difficulty calibration. Frontier agents routinely solve, so these FAIL the bar:
 What holds up:
 - coordinated changes across three or more subsystems (e.g. parser → planner →
   executor → serialization, or API → validation → storage → wire format);
-- new semantics with many interacting, prompt-stated edge cases (nulls, ordering,
-  partitioning, concurrency, error propagation, compatibility) where the obvious
-  first attempt passes simple cases and breaks on the rest;
+- new semantics whose few prompt-stated edge cases interact (nulls, ordering,
+  partitioning, concurrency, error propagation) so the obvious first attempt
+  passes simple cases and breaks on the rest;
 - invariants that must hold across modules, so the agent has to read and keep a
   large part of the codebase in context (this is what pushes Orion's sequence
   length past 256K tokens; the payout rises up to 768K).
@@ -238,6 +256,13 @@ return the same answer however a group's rows are split across partitions;
 ~10 files across the logical plan, physical plan and SQL parser; 49 tests.
 Must stay fair: every hard part is stated in the prompt or discoverable in the
 repo. Hard because of breadth and edge cases, never because of hidden rules.
+Scope budget: the prompt states at most {TARGET_PROMPT_REQUIREMENTS} requirements, and the
+reference solution plus tests must be built in about 20 minutes of agent time.
+Difficulty comes from how much code the one change crosses, not from the number
+of asks. To make an idea harder, route the one change through more layers that
+must agree (generator, loader, cache, renderer, wire format), never add asks. Do not add compatibility clauses ("X keeps working", "Y is unchanged"),
+second features or extra entry points to make a task harder: each is another
+ask, and the existing tests already guard regressions.
 Must be gradable offline in one Linux container: no GPUs, VMs, other OSes,
 browsers/UI rendering, real clusters or network services.
 """
@@ -313,7 +338,7 @@ JUnit output, which existing tests are flaky/need network/are broken at base (th
 may be excluded from `base`, with the reason), and anything surprising.
 """
 
-DESCRIPTION_SYSTEM = """\
+DESCRIPTION_SYSTEM = f"""\
 You write the task prompt for an Olympus submission, the way a maintainer writes a
 GitHub issue. Rules from the contributor guide:
 - Natural prose, full sentences. Open with the ask itself ("Add X to Y", "Fix Z
@@ -328,6 +353,14 @@ GitHub issue. Rules from the contributor guide:
   stated requirement nobody tests lets wrong solutions pass.
 - Only pin exact output (messages, formats) when the tests truly need it, and then
   say so explicitly.
+- At most {TARGET_PROMPT_REQUIREMENTS} asks; more than {MAX_PROMPT_REQUIREMENTS} fails the description check. Each
+  must / should / needs to / has to counts as one ask, and so does each sentence
+  that opens with a verb such as Add, Keep, Make, Ensure, Reject, Preserve. Write
+  the rest as plain statements of behaviour ("Unknown names are rejected").
+- Don't promise that existing behaviour stays unchanged; the existing tests
+  already cover that, and each such promise is another ask.
+- If the behaviours don't fit those limits, drop the least load-bearing ones and
+  return the behaviours the prompt does state. The tests will cover only those.
 - Hard cap 1,000 words including the title; aim for 250–600.
 - Never mention Shipd, Olympus, challenge, quest, tests or hidden tests.
 """
@@ -379,6 +412,9 @@ test.sh at the repo root (write it with write_repo):
 - new: only the new tests.
 - writes JUnit XML to --output_path; no fail-fast flags; no `set -e`; exit non-zero
   when any test fails.
+- exports NO_COLOR=1 and FORCE_COLOR=0 and passes the runner's no-colour flag
+  (mocha --no-colors, pytest --color=no): ANSI escape codes in failure messages
+  make the JUnit XML invalid.
 You may only write test files and test.sh; the solution files are off limits.
 - Iterate with the narrowest command that answers your question: a type check
   (`npx tsc --noEmit -p <project>`, `python -m compileall -q <pkg>`) for

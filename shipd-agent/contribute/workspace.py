@@ -9,9 +9,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
+import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -33,8 +37,9 @@ from contribute.gates import (
     format_gates,
     image_tag,
     run_build_with_progress,
+    strip_ansi,
 )
-from contribute.state import ARTIFACT_FILES, Contribution
+from contribute.state import ARTIFACT_FILES, Contribution, raise_if_stopped
 
 READ_MAX_CHARS = 16_000
 OUTPUT_MAX_CHARS = 8_000
@@ -281,7 +286,7 @@ class Workspace:
         code, out = docker_build(self.run_build, self.c, self.dev_tag, timeout=timeout, log=self.log)
         if code == 0:
             self._stop_container()  # it runs the old image
-        tail = out[-OUTPUT_MAX_CHARS:]
+        tail = strip_ansi(out[-OUTPUT_MAX_CHARS:])
         return f"docker build exit {code}\n{tail}"
 
     def ensure_image(self) -> str:
@@ -338,6 +343,7 @@ class Workspace:
     def run_in_container(self, command: str, timeout_sec: int = 600, *, _rebuilt: bool = False) -> str:
         # The command is timed out inside the container so it exits on its own;
         # a host timeout alone would leave it running next to the agent's retry.
+        raise_if_stopped()
         timeout_sec = max(timeout_sec, MIN_RUN_TIMEOUT)
         expired = "exit 124\nThe creation budget expired before the Docker command could start."
         if not docker_seconds(self.deadline, timeout_sec):
@@ -383,6 +389,7 @@ class Workspace:
         first, _, rest = out.partition("\n")
         if first.startswith("docker exec ") and "→ exit" in first:
             out = rest
+        out = strip_ansi(out)
         return f"exit {code}\n" + (out[-OUTPUT_MAX_CHARS:] if len(out) > OUTPUT_MAX_CHARS else out)
 
     def remove_image(self) -> None:
@@ -497,24 +504,77 @@ class Workspace:
         ]
 
 
-def github_search(repo: str, query: str, *, limit: int = 10, runner=subprocess.run) -> str:
-    """PRs (any state) and issues matching ``query`` in ``repo``, one per line."""
+# GitHub's search API allows 30 requests a minute per user. Every worker in
+# this process and every ideation agent's search shares that, so searches
+# queue here instead of failing with HTTP 403 halfway through ideation.
+SEARCH_PER_MINUTE = 28
+SEARCH_RATE_LIMIT_RE = re.compile(r"rate limit|HTTP 403|HTTP 429", re.I)
+SEARCH_RETRY_WAIT_SEC = 30
+_search_lock = threading.Lock()
+_search_times: deque[float] = deque()
+_search_cache: dict[tuple[str, str, str, int], list[str]] = {}
+
+
+def throttle_search(*, now: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Wait until one more search request fits in the per-minute limit."""
+    with _search_lock:
+        while True:
+            t = now()
+            while _search_times and t - _search_times[0] >= 60:
+                _search_times.popleft()
+            if len(_search_times) < SEARCH_PER_MINUTE:
+                _search_times.append(t)
+                return
+            sleep(60 - (t - _search_times[0]) + 0.5)
+
+
+def github_search(
+    repo: str, query: str, *, limit: int = 10, runner=subprocess.run, sleep: Callable[[float], None] = time.sleep,
+) -> str:
+    """PRs (any state) and issues matching ``query`` in ``repo``, one per line.
+
+    A search that still fails after the rate-limit retries shows up as a
+    "search failed" line: callers must not read it as "no duplicates".
+    """
     lines = []
     for kind in ("prs", "issues"):
-        try:
-            result = runner(
-                ["gh", "search", kind, query, "--repo", repo, "--limit", str(limit),
-                 "--json", "number,title,state,url"],
-                capture_output=True, text=True, timeout=60,
-            )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            lines.append(f"{kind}: search failed ({exc})")
+        key = (repo.lower(), kind, query, limit)
+        if key in _search_cache:
+            lines.extend(_search_cache[key])
             continue
-        if result.returncode != 0:
-            lines.append(f"{kind}: search failed ({result.stderr.strip()[:200]})")
-            continue
-        import json
-
-        for hit in json.loads(result.stdout or "[]"):
-            lines.append(f"{kind[:-1]} #{hit['number']} [{hit['state']}] {hit['title']} — {hit['url']}")
+        failure = ""
+        for attempt in range(3):
+            throttle_search(sleep=sleep)
+            try:
+                result = runner(
+                    ["gh", "search", kind, query, "--repo", repo, "--limit", str(limit),
+                     "--json", "number,title,state,url"],
+                    capture_output=True, text=True, timeout=60,
+                )
+            except FileNotFoundError as exc:
+                failure = f"{kind}: search failed ({exc})"
+                break
+            except subprocess.TimeoutExpired as exc:
+                failure = f"{kind}: search failed ({exc})"
+                continue
+            if result.returncode == 0:
+                hits = [
+                    f"{kind[:-1]} #{hit['number']} [{hit['state']}] {hit['title']} — {hit['url']}"
+                    for hit in json.loads(result.stdout or "[]")
+                ]
+                _search_cache[key] = hits
+                lines.extend(hits)
+                failure = ""
+                break
+            failure = f"{kind}: search failed ({result.stderr.strip()[:200]})"
+            if not SEARCH_RATE_LIMIT_RE.search(result.stderr or ""):
+                break
+            if attempt < 2:
+                sleep(SEARCH_RETRY_WAIT_SEC * (attempt + 1))
+        if failure:
+            lines.append(failure)
     return "\n".join(lines) or "(no matching PRs or issues)"
+
+
+def search_failed(search_output: str) -> bool:
+    return "search failed" in search_output

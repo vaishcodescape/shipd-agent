@@ -27,7 +27,7 @@ from review.prompt_checks import count_words, extract_requirements
 from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS, MAX_PROMPT_WORDS
 from review.schemas import Finding
 from contribute.scout import ALLOWED_LANGUAGES
-from contribute.state import Contribution
+from contribute.state import Contribution, raise_if_stopped
 
 BASE_IMAGE_RE = re.compile(
     r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp)(:\S+)?\s*$",
@@ -64,6 +64,15 @@ DOCKER_WORK_SLOTS = threading.BoundedSemaphore(_gate_parallel())
 
 def docker_seconds(deadline: float | None, limit: int) -> int:
     return limit if deadline is None else min(limit, max(0, math.ceil(deadline - time.monotonic())))
+
+
+# Colour and cursor codes from test runners: noise in findings, the board and
+# every LLM prompt that quotes a log.
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
 
 
 def docker_infrastructure_error(code: int | None, output: str) -> bool:
@@ -393,6 +402,38 @@ def junit_outcomes(path: Path) -> dict[str, str] | None:
     return outcomes
 
 
+# XML 1.0 forbids these control characters, raw or as references like &#x1B;.
+# ANSI colour codes in failure messages put them in a report.
+_XML_CONTROL_RE = re.compile(
+    r"&#(?:x0*(?:[0-8bcef]|1[0-9a-f])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));|[\x00-\x08\x0b\x0c\x0e-\x1f]",
+    re.I,
+)
+
+
+def junit_problem(path: Path) -> tuple[str, str]:
+    """Why ``junit_outcomes`` rejected ``path``, and the fix to suggest."""
+    import xml.etree.ElementTree as ET
+
+    write_it = "Write JUnit XML to --output_path in every mode."
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "no file at --output_path", write_it
+    if not text.strip():
+        return "the file is empty", write_it
+    if _XML_CONTROL_RE.search(text):
+        return (
+            "it contains control characters (ANSI colour codes such as &#x1B;), which XML forbids",
+            "Export NO_COLOR=1 FORCE_COLOR=0 in test.sh and pass the runner's no-colour flag, "
+            "or strip control characters from the report before exiting.",
+        )
+    try:
+        ET.parse(path)
+    except ET.ParseError as exc:
+        return f"it is not well-formed XML ({exc})", write_it
+    return "unreadable", write_it
+
+
 def image_tag(c: Contribution) -> str:
     """One image per contribution, shared by the agents' workspace and the gates."""
     slug = re.sub(r"[^a-z0-9-]", "-", c.id.lower())
@@ -695,6 +736,7 @@ def mechanical_gate(
             return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
 
         def run_job(job):
+            raise_if_stopped()
             mode, with_solution, attempt = job
             xml = xml_path(*job)
             xml.unlink(missing_ok=True)
@@ -706,6 +748,7 @@ def mechanical_gate(
             for future in as_completed(futures):
                 mode, with_solution, attempt = job = futures[future]
                 code, out = future.result()
+                out = strip_ansi(out)
                 label = f"{mode} {'with' if with_solution else 'without'} solution"
                 gate.infrastructure_error |= docker_infrastructure_error(code, out)
                 gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
@@ -728,8 +771,8 @@ def mechanical_gate(
                 elif (code == 0) != should_pass:
                     gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
                 elif junit and outcomes is None:
-                    gate.add("BLOCKER", f"test.sh {label} wrote no valid JUnit XML", xml,
-                             "Write JUnit XML to --output_path in every mode.")
+                    problem, fix = junit_problem(xml_path(mode, sol, 0))
+                    gate.add("BLOCKER", f"test.sh {label} wrote no valid JUnit XML", f"{xml}: {problem}", fix)
                 elif junit and not outcomes:
                     gate.add("BLOCKER", f"test.sh {label} reported no tests", xml)
                 elif outcomes:

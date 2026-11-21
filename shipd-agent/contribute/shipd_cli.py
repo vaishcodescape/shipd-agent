@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -74,6 +75,22 @@ Runner = Callable[..., subprocess.CompletedProcess]
 _CHALLENGE_ID_RE = re.compile(r"^[a-z0-9]{32}$")
 
 
+# Network and server trouble that a later attempt can get past.
+TRANSIENT_OUTPUT_RE = re.compile(
+    r"ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up|fetch failed|"
+    r"network (?:error|request failed)|too many requests|rate limit|bad gateway|service unavailable|"
+    r"gateway time-?out|internal server error|\b(?:429|500|502|503|504)\b",
+    re.I,
+)
+# Commands that are safe to send again: reads, and pushes of the same content.
+IDEMPOTENT_COMMANDS = {
+    ("whoami",), ("problems", "list"), ("problems", "view"), ("problems", "pull"), ("problems", "push"),
+    ("checks", "view"), ("checks", "wait"), ("image", "status"), ("runs", "presets"), ("runs", "list"),
+    ("runs", "download"),
+}
+RETRY_DELAYS_SEC = (5, 20)
+
+
 class ShipdCliError(RuntimeError):
     def __init__(self, args: list[str], exit_code: int, output: str) -> None:
         meaning = EXIT_MEANINGS.get(exit_code, "unexpected error")
@@ -84,6 +101,12 @@ class ShipdCliError(RuntimeError):
         self.args_list = args
         self.exit_code = exit_code
         self.output = output
+
+    @property
+    def transient(self) -> bool:
+        """A network or server problem (or no answer) rather than a verdict."""
+        wait = tuple(self.args_list[:2]) == ("checks", "wait")
+        return (self.exit_code == 124 and not wait) or bool(TRANSIENT_OUTPUT_RE.search(self.output or ""))
 
 
 class ShipdCliMissing(ShipdCliError):
@@ -305,6 +328,29 @@ def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns
     return parsed
 
 
+def find_draft_by_title(payload: Any, title: str) -> str | None:
+    """The id of the listed problem titled ``title``, if exactly one matches."""
+    matches: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if str(node.get("title", "")).strip() == title.strip():
+                found = next((find_challenge_id(node.get(k)) for k in ("challengeId", "problemId", "id", "_id")
+                              if find_challenge_id(node.get(k))), None)
+                if found:
+                    matches.append(found)
+                    return
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    if title.strip():
+        walk(payload)
+    return matches[0] if len(set(matches)) == 1 else None
+
+
 def find_challenge_id(payload: Any) -> str | None:
     """Pull the new challenge id out of `problems create --json` output."""
     if isinstance(payload, str):
@@ -352,6 +398,24 @@ def unsaved_fields(saved: Any, content_dir: Path) -> list[str]:
     return missing
 
 
+def parse_json_output(text: str) -> Any:
+    """--json output, skipping any notice lines the CLI prints before it."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.lstrip().startswith(("{", "[")):
+                try:
+                    return json.loads("\n".join(lines[i:]))
+                except json.JSONDecodeError:
+                    continue
+        raise
+
+
 def format_mix(mix: Mapping[str, int]) -> str:
     """{"Nova": 1, "Orion": 4} → "Nova:1,Orion:4" (the --mix syntax)."""
     parts = []
@@ -372,11 +436,13 @@ class ShipdCli:
         quest: str = DEFAULT_QUEST,
         runner: Runner = subprocess.run,
         timeout: int = DEFAULT_TIMEOUT_SEC,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.binary = binary or os.getenv("SHIPD_CLI", "").strip() or "shipd"
         self.quest = quest
         self.runner = runner
         self.timeout = timeout
+        self.sleep = sleep
 
     # --- plumbing ---------------------------------------------------------
 
@@ -390,6 +456,19 @@ class ShipdCli:
         json_output: bool = True,
         timeout: int | None = None,
     ) -> Any:
+        retries = RETRY_DELAYS_SEC if tuple(args[:2]) in IDEMPOTENT_COMMANDS or tuple(args[:1]) in IDEMPOTENT_COMMANDS else ()
+        for delay in (*retries, None):
+            try:
+                return self._run_once(args, json_output=json_output, timeout=timeout)
+            except ShipdCliMissing:
+                raise
+            except ShipdCliError as exc:
+                if delay is None or not exc.transient:
+                    raise
+                self.sleep(delay)
+        raise AssertionError("unreachable")
+
+    def _run_once(self, args: list[str], *, json_output: bool, timeout: int | None) -> Any:
         argv = [self.binary, *args, "--quest", self.quest]
         if json_output:
             argv.append("--json")
@@ -409,8 +488,7 @@ class ShipdCli:
             raise ShipdCliError(args, result.returncode, result.stderr or result.stdout)
         if not json_output:
             return result.stdout
-        text = (result.stdout or "").strip()
-        return json.loads(text) if text else None
+        return parse_json_output(result.stdout or "")
 
     @staticmethod
     def _require(confirmed: bool, step: PaidStep) -> None:

@@ -27,9 +27,12 @@ function main(argv: string[]): void {
   }
 
   const store = createStore();
+  // Its own process group, so a forced stop also kills the docker and git
+  // processes it started instead of leaving them running.
   const child = spawn(command[0]!, command.slice(1), {
     stdio: ["pipe", "pipe", "pipe", "pipe"],
     env: { ...process.env, SHIPD_TUI_FD: String(EVENT_FD), PYTHONUNBUFFERED: "1" },
+    detached: true,
   });
 
   const lines = (stream: Readable | null, onLine: (line: string) => void) => {
@@ -43,13 +46,20 @@ function main(argv: string[]): void {
   });
 
   let interrupts = 0;
+  let forced = false;
   const interrupt = () => {
     interrupts += 1;
     if (interrupts === 1) {
-      store.dispatch({ type: "print", message: "Stopping… (Ctrl+C again to force)" });
+      store.dispatch({ type: "print", message: "Stopping at each submission's next step; progress is kept. (Ctrl+C again to force; that also clears the Docker and disk storage)" });
       child.kill("SIGINT");
     } else {
-      child.kill("SIGKILL");
+      forced = true;
+      store.dispatch({ type: "print", message: "Forced stop; clearing Docker and disk storage next…" });
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
     }
   };
   process.on("SIGTERM", () => child.kill("SIGTERM"));
@@ -76,7 +86,8 @@ function main(argv: string[]): void {
     if (store.getState().question) store.dispatch({ type: "answered" });
     setImmediate(() => {
       app.unmount();
-      process.exit(code ?? (signal === "SIGINT" ? 130 : 1));
+      // 137 tells scripts/shipd.sh to clear the storage the killed run left.
+      process.exit(forced ? 137 : (code ?? (signal === "SIGINT" ? 130 : 1)));
     });
   });
 }

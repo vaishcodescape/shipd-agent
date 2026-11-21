@@ -9,13 +9,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import threading
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
-from contribute.cleanup import free_disk_warning, release_disk
+from contribute.cleanup import (
+    HARD_MIN_FREE_GB, free_disk_warning, free_gb, reclaim_disk, release_after_interrupt, release_disk,
+)
 from contribute.gates import format_gates, gates_passed, run_local_gates
 from review.docker_tests import docker_env
 from contribute.pipeline import Outcome, Pipeline, SharedBudget, SpendGate, artifacts_hash
@@ -39,7 +43,9 @@ from contribute.shipd_cli import (
     submit_verification,
 )
 from contribute.state import (
+    STOP_REQUESTED,
     Contribution,
+    StopRequested,
     contributions_dir,
     list_contributions,
     load_contribution,
@@ -50,6 +56,11 @@ from contribute.state import (
 STATUS_MARKS = {"pass": "✓", "passed": "✓", "fail": "✗", "failed": "✗", "pending": "○"}
 DEFAULT_BATCH_WORKERS = 2
 DEFAULT_REPO_RETRIES = 2
+# Waits before resuming a contribution stopped by Docker, network or API trouble.
+TRANSIENT_RETRY_DELAYS_SEC = (60, 180)
+# Exit codes scripts/shipd.sh reads: a graceful stop keeps the storage; a forced one clears it.
+STOPPED_EXIT = 130
+FORCED_STOP_EXIT = 137
 
 
 def _print(message: str = "") -> None:
@@ -106,6 +117,34 @@ def cmd_doctor(args: argparse.Namespace, cli: ShipdCli) -> int:
     ok = ok and low is None
     _print(f"\nA clean attempt costs at least {minimum_attempt_cost():g} Shipd tokens.")
     return 0 if ok else 1
+
+
+def _tool_ok(argv: list[str]) -> bool:
+    try:
+        env = docker_env() if argv[0] == "docker" else None
+        return subprocess.run(argv, capture_output=True, timeout=30, env=env).returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
+def batch_preflight(cli: ShipdCli) -> list[str]:
+    """What would stop every submission midway, checked before any clone or LLM spend."""
+    problems = []
+    if not _tool_ok(["docker", "info"]):
+        problems.append("Docker is not running: start Docker Desktop (every build and local test needs it).")
+    if not _tool_ok(["gh", "auth", "status"]):
+        problems.append("The GitHub CLI is not signed in: run `gh auth login` (discovery, clones and "
+                        "duplicate searches need it).")
+    try:
+        who = cli.whoami() or {}
+    except ShipdCliError as exc:
+        problems.append(f"Shipd CLI: {exc}. Run `shipd login` to sign in again.")
+    else:
+        days = who.get("daysLeft") if isinstance(who, dict) else None
+        if isinstance(days, (int, float)) and days < 1:
+            problems.append("The Shipd token expires within a day, likely midway through the batch: "
+                            "run `shipd login` first.")
+    return problems
 
 
 def cmd_check_repo(args: argparse.Namespace, cli: ShipdCli) -> int:
@@ -199,10 +238,15 @@ def _auto_pick(ideas: list[dict]) -> int | None:
 
     choice = auto_pick(ideas)
     if choice is None and ideas:
-        _print(
-            f"No idea reached difficulty {min_difficulty()}/5 (best: "
-            f"{ideas[0]['effective_difficulty']}); not building a task Nova would likely solve."
-        )
+        unchecked = [i for i in ideas if i["effective_difficulty"] >= min_difficulty()]
+        if unchecked:
+            _print(f"{len(unchecked)} idea(s) reached difficulty {min_difficulty()}/5, but their duplicate "
+                   "searches on GitHub failed; not building a task an existing PR may already solve.")
+        else:
+            _print(
+                f"No idea reached difficulty {min_difficulty()}/5 (best: "
+                f"{ideas[0]['effective_difficulty']}); not building a task Nova would likely solve."
+            )
     return choice
 
 
@@ -217,6 +261,7 @@ def make_creator(
         c,
         llm=LLM(log=log),
         pick=pick or (_auto_pick if auto else _interactive_pick),
+        rescout_on_reject=auto,
         gates=gates,
         critic_rounds=critic_rounds,
         log=log,
@@ -318,6 +363,9 @@ def follow_up_submitted(cli: ShipdCli) -> list[Contribution]:
 
 def cmd_clean(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Free the disk a contribution uses: clone, downloads, dev image, build caches."""
+    if args.interrupted:
+        release_after_interrupt(list_contributions(), log=_print)
+        return 0
     if args.ids:
         targets = [load_contribution(i) for i in args.ids]
     else:
@@ -327,6 +375,19 @@ def cmd_clean(args: argparse.Namespace, cli: ShipdCli) -> int:
         return 0
     for c in targets:
         release_disk(c, log=_print)
+    return 0
+
+
+def cmd_abandon(args: argparse.Namespace, cli: ShipdCli) -> int:
+    """Stop working on contributions for good and free their disk."""
+    for c in [load_contribution(i) for i in args.ids]:
+        if c.stage in FINISHED_STAGES:
+            _print(f"· {c.id} is already {c.stage}.")
+            continue
+        c.reach("abandoned", args.reason)
+        c.save()
+        _print(f"✓ Abandoned {c.id}" + (f" (draft {c.challenge_id} stays on Shipd)" if c.challenge_id else ""))
+        release_disk(c, log=_print, prune_build_cache=False)
     return 0
 
 
@@ -580,9 +641,20 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         return 1
     low = free_disk_warning(contributions_dir())
     if low:
-        _print(f"! {low}")
+        _print(f"! {low}\n  Freeing finished contributions' storage and the Docker build cache…")
+        reclaim_disk(list_contributions(), finished=FINISHED_STAGES, log=_print)
+        if free_gb(contributions_dir()) < HARD_MIN_FREE_GB:
+            _print(f"✗ Still under {HARD_MIN_FREE_GB} GB free: an image build would fill the disk and stop "
+                   "the batch midway. Free space first (`./run.sh --mode contributor clean --interrupted` "
+                   "clears every contributor image and clone).")
+            return 1
     if not cli.available():
         _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        return 1
+    problems = batch_preflight(cli)
+    if problems:
+        for problem in problems:
+            _print(f"✗ {problem}")
         return 1
 
     # Returned submissions first: rework of a near-accepted task beats a new one.
@@ -689,7 +761,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 ).run()
                 if not created.ok:
                     return Outcome(done=True, message=f"Content not ready: {created.message}",
-                                   retry_repo=created.retry_repo)
+                                   retry_repo=created.retry_repo, transient=created.transient)
 
             # Caps are on today's spend: a returned submission already spent
             # its first attempt.
@@ -718,12 +790,18 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 progress=progress,
             )
             return pipeline.run()
+        except StopRequested as exc:
+            return Outcome(done=True, message=str(exc))
         except Exception as exc:  # one failed worker must not take the batch down
-            return Outcome(done=True, message=f"{type(exc).__name__}: {exc}")
+            # Mostly an LLM API, network or Docker error after the SDK's own
+            # retries; the work so far is saved, so the slot resumes it.
+            return Outcome(done=True, message=f"{type(exc).__name__}: {exc}", transient=True)
 
     def run_slot(c: Contribution | None) -> list[tuple[Contribution, Outcome]]:
         results = []
         for attempt in range(args.repo_retries + 1):
+            if STOP_REQUESTED.is_set():
+                break
             if c is None:
                 error = llm_setup_error()
                 if error:
@@ -741,9 +819,19 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 if c is None:
                     continue
             outcome = work(c)
+            for retry, delay in enumerate(TRANSIENT_RETRY_DELAYS_SEC, start=1):
+                if outcome.ok or not outcome.transient or STOP_REQUESTED.is_set():
+                    break
+                first_line = outcome.message.strip().splitlines()[0][:160] if outcome.message.strip() else ""
+                board.log(c.id, f"Interrupted ({first_line}); resuming in {delay}s "
+                                f"({retry}/{len(TRANSIENT_RETRY_DELAYS_SEC)})…")
+                if free_disk_warning(contributions_dir()):
+                    reclaim_disk(list_contributions(), finished=FINISHED_STAGES, log=lambda m: board.log(c.id, m))
+                time.sleep(delay)
+                outcome = work(c)
             results.append((c, outcome))
             board.finish(c.id, outcome.ok, outcome.message)
-            if outcome.ok or not args.auto or not outcome.retry_repo or c.challenge_id:
+            if outcome.ok or not args.auto or not outcome.retry_repo or c.challenge_id or STOP_REQUESTED.is_set():
                 break
             try:
                 c.batch_failure = artifacts_hash(c)
@@ -756,9 +844,25 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             c = None
         return results
 
-    with board, ThreadPoolExecutor(max_workers=workers) as pool:
-        slots = chosen + [None] * (count - len(chosen))
-        results = [result for attempts in pool.map(run_slot, slots) for result in attempts]
+    slots = chosen + [None] * (count - len(chosen))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        with board:
+            futures = [pool.submit(run_slot, slot) for slot in slots]
+            try:
+                results = [result for future in futures for result in future.result()]
+            except KeyboardInterrupt:
+                # Graceful: each worker stops at its next model call, Docker
+                # run, paid step or Shipd wait; progress is already saved.
+                STOP_REQUESTED.set()
+                board.print("Stopping: each submission halts at its next step and keeps its progress. "
+                            "Ctrl+C again to force (that also clears the Docker and disk storage).")
+                try:
+                    results = [result for future in futures for result in future.result()]
+                except KeyboardInterrupt:
+                    os._exit(FORCED_STOP_EXIT)  # scripts/shipd.sh clears the storage on this code
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     _print()
     _print(tui.paint("Today's results", tui.BOLD))
@@ -777,6 +881,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         for option in outcome.options:
             _print(f"      - {option}")
     _print(f"\n{submitted}/{count} submitted; {shared.spent:g} of {total:g} shared tokens used.")
+    if STOP_REQUESTED.is_set():
+        _print("Stopped by request. Run the batch again to resume from the saved steps.")
+        return STOPPED_EXIT
     return 0 if submitted == count else 1
 
 
@@ -961,6 +1068,15 @@ def build_parser() -> argparse.ArgumentParser:
         "artifacts/ is kept, and a later revise fetches the repo again)",
     )
     p.add_argument("ids", nargs="*", help="Contribution ids (default: every finished one)")
+    p.add_argument(
+        "--interrupted", action="store_true",
+        help="After a forced stop: remove every contributor container, image, volume, the build cache, "
+        "and all clones and reports, unfinished ones included (run.sh does this on a forced Ctrl+C)",
+    )
+
+    p = sub.add_parser("abandon", help="Stop working on contributions for good (batches skip them) and free their disk")
+    p.add_argument("ids", nargs="+", help="Contribution ids")
+    p.add_argument("--reason", default="abandoned by hand", help="Saved in the contribution's history")
 
     p = sub.add_parser("record-run", help="Log a rollout result by hand")
     p.add_argument("id")
@@ -998,6 +1114,7 @@ COMMANDS = {
     "gates": cmd_gates,
     "create": cmd_create,
     "clean": cmd_clean,
+    "abandon": cmd_abandon,
     "revise": cmd_revise,
     "rollout-plan": cmd_rollout_plan,
     "record-run": cmd_record_run,

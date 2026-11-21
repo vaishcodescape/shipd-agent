@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,19 @@ from auth import REPO_ROOT
 from contribute.run_rules import RolloutRun
 
 CONTRIBUTIONS_DIR = REPO_ROOT / "contributions"
+
+# Set by the first Ctrl+C of a batch: every worker stops at its next model
+# call, paid Shipd step or wait, and keeps what it saved so far.
+STOP_REQUESTED = threading.Event()
+
+
+class StopRequested(Exception):
+    """The user asked the batch to stop; the interrupted step resumes next run."""
+
+
+def raise_if_stopped() -> None:
+    if STOP_REQUESTED.is_set():
+        raise StopRequested("Stopped by request; resume to continue from the last saved step.")
 
 # Workflow stages, in order. A contribution only moves forward, except that a
 # failed gate or Shipd check sends it back to "building".
@@ -107,6 +121,9 @@ class Contribution:
     revisions: list[dict] = field(default_factory=list)
     # Artifact hash at a repo-specific failure. An explicit create can retry it.
     batch_failure: str = ""
+    # Set before `problems create`: when its answer is lost, a resume looks for
+    # the draft it may have made instead of creating a second one.
+    create_attempted: bool = False
 
     @property
     def root(self) -> Path:
