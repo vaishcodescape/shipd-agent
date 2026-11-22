@@ -10,9 +10,9 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import threading
-import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -63,6 +63,11 @@ DEFAULT_REPO_RETRIES = 2
 MAX_EARLY_DROPS = 4
 # Waits before resuming a contribution stopped by Docker, network or API trouble.
 TRANSIENT_RETRY_DELAYS_SEC = (60, 180)
+
+
+def pause(seconds: float) -> bool:
+    """Wait, or return True at once when a stop is requested."""
+    return STOP_REQUESTED.wait(seconds)
 # Exit codes scripts/shipd.sh reads: a graceful stop keeps the storage; a forced one clears it.
 STOPPED_EXIT = 130
 FORCED_STOP_EXIT = 137
@@ -223,21 +228,26 @@ def start_contribution(repo: str, *, log=_print) -> Contribution | None:
     log(f"Cloning {clone_url} → {c.repo_dir}")
     # Single branch, no tags: the clone holds no commits after the base, so
     # nothing in .git can leak a later upstream solution.
-    subprocess.run(
-        ["git", "clone", "--single-branch", "--no-tags", clone_url, str(c.repo_dir)],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=300,
-    )
-    c.base_commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=c.repo_dir,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    ).stdout.strip()
+    try:
+        subprocess.run(
+            ["git", "clone", "--single-branch", "--no-tags", clone_url, str(c.repo_dir)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=300,
+        )
+        c.base_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=c.repo_dir,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        ).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        # No state.json yet: nothing else would ever find and remove this.
+        shutil.rmtree(c.root, ignore_errors=True)
+        raise
 
     c.artifacts_dir.mkdir(parents=True, exist_ok=True)
     task = {
@@ -660,6 +670,13 @@ def contribution_language(c: Contribution) -> str:
         return ""
 
 
+# Batches that may give up on a contribution (every resume failed the same
+# way) before batches stop picking it up; `run <id>` still resumes it.
+MAX_FAILED_BATCHES = 2
+DISCOVERY_ATTEMPTS = 3
+DISCOVERY_RETRY_DELAY_SEC = 20
+
+
 def resumable(c: Contribution) -> bool:
     """Unfinished, not blocklisted, and in a language we still submit."""
     return (
@@ -667,6 +684,7 @@ def resumable(c: Contribution) -> bool:
         and not is_blocked(c.repo)
         and contribution_language(c) in ALLOWED_LANGUAGES
         and (not c.batch_failure or c.batch_failure != artifacts_hash(c))
+        and c.failed_batches < MAX_FAILED_BATCHES
     )
 
 
@@ -745,6 +763,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 _print(f"! Skipping {value.strip()}: {exc}")
     used_repos = {c.repo for c in saved}
     discovery_exhausted = bool(repos.strip())
+    discovery_failures = 0
     repo_lock = threading.Lock()
 
     per_contribution = minimum_attempt_cost() if args.token_budget_each is None else args.token_budget_each
@@ -778,7 +797,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             return _interactive_pick(ideas)
 
     def next_repo() -> str | None:
-        nonlocal discovery_exhausted
+        nonlocal discovery_exhausted, discovery_failures
         with repo_lock:
             while True:
                 while repo_queue:
@@ -792,10 +811,21 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 try:
                     ranked = discovered_repos(workers, used=excluded, log=board.print)
                 except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    # One GitHub hiccup must not leave every later slot without a repo.
+                    discovery_failures += 1
+                    if discovery_failures < DISCOVERY_ATTEMPTS:
+                        board.print(f"! GitHub discovery failed ({exc}); trying again "
+                                    f"({discovery_failures + 1}/{DISCOVERY_ATTEMPTS})…")
+                        if not pause(DISCOVERY_RETRY_DELAY_SEC):
+                            continue
                     board.print(f"! GitHub discovery stopped: {exc}")
                     ranked = []
                 repo_queue.extend(repo for repo in ranked if repo not in excluded)
                 discovery_exhausted = not repo_queue
+
+    # Per contribution, across the resumes of one batch.
+    budget_bases: dict[str, float] = {}
+    repaired: set[str] = set()
 
     def work(c: Contribution) -> Outcome:
         board.add(c.id, c.repo, stage=c.stage, tokens=c.tokens_spent)
@@ -824,10 +854,13 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             # Caps are on today's spend: a returned submission already spent
             # its first attempt.
             each = per_contribution if args.auto else args.token_budget_each
+            # From the first try: a resume after an interruption must not be
+            # granted the whole allowance again on top of what it spent.
+            spent_before = budget_bases.setdefault(c.id, c.tokens_spent())
             gate = SpendGate(
                 c,
                 auto=args.auto,
-                budget=None if each is None else c.tokens_spent() + each,
+                budget=None if each is None else spent_before + each,
                 confirm=locked_confirm,
                 log=log,
                 shared=shared,
@@ -849,7 +882,13 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 progress=progress,
                 adopt_draft=drafts.take,
             )
-            return pipeline.run()
+            # One automatic check repair per submission, not one per resume.
+            pipeline.check_repair_attempted = c.id in repaired
+            try:
+                return pipeline.run()
+            finally:
+                if pipeline.check_repair_attempted:
+                    repaired.add(c.id)
         except StopRequested as exc:
             return Outcome(done=True, message=str(exc))
         except Exception as exc:  # one failed worker must not take the batch down
@@ -888,10 +927,27 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                 board.log(c.id, f"Interrupted ({first_line}); resuming in {delay}s "
                                 f"({retry}/{len(TRANSIENT_RETRY_DELAYS_SEC)})…")
                 if free_disk_warning(contributions_dir()):
-                    reclaim_disk(list_contributions(), finished=FINISHED_STAGES, log=lambda m: board.log(c.id, m))
-                time.sleep(delay)
+                    try:
+                        reclaim_disk(list_contributions(), finished=FINISHED_STAGES, log=lambda m: board.log(c.id, m))
+                    except OSError as exc:  # another slot is clearing the same directories
+                        board.log(c.id, f"Could not free disk space: {exc}")
+                if pause(delay):
+                    break
                 outcome = work(c)
             results.append((c, outcome))
+            # An error that comes back on every resume is not an interruption.
+            # Unrecorded, the next batches would pick this up first each time.
+            failed_batches = c.failed_batches
+            if outcome.ok:
+                failed_batches = 0
+            elif outcome.transient and not STOP_REQUESTED.is_set():
+                failed_batches += 1
+            if failed_batches != c.failed_batches:
+                try:
+                    c.failed_batches = failed_batches
+                    c.save()
+                except OSError as exc:
+                    board.print(f"! Could not save the failure for {c.id}: {exc}")
             board.finish(c.id, outcome.ok, outcome.message)
             if outcome.ok or not args.auto or not outcome.retry_repo or c.challenge_id or STOP_REQUESTED.is_set():
                 break

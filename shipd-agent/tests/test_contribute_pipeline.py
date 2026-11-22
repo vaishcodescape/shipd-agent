@@ -163,8 +163,12 @@ class PipelineTests(unittest.TestCase):
         self.c.save()
         self.logs: list[str] = []
         self.asked: list[str] = []
+        # The pause after a wait that returned at once.
+        self.no_pause = patch("contribute.pipeline.QUICK_WAIT_PAUSE_SEC", 0)
+        self.no_pause.start()
 
     def tearDown(self) -> None:
+        self.no_pause.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -919,6 +923,132 @@ class PipelineTests(unittest.TestCase):
         gate = SpendGate(self.c, auto=True, budget=50, confirm=lambda q: True, log=self.logs.append)
         self.assertEqual(gate.allow_recheck(), 0)
         self.assertEqual(gate.budget, 50)
+
+
+    # --- things Shipd, the CLI or the disk can do that must not block a submit ---
+
+    def test_a_stray_file_in_artifacts_does_not_change_the_content_hash(self) -> None:
+        from contribute.pipeline import artifacts_hash
+
+        before = artifacts_hash(self.c)
+        for name in (".DS_Store", "task.json.tmp", "description.md~", "test.patch.orig"):
+            self.c.artifact(name).write_text("junk")
+        self.assertEqual(artifacts_hash(self.c), before)
+        self.c.artifact("description.md").write_text("changed\n")
+        self.assertNotEqual(artifacts_hash(self.c), before)
+
+    def test_a_ds_store_after_the_rollouts_does_not_block_the_submit(self) -> None:
+        class Finder(FakeShipd):
+            def run_trial_qa(inner, challenge_id, *, confirmed=False):
+                self.c.artifact(".DS_Store").write_text("finder")
+                super().run_trial_qa(challenge_id, confirmed=confirmed)
+
+        shipd = Finder(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.names().count("run_all"), 1)  # nothing paid twice
+        self.assertTrue(shipd.submitted)
+
+    def test_a_submit_that_never_reached_shipd_is_sent_again(self) -> None:
+        class LostSubmit(FakeShipd):
+            def submit(self, challenge_id, *, as_quest=None, confirm_submit=False):
+                self.calls.append(("submit",))
+                if self.names().count("submit") == 1:
+                    raise ShipdCliError(["problems", "submit"], 124, "no answer after 300s")
+                self.status = "submitted"
+                return {"outcome": "submitted"}
+
+        shipd = LostSubmit(run_script=GOOD_SCRIPT)
+        with patch("contribute.pipeline.time.sleep") as sleep:
+            outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.names().count("submit"), 2)
+        self.assertEqual(sleep.call_count, 2)  # three looks at the untouched draft, then resend
+        self.assertEqual(load_contribution(self.c.id).stage, "submitted")
+
+    def test_a_submit_shipd_is_still_verifying_is_not_sent_again(self) -> None:
+        class Verifying(FakeShipd):
+            looks = 0
+
+            def submit(self, challenge_id, *, as_quest=None, confirm_submit=False):
+                self.calls.append(("submit",))
+                return {"outcome": "verifying"}
+
+            def problems_view(self, challenge_id):
+                self.looks += 1
+                if self.looks <= 5:
+                    return {"status": "draft", "submitVerification": {"status": "verifying"}}
+                # A finished verification word this code has not seen before.
+                return {"status": "pending_review", "submitVerification": {"status": "passed"}}
+
+        shipd = Verifying(run_script=GOOD_SCRIPT)
+        with patch("contribute.pipeline.time.sleep"):
+            outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertEqual(shipd.names().count("submit"), 1)
+
+    def test_waits_that_answer_at_once_do_not_use_up_the_rounds(self) -> None:
+        class OldFailure(FakeShipd):
+            # An earlier failed job makes every wait exit 1 immediately; the
+            # jobs still running finish only on every 30th look.
+            waits = 0
+
+            def wait(self, challenge_id, *, timeout_min=180):
+                self.waits += 1
+                if self.waits % 30 == 0:
+                    super().wait(challenge_id, timeout_min=timeout_min)
+                raise ShipdCliError(["checks", "wait"], 1, "1 run failed")
+
+        shipd = OldFailure(run_script=GOOD_SCRIPT)
+        outcome = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(outcome.ok, outcome.message)
+        self.assertGreater(shipd.waits, 40)  # more looks than rounds
+        self.assertEqual(shipd.names().count("trial_qa"), 1)
+
+    def test_quick_waits_are_bounded_by_the_wait_limit(self) -> None:
+        class Stuck(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                raise ShipdCliError(["checks", "wait"], 1, "1 run failed")
+
+        pipeline = self.make(Stuck(run_script=GOOD_SCRIPT), auto_submit=True)
+        pipeline.wait_timeout_min = 1
+        outcome = pipeline.run()
+        self.assertFalse(outcome.ok)
+        self.assertIn("rounds without finishing", outcome.message)
+
+    def test_a_quick_wait_pauses_and_a_slow_one_does_not(self) -> None:
+        class Failing(FakeShipd):
+            def wait(self, challenge_id, *, timeout_min=180):
+                raise ShipdCliError(["checks", "wait"], 1, "1 run failed")
+
+        pipeline = self.make(Failing())
+        with patch("contribute.pipeline.QUICK_WAIT_PAUSE_SEC", 30), \
+                patch("contribute.pipeline.STOP_REQUESTED") as stop:
+            stop.wait.return_value = False
+            stop.is_set.return_value = False
+            pipeline._wait()
+            stop.wait.assert_called_once_with(30)
+            stop.wait.reset_mock()
+            with patch("contribute.pipeline.time.monotonic", side_effect=[0, 0, 0, 400, 400, 400]):
+                pipeline._wait()  # the failure came after a real wait
+            stop.wait.assert_not_called()
+
+    def test_a_paid_step_with_unreadable_output_is_recorded_not_paid_again(self) -> None:
+        class Garbled(FakeShipd):
+            def run_scope_gate(self, challenge_id, *, confirmed=False):
+                super().run_scope_gate(challenge_id, confirmed=confirmed)
+                if self.names().count("scope_gate") == 1:
+                    raise ShipdCliError(["checks", "run-scope-gate"], 0, "unreadable --json output")
+
+        shipd = Garbled(run_script=GOOD_SCRIPT)
+        first = self.make(shipd, auto_submit=True).run()
+        self.assertFalse(first.ok)
+        self.assertTrue(first.transient)  # the batch resumes it
+        self.c = load_contribution(self.c.id)
+        self.assertGreater(self.c.tokens_spent(), 0)
+        second = self.make(shipd, auto_submit=True).run()
+        self.assertTrue(second.ok, second.message)
+        self.assertEqual(shipd.names().count("scope_gate"), 1)
 
 
 if __name__ == "__main__":

@@ -203,13 +203,13 @@ Only **TypeScript and Python** repos are used (GitHub's primary language): their
 
 `create` writes the content with LLM agents on the review LLM provider. Each agent runs in its own short conversation with a step budget and a share of a **30-minute** wall-clock budget for the whole submission (`CONTRIB_CREATE_MINUTES`). The budget is a target, not a cliff: every agent gets its full share, Docker builds and gate runs are never cut short by it, and fix rounds may run up to 20 minutes past it (`CONTRIB_OVERTIME_MINUTES`) rather than drop a submission whose solution and tests exist. A failed model call (rate limit, overload, timeout) is retried inside the agent with its conversation kept, an agent is told to wrap up when its last model calls or seconds come, and an agent that ended without its file (no solution change, no `test.sh`) is run once more:
 
-1. Ideas, checked for duplicates against the repo's PRs and issues with `gh`. You pick one, or `--auto` takes the top-ranked idea.
+1. Ideas, checked for duplicates against the repo's PRs and issues with `gh` (a scout that comes back with none is run once more). You pick one, or `--auto` takes the top-ranked idea.
 2. The Dockerfile.
 3. The task prompt, written while the Dockerfile agent works.
 4. The solution. This agent can't touch test files.
 5. The tests and `test.sh`. This agent can't touch solution files.
 6. The patches, split by which phase changed which files.
-7. The local gates and a Trial-QA-style critic (untested requirements, unfair tests, prescriptive prompts), run side by side, with fix rounds.
+7. The local gates and a Trial-QA-style critic (untested requirements, unfair tests, prescriptive prompts), run side by side, with fix rounds. A fix round shares the overtime too (up to 10 minutes and 30 model calls each, `CONTRIB_FIX_MAX_STEPS`), and the critic is shown what it asked for last round, so it checks the repair instead of starting a new list. A round that leaves checks failing which passed before it, or that deletes `test.sh` or the solution, is undone: the run goes on from the content that passed.
 8. `approach.md` and `environment.md`, so every field of the Shipd editor is filled. `task.json` also gets `category`: one of the editor's labels, `Feature Request` (default), `Bugfix` or `Refactor` (`CONTRIB_CATEGORY`; older labels such as `Feature` or `Bug Fix` are converted, also in contributions saved earlier). The Olympus editor has no Difficulty field, so `difficulty` is sent only when `CONTRIB_DIFFICULTY` is set.
 
 Agent commands run inside one long-lived dev container per contribution (`docker exec`), with `--network none` and the repo mounted read-only. Only files changed since the clean commit are synced into `/app`. The gate runs `test.sh` in fresh containers. Docker builds, gate containers, and agent commands share two concurrent Docker slots across the batch by default (`SHIPD_GATE_PARALLEL`). Progress is saved per phase in `notes.json`. You can also write the seven content files in `artifacts/` yourself and skip `create`.

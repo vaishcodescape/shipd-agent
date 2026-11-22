@@ -213,6 +213,70 @@ class TimeoutTests(unittest.TestCase):
         self.assertEqual(caught.exception.exit_code, 124)
 
 
+class UnexpectedShapeTests(unittest.TestCase):
+    """Shapes the real CLI may print that the fakes never did."""
+
+    ID = "a" * 32
+    OTHER = "b" * 32
+
+    def test_the_problems_own_id_wins_over_an_earlier_id_shaped_value(self) -> None:
+        from contribute.shipd_cli import find_challenge_id
+
+        self.assertEqual(find_challenge_id({"ok": True, "questId": self.OTHER, "problem": {"_id": self.ID}}), self.ID)
+        self.assertEqual(find_challenge_id({"owner": {"id": self.OTHER}, "problem": {"id": self.ID}}), self.ID)
+        self.assertEqual(find_challenge_id({"challengeId": self.ID, "userId": self.OTHER}), self.ID)
+        self.assertEqual(find_challenge_id([{"data": {"problemId": self.ID}}]), self.ID)
+        self.assertEqual(find_challenge_id(self.ID), self.ID)  # a bare id still reads
+        self.assertEqual(find_challenge_id({"created": self.ID}), self.ID)
+        self.assertIsNone(find_challenge_id({"ok": True}))
+        self.assertIsNone(find_challenge_id(None))
+
+    def run_payload(self, **fields) -> dict:
+        return {"id": "r1", "taskAgentCodename": "Orion", "status": "completed", "verdict": "pass", **fields}
+
+    def test_run_versions_compare_as_text(self) -> None:
+        for run_version, current in ((3, "3"), ("3", 3), (3, 3), (None, 3)):
+            parsed = parse_agent_runs({"runs": [self.run_payload(version=run_version)]}, current_version=current)
+            self.assertEqual(len(parsed.runs), 1, (run_version, current))
+        old = parse_agent_runs({"runs": [self.run_payload(version=2)]}, current_version="3")
+        self.assertEqual(old.runs, [])
+
+    def test_a_boolean_is_not_a_sequence_length(self) -> None:
+        run = parse_agent_runs({"runs": [self.run_payload(meetsSequenceBar=True, sequenceLength=300000)]}).runs[0]
+        self.assertEqual(run.sequence_tokens, 300000)
+        run = parse_agent_runs({"runs": [self.run_payload(sequenceNumber=4, sequenceTokens=280000)]}).runs[0]
+        self.assertEqual(run.sequence_tokens, 280000)
+        run = parse_agent_runs({"runs": [self.run_payload(hasSequence=True)]}).runs[0]
+        self.assertIsNone(run.sequence_tokens)
+
+    def test_a_notice_after_the_json_is_skipped(self) -> None:
+        self.assertEqual(parse_json_output('{"ok": true}\nUpdate available: 0.4.1\n'), {"ok": True})
+        self.assertEqual(parse_json_output('notice\n[1, 2]\nbye\n'), [1, 2])
+
+    def test_unreadable_output_is_a_shipd_error_the_batch_resumes(self) -> None:
+        with self.assertRaises(ShipdCliError) as caught:
+            ShipdCli(runner=FakeRunner(stdout="<html>502</html>"), sleep=lambda s: None).image_status("ch1")
+        self.assertEqual(caught.exception.exit_code, 0)
+        self.assertTrue(caught.exception.transient)
+
+    def test_a_view_that_prints_nothing_is_an_error_not_an_empty_view(self) -> None:
+        for stdout in ("", "null", "[]", '"ok"'):
+            runner = FakeRunner(stdout=stdout)
+            cli = ShipdCli(runner=runner, sleep=lambda s: None)
+            for read in (cli.checks_view, cli.problems_view):
+                with self.assertRaises(ShipdCliError, msg=stdout) as caught:
+                    read("ch1")
+                self.assertTrue(caught.exception.transient)
+            self.assertEqual(len(runner.calls), 2)
+
+    def test_a_paid_step_with_unreadable_output_is_not_resent(self) -> None:
+        runner = FakeRunner(stdout="started\n{oops")
+        with self.assertRaises(ShipdCliError) as caught:
+            ShipdCli(runner=runner, sleep=lambda s: None).run_all_checks("ch1", confirmed=True)
+        self.assertEqual(caught.exception.exit_code, 0)
+        self.assertEqual(len(runner.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 

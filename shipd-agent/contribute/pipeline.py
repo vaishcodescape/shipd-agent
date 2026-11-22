@@ -55,7 +55,7 @@ from contribute.shipd_cli import (
     submit_verification,
     trial_qa_status,
 )
-from contribute.state import Contribution, StopRequested, raise_if_stopped, repair_task_file
+from contribute.state import STOP_REQUESTED, Contribution, StopRequested, raise_if_stopped, repair_task_file
 
 if TYPE_CHECKING:
     from contribute.create import CreateResult
@@ -87,12 +87,25 @@ DEFAULT_MAX_ROUNDS = 40
 # Longest single `checks wait`; the wait loops until wait_timeout_min.
 WAIT_CHUNK_MIN = 10
 EXIT_WAIT_NOTES = {1: "something finished as failed", 124: "timed out"}
+# A `checks wait` that answers "failed" this fast did not wait for anything:
+# pause before the next look, and do not count the round.
+QUICK_WAIT_SEC = 5
+QUICK_WAIT_PAUSE_SEC = 30
+# Looks at a draft with no submit verification before the submit is sent again.
+UNSENT_SUBMIT_POLLS = 3
+# Files in artifacts/ that are not content: Finder's .DS_Store, editor
+# backups, a half-written save.
+_LEFTOVER_SUFFIXES = ("~", ".tmp", ".bak", ".orig", ".rej", ".swp")
 
 
 def artifacts_hash(contribution: Contribution) -> str:
+    """Hash of the content. A stray file must not change it: the hash decides
+    whether paid checks and finished rollouts still stand."""
     digest = hashlib.sha256()
     if contribution.artifacts_dir.is_dir():
         for path in sorted(contribution.artifacts_dir.iterdir()):
+            if path.name.startswith(".") or path.name.endswith(_LEFTOVER_SUFFIXES):
+                continue
             if path.is_file():
                 digest.update(path.name.encode())
                 digest.update(path.read_bytes())
@@ -266,6 +279,9 @@ class Pipeline:
         self.cleanup = cleanup
         self.wait_timeout_min = wait_timeout_min
         self.check_repair_attempted = False
+        # Seconds spent pausing after waits that returned at once.
+        self._idle_seconds = 0.0
+        self._idle_round = False
         # Hands out an empty draft that already exists on Shipd (one the page's
         # Create button left behind, or one named with --draft) to fill
         # instead of creating another.
@@ -304,6 +320,13 @@ class Pipeline:
                 if exc.exit_code != 1:
                     raise
                 self.log(f"Wait ended ({EXIT_WAIT_NOTES[1]}); reading Shipd's verdicts.")
+                if time.monotonic() - started < QUICK_WAIT_SEC and self._idle_seconds < self.wait_timeout_min * 60:
+                    # An old failure can make every wait answer at once while
+                    # other jobs still run: that must not use up the rounds.
+                    self._idle_seconds += max(QUICK_WAIT_PAUSE_SEC, 1)
+                    self._idle_round = True
+                    if STOP_REQUESTED.wait(QUICK_WAIT_PAUSE_SEC):
+                        raise_if_stopped()
                 return
 
     def _paid(
@@ -338,6 +361,10 @@ class Pipeline:
             # (refusals print the page's message and charge nothing).
             if exc.exit_code in (1, 2):
                 self.gate.refund(tokens)
+            elif exc.exit_code == 0:
+                # It ran; only its output was unreadable. Unrecorded, the
+                # resume would pay for it again.
+                self.gate.record(step, tokens)
             raise
         self.gate.record(step, tokens)
         self.log(f"Started {step}.")
@@ -801,11 +828,23 @@ class Pipeline:
         self.progress("submit")
         deadline = time.monotonic() + self.wait_timeout_min * 60
         reported = None
+        unsent = 0
         while True:
             if view is None:
                 view = self.cli.problems_view(c.challenge_id)
             verification, detail = submit_verification(view)
             status = challenge_status(view)
+            if status == "draft" and not verification:
+                # No trace of the submit on Shipd: the command timed out or
+                # died before it got there. Waiting would never end.
+                unsent += 1
+                if unsent >= UNSENT_SUBMIT_POLLS:
+                    self.log("Shipd shows a draft with no submission under way; sending the submit again.")
+                    c.advance("rollouts_done", "the submit did not reach Shipd")
+                    c.save()
+                    return CONTINUE
+            else:
+                unsent = 0
             if status == "accepted":
                 return self._submitted(accepted=True)
             submitted_status = view.get("status") in {"submitted", "pending_review", "in_review", "under_review",
@@ -820,7 +859,7 @@ class Pipeline:
                 c.save()
                 return Outcome(done=True, message=f"{message}: {detail}" if detail else message + ".",
                                options=[f"Inspect: shipd problems view {c.challenge_id}"])
-            if verification == "submitted" or (not verification and submitted_status):
+            if verification == "submitted" or (submitted_status and verification != "verifying"):
                 return self._submitted()
             progress = (view.get("submitVerification") or {}).get("progressStep")
             if progress and progress != reported:
@@ -908,7 +947,9 @@ class Pipeline:
         return CONTINUE
 
     def run(self, *, max_rounds: int = DEFAULT_MAX_ROUNDS) -> Outcome:
-        for _ in range(max_rounds):
+        rounds = 0
+        while rounds < max_rounds:
+            self._idle_round = False
             try:
                 raise_if_stopped()
                 outcome = self.step()
@@ -919,6 +960,8 @@ class Pipeline:
                 outcome = Outcome(done=True, message=str(exc), options=hint, transient=exc.transient)
             if outcome.done:
                 break
+            if not self._idle_round:
+                rounds += 1
         else:
             outcome = Outcome(done=True, message=f"Stopped after {max_rounds} rounds without finishing.")
         self.c.last_blocker = "" if outcome.ok else outcome.message

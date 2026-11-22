@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from pathlib import Path
 import threading
 import unittest
 from contextlib import redirect_stdout
@@ -294,7 +295,7 @@ class OfflineCommandTests(unittest.TestCase):
                         patch("contribute.cli.llm_setup_error", return_value=None), \
                         patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                         patch("contribute.cli.free_disk_warning", return_value=None), \
-                        patch("contribute.cli.time.sleep") as sleep, \
+                        patch("contribute.cli.pause", return_value=False) as sleep, \
                         patch("contribute.cli.start_contribution", return_value=c) as start, \
                         patch("contribute.cli.make_creator") as creator:
                     creator.return_value.run.side_effect = [failure, CreateResult(False, "local failure", retry_repo=True)]
@@ -313,7 +314,7 @@ class OfflineCommandTests(unittest.TestCase):
                 patch("contribute.cli.llm_setup_error", return_value=None), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
                 patch("contribute.cli.free_disk_warning", return_value=None), \
-                patch("contribute.cli.time.sleep"), \
+                patch("contribute.cli.pause", return_value=False), \
                 patch("contribute.cli.start_contribution", return_value=c) as start, \
                 patch("contribute.cli.make_creator") as creator:
             creator.return_value.run.return_value = stuck
@@ -321,6 +322,97 @@ class OfflineCommandTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertEqual(creator.return_value.run.call_count, 3)  # first try + 2 resumes
         start.assert_called_once()  # Docker trouble does not burn the next repo
+
+    def test_a_stop_during_the_resume_wait_does_not_start_the_work_again(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+        stuck = CreateResult(False, "Docker build interrupted; resume to retry", transient=True)
+
+        def stop_while_waiting(seconds):
+            STOP_REQUESTED.set()
+            return True
+
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.free_disk_warning", return_value=None), \
+                patch("contribute.cli.pause", side_effect=stop_while_waiting), \
+                patch("contribute.cli.start_contribution", return_value=c), \
+                patch("contribute.cli.make_creator") as creator:
+            creator.return_value.run.return_value = stuck
+            try:
+                code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one,a/two")
+            finally:
+                STOP_REQUESTED.clear()
+        self.assertEqual(creator.return_value.run.call_count, 1)
+        self.assertEqual(code, 130, out)
+        self.assertEqual(c.failed_batches, 0)  # a stop is not a failure
+
+    def test_resumes_that_all_fail_are_remembered_and_progress_clears_them(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+        stuck = CreateResult(False, "Docker build interrupted; resume to retry", transient=True)
+        for result, expected in ((stuck, 1), (stuck, 2), (CreateResult(False, "local failure", retry_repo=True), 2)):
+            with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                    patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                    patch("contribute.cli.llm_setup_error", return_value=None), \
+                    patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                    patch("contribute.cli.free_disk_warning", return_value=None), \
+                    patch("contribute.cli.pause", return_value=False), \
+                    patch("contribute.cli.start_contribution", return_value=c), \
+                    patch("contribute.cli.make_creator") as creator:
+                creator.return_value.run.return_value = result
+                self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one", "--repo-retries", "0")
+            self.assertEqual(load_contribution("one").failed_batches, expected)
+
+    def test_a_discovery_error_is_retried_before_the_batch_runs_out_of_repos(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.pause", return_value=False) as waited, \
+                patch("contribute.cli.discovered_repos", side_effect=[RuntimeError("gh: HTTP 502"), ["a/one"]]), \
+                patch("contribute.cli.start_contribution", return_value=c) as start, \
+                patch("contribute.cli.make_creator") as creator, \
+                patch("contribute.cli.Pipeline") as pipeline:
+            creator.return_value.run.return_value = CreateResult(True, "Content ready")
+            pipeline.return_value.run.return_value = Outcome(done=True, ok=True)
+            code, out = self.run_cli("batch", "--count", "1", "--auto")
+        self.assertEqual(code, 0, out)
+        start.assert_called_once_with("a/one", log=unittest.mock.ANY)
+        waited.assert_called_once()
+        self.assertIn("GitHub discovery failed", out)
+
+    def test_a_resume_keeps_its_budget_and_its_one_repair(self) -> None:
+        c = Contribution(id="one", repo="a/one")
+        runs = []
+
+        def run():
+            runs.append(pipeline.return_value.check_repair_attempted)
+            if len(runs) == 1:
+                c.record_spend("prechecks", 40, content="h")
+                pipeline.return_value.check_repair_attempted = True  # the run used its repair
+                return Outcome(done=True, message="socket hang up", transient=True)
+            return Outcome(done=True, ok=True)
+
+        with patch("contribute.cli.ShipdCli.available", return_value=True), \
+                patch("contribute.cli.follow_up_submitted", return_value=[]), \
+                patch("contribute.cli.llm_setup_error", return_value=None), \
+                patch("contribute.cli.llm_hooks", return_value=(None, None)), \
+                patch("contribute.cli.free_disk_warning", return_value=None), \
+                patch("contribute.cli.pause", return_value=False), \
+                patch("contribute.cli.start_contribution", return_value=c), \
+                patch("contribute.cli.make_creator") as creator, \
+                patch("contribute.cli.SpendGate") as gate, \
+                patch("contribute.cli.Pipeline") as pipeline:
+            creator.return_value.run.return_value = CreateResult(True, "Content ready")
+            pipeline.return_value.run.side_effect = run
+            code, out = self.run_cli("batch", "--count", "1", "--auto", "--repos", "a/one")
+        self.assertEqual(code, 0, out)
+        budgets = [call.kwargs["budget"] for call in gate.call_args_list]
+        self.assertEqual(len(budgets), 2)
+        self.assertEqual(budgets[0], budgets[1])  # not raised by the 40 tokens already spent
+        self.assertEqual(runs, [False, True])  # the resume knows the repair was used
 
     def test_batch_stops_before_cloning_when_the_disk_stays_full(self) -> None:
         with patch("contribute.cli.ShipdCli.available", return_value=True), \
@@ -345,7 +437,7 @@ class OfflineCommandTests(unittest.TestCase):
                 patch("contribute.cli.follow_up_submitted", return_value=[]), \
                 patch("contribute.cli.llm_setup_error", return_value=None), \
                 patch("contribute.cli.llm_hooks", return_value=(None, None)), \
-                patch("contribute.cli.time.sleep") as sleep, \
+                patch("contribute.cli.pause", return_value=False) as sleep, \
                 patch("contribute.cli.start_contribution", return_value=c) as start, \
                 patch("contribute.cli.make_creator") as creator:
             creator.return_value.run.side_effect = stopped
@@ -481,6 +573,51 @@ class OfflineCommandTests(unittest.TestCase):
                                      "--repo-retries", "1")
         self.assertEqual(code, 1, out)
         self.assertEqual(start.call_count, MAX_EARLY_DROPS + 2)  # free ones, then the paid attempts
+
+
+class BatchResilienceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {"CONTRIBUTIONS_DIR": self.tmp.name})
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def contribution(self, **fields) -> Contribution:
+        c = Contribution(id="acme-db-1", repo="acme/db", **fields)
+        c.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        c.artifact("task.json").write_text(json.dumps({"language": "Python"}))
+        c.save()
+        return c
+
+    def test_a_contribution_two_batches_gave_up_on_is_not_picked_up_again(self) -> None:
+        from contribute.cli import MAX_FAILED_BATCHES, resumable
+
+        self.assertTrue(resumable(self.contribution()))
+        self.assertTrue(resumable(self.contribution(failed_batches=MAX_FAILED_BATCHES - 1)))
+        self.assertFalse(resumable(self.contribution(failed_batches=MAX_FAILED_BATCHES)))
+
+    def test_failed_batches_survive_a_save_and_older_states_load(self) -> None:
+        from contribute.state import load_contribution
+
+        c = self.contribution(failed_batches=1)
+        self.assertEqual(load_contribution(c.id).failed_batches, 1)
+        state = c.root / "state.json"
+        raw = json.loads(state.read_text())
+        del raw["failed_batches"]
+        state.write_text(json.dumps(raw))
+        self.assertEqual(load_contribution(c.id).failed_batches, 0)
+
+    def test_a_clone_that_fails_leaves_no_directory_behind(self) -> None:
+        from contribute.cli import start_contribution
+        eligibility = SimpleNamespace(repo="acme/db", eligible=True, language="Python", default_branch="main",
+                                      clone_url="file:///nonexistent/repo.git", format=lambda: "eligible")
+        with patch("contribute.cli.check_repo_eligibility", return_value=eligibility):
+            with self.assertRaises(subprocess.CalledProcessError):
+                start_contribution("acme/db", log=lambda m: None)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])
 
 
 if __name__ == "__main__":

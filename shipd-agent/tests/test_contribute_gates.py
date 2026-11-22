@@ -560,5 +560,45 @@ class JunitTests(unittest.TestCase):
         self.assertTrue(gates_passed([]))
 
 
+class ClassificationTests(GateFixture):
+    def test_docker_run_failing_to_start_is_infrastructure(self) -> None:
+        from contribute.gates import docker_infrastructure_error
+
+        self.assertTrue(docker_infrastructure_error(125, "Error response from daemon: OCI runtime create failed"))
+        self.assertTrue(docker_infrastructure_error(1, "write /var/lib: no space left on device"))
+        self.assertFalse(docker_infrastructure_error(1, "FAILED tests/test_x.py::test_a"))
+        self.assertFalse(docker_infrastructure_error(0, ""))
+
+    def repo(self, ignore: str = "") -> None:
+        repo = self.c.repo_dir
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        if ignore:
+            (repo / ".gitignore").write_text(ignore)
+
+    def generated(self, path: str) -> bool:
+        self.write({"solution.patch": make_patch({path: "export const x = 1"})})
+        return "Generated files or lockfiles in solution.patch" in self.findings(patches_gate(self.c))
+
+    def test_source_directories_named_like_build_output_are_allowed(self) -> None:
+        self.repo(ignore="/dist/\nnode_modules/\n")
+        for path in ("packages/next/src/build/index.ts", "src/vendor/x.py", "crates/target/spec.rs"):
+            self.assertFalse(self.generated(path), path)
+
+    def test_build_output_the_repo_ignores_is_still_refused(self) -> None:
+        self.repo(ignore="dist/\n/build/\n")
+        for path in ("dist/bundle.js", "packages/a/dist/index.js", "build/out.js"):
+            self.assertTrue(self.generated(path), path)
+
+    def test_lockfiles_and_installed_packages_are_refused_wherever_they_are(self) -> None:
+        self.repo()
+        for path in ("pnpm-lock.yaml", "apps/web/package-lock.json", "node_modules/x/index.js",
+                     "pkg/__pycache__/a.pyc"):
+            self.assertTrue(self.generated(path), path)
+
+    def test_without_a_clone_the_directory_rule_stays_strict(self) -> None:
+        self.assertTrue(self.generated("src/build/index.ts"))
+
+
 if __name__ == "__main__":
     unittest.main()

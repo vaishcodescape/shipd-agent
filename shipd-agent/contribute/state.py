@@ -155,6 +155,8 @@ class Contribution:
     # Set before `problems create`: when its answer is lost, a resume looks for
     # the draft it may have made instead of creating a second one.
     create_attempted: bool = False
+    # Batches in a row that gave up on this after their resumes all failed.
+    failed_batches: int = 0
 
     @property
     def root(self) -> Path:

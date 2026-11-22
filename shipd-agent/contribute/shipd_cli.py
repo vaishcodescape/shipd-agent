@@ -27,6 +27,7 @@ INSTALL_HINT = (
 )
 
 EXIT_MEANINGS = {
+    0: "it ran, but its output could not be read",
     1: "a check failed or the quest refused the command",
     2: "usage, auth or bundle error (nothing was dispatched)",
     3: "cancelled",
@@ -114,7 +115,8 @@ class ShipdCliError(RuntimeError):
     def transient(self) -> bool:
         """A network or server problem (or no answer) rather than a verdict."""
         wait = tuple(self.args_list[:2]) == ("checks", "wait")
-        return (self.exit_code == 124 and not wait) or bool(TRANSIENT_OUTPUT_RE.search(self.output or ""))
+        # Exit 0 is an answer that could not be read: asking again can.
+        return (self.exit_code in (0, 124) and not wait) or bool(TRANSIENT_OUTPUT_RE.search(self.output or ""))
 
 
 class ShipdCliMissing(ShipdCliError):
@@ -313,7 +315,9 @@ def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns
         if raw.get("stale") or raw.get("isStale") or raw.get("hinted") or raw.get("isHinted") or raw.get("scratched"):
             continue
         run_version = _first(raw, "version", "problemVersion", "versionNumber")
-        if current_version is not None and run_version is not None and run_version != current_version:
+        # 3 and "3" are the same version: a mismatch drops every finished
+        # run, and the pipeline would buy rollouts until the budget stops it.
+        if current_version is not None and run_version is not None and str(run_version) != str(current_version):
             continue
         try:
             agent = rule_for(str(_first(raw, "taskAgentCodename", "codename", "agentCodename", "agent", "solver") or "")).name
@@ -329,10 +333,14 @@ def parse_agent_runs(payload: Any, *, current_version: Any = None) -> ParsedRuns
                 continue
             passed = verdict in {"pass", "passed", "solved", "success", "resolved"}
         sequence = None
-        for key, value in raw.items():
-            if "sequence" in str(key).lower() and isinstance(value, (int, float)):
-                sequence = int(value)
-                break
+        # A flag such as meetsSequenceBar: true is not a length (bool is an int).
+        lengths = {
+            str(key).lower(): value for key, value in raw.items()
+            if "sequence" in str(key).lower() and isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        if lengths:
+            named = [value for key, value in lengths.items() if "length" in key or "token" in key]
+            sequence = int((named or list(lengths.values()))[0])
         flags = _flag_words(raw)
         if isinstance(raw.get("fault"), str):
             flags.append(raw["fault"].lower())
@@ -373,8 +381,38 @@ def find_draft_by_title(payload: Any, title: str) -> str | None:
     return matches[0] if len(set(matches)) == 1 else None
 
 
+def _keyed_challenge_id(payload: Any, depth: int = 0) -> str | None:
+    if depth > 5:
+        return None
+    if isinstance(payload, dict):
+        for key in ("challengeId", "problemId", "id", "_id"):
+            value = payload.get(key)
+            if isinstance(value, str) and _CHALLENGE_ID_RE.match(value):
+                return value
+        # The problem itself before whatever else the payload carries.
+        nested = sorted(payload.items(), key=lambda item: str(item[0]).lower() not in {"problem", "challenge", "data"})
+        for _, value in nested:
+            found = _keyed_challenge_id(value, depth + 1)
+            if found:
+                return found
+    if isinstance(payload, list):
+        for value in payload:
+            found = _keyed_challenge_id(value, depth + 1)
+            if found:
+                return found
+    return None
+
+
 def find_challenge_id(payload: Any) -> str | None:
-    """Pull the new challenge id out of `problems create --json` output."""
+    """Pull the new challenge id out of `problems create --json` output.
+
+    An id under an id key wins, wherever it is nested: the first id-shaped
+    string could be a quest or user id, and a wrong challenge id is saved and
+    fails every later command.
+    """
+    keyed = _keyed_challenge_id(payload)
+    if keyed:
+        return keyed
     if isinstance(payload, str):
         return payload if _CHALLENGE_ID_RE.match(payload) else None
     if isinstance(payload, dict):
@@ -512,8 +550,10 @@ def parse_json_output(text: str) -> Any:
         lines = text.splitlines()
         for i, line in enumerate(lines):
             if line.lstrip().startswith(("{", "[")):
+                rest = "\n".join(lines[i:]).lstrip()
                 try:
-                    return json.loads("\n".join(lines[i:]))
+                    # raw_decode: a notice printed after the JSON is skipped too.
+                    return json.JSONDecoder().raw_decode(rest)[0]
                 except json.JSONDecodeError:
                     continue
         raise
@@ -597,7 +637,11 @@ class ShipdCli:
             raise ShipdCliError(args, result.returncode, result.stderr or result.stdout)
         if not json_output:
             return result.stdout
-        return parse_json_output(result.stdout or "")
+        try:
+            return parse_json_output(result.stdout or "")
+        except json.JSONDecodeError as exc:
+            # Exit 0: the command ran. Callers handle a ShipdCliError, not this.
+            raise ShipdCliError(args, 0, f"unreadable --json output ({exc}): {(result.stdout or '')[:300]}") from exc
 
     def _charged(self, args: list[str]) -> list[str]:
         return args + ["--use-general-tokens"] if self.use_general_tokens else args
@@ -622,10 +666,18 @@ class ShipdCli:
         return self._run(args)
 
     def problems_view(self, challenge_id: str) -> Any:
-        return self._run(["problems", "view", challenge_id])
+        return self._view(["problems", "view", challenge_id])
+
+    def _view(self, args: list[str]) -> dict:
+        """A read whose answer must be an object: the pipeline decides what to
+        pay for from it, so "nothing printed" is an error, not an empty view."""
+        view = self._run(args)
+        if not isinstance(view, dict):
+            raise ShipdCliError(args, 0, f"expected a JSON object, got {view!r:.200}")
+        return view
 
     def checks_view(self, challenge_id: str) -> Any:
-        return self._run(["checks", "view", challenge_id])
+        return self._view(["checks", "view", challenge_id])
 
     def image_status(self, challenge_id: str) -> Any:
         return self._run(["image", "status", challenge_id])

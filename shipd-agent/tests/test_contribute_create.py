@@ -534,10 +534,13 @@ class CreatorTests(Fixture):
         with patch.object(Creator, "time_left", return_value=25 * 60):
             self.assertEqual(creator.fix_seconds(2), 600)  # capped, not 3.6 min
             self.assertEqual(creator.fix_seconds(1), 600)
-        with patch.object(Creator, "time_left", return_value=10 * 60):
-            self.assertAlmostEqual(creator.fix_seconds(2), 216)  # the fix share is the floor
+        # Overtime counts: a budget spent on the build still leaves each of
+        # two rounds 8 minutes, not the 3.6 that cut repairs off mid-edit.
         with patch.object(Creator, "time_left", return_value=0):
-            self.assertAlmostEqual(creator.fix_seconds(2), 216)
+            self.assertAlmostEqual(creator.fix_seconds(2), 480)
+        with patch.object(Creator, "time_left", return_value=0), \
+                patch.dict(os.environ, {"CONTRIB_OVERTIME_MINUTES": "0"}):
+            self.assertAlmostEqual(creator.fix_seconds(2), 216)  # the fix share is the floor
 
     def test_no_fix_round_once_time_is_up(self) -> None:
         llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
@@ -773,6 +776,194 @@ class CreatorTests(Fixture):
         task = json.loads(self.c.artifact("task.json").read_text())
         self.assertEqual(task["category"], "Feature Request")
         self.assertNotIn("difficulty", task)
+
+
+    # --- fix rounds that make things worse, and scouts that find nothing --------
+
+    def failing_gate(self, evidence: str = "NameError: name 'helper' is not defined"):
+        from contribute.gates import GateResult
+
+        gate = GateResult("tests in Docker")
+        gate.add("BLOCKER", "test.sh new with solution exited 1", evidence, "new must pass with the solution.")
+        return gate
+
+    def test_a_fix_round_that_breaks_passing_checks_is_undone(self) -> None:
+        # Round 1: the gates pass, the critic wants more. The fix leaves the
+        # suite failing (round 2). The run must end on the content that passed.
+        gate_runs = iter([[], [self.failing_gate()]])
+        llm = FakeLLM(self.ws, [FAIL, FAIL])
+        logs: list[str] = []
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0, critic_rounds=1,
+                             gates=lambda c, **kwargs: next(gate_runs), log=logs.append).run()
+        self.assertFalse(result.ok)
+        self.assertNotIn("// stronger", self.c.artifact("test.patch").read_text())  # the broken rewrite is gone
+        self.assertIn("b/test.sh", self.c.artifact("test.patch").read_text())
+        # What is left to do is what the critic asked of the passing content.
+        self.assertIn("null values untested", result.message)
+        self.assertNotIn("NameError", result.message)
+        self.assertEqual(self.ws.changed_files(), [])
+        self.assertTrue(any("going back to the content that passed" in line for line in logs))
+
+    def test_the_next_fix_starts_from_the_passing_content_and_is_told_why(self) -> None:
+        gate_runs = iter([[], [self.failing_gate()], []])
+        llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
+        users: list[str] = []
+        trees: list[str] = []
+        original = llm.agent
+
+        def agent(label, tools, system, user, **kwargs):
+            if label == "fix":
+                users.append(user)
+                trees.append((self.c.repo_dir / "src" / "distinct_test.go").read_text())
+            return original(label, tools, system, user, **kwargs)
+
+        llm.agent = agent
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
+                             gates=lambda c, **kwargs: next(gate_runs), log=lambda m: None).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(len(users), 2)
+        self.assertNotIn("stronger", trees[1])  # second repair began from the tests that passed
+        self.assertNotIn("was discarded", users[0])
+        self.assertIn("was discarded because it left the checks failing", users[1])
+        self.assertIn("NameError", users[1])
+        self.assertIn("null values untested", users[1])
+
+    def test_checks_that_never_passed_are_not_rolled_back(self) -> None:
+        # Nothing to go back to: the failure is reported as it is.
+        llm = FakeLLM(self.ws, [PASS, PASS])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0, critic_rounds=1,
+                             gates=lambda c, **kwargs: [self.failing_gate()], log=lambda m: None).run()
+        self.assertFalse(result.ok)
+        self.assertIn("NameError", result.message)
+        self.assertIn("// stronger", self.c.artifact("test.patch").read_text())  # the fix round ran and stays
+
+    def fix_round_that_deletes(self, victim: str) -> None:
+        class Wrecker(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "fix":
+                    self.labels.append(label)
+                    (self.ws.repo / victim).unlink()
+                    return "stopped mid-edit"
+                return super().agent(label, tools, system, user, **kwargs)
+
+        result = self.run_creator(Wrecker(self.ws, [FAIL, PASS]))
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("b/test.sh", self.c.artifact("test.patch").read_text())
+        self.assertIn("b/src/distinct.go", self.c.artifact("solution.patch").read_text())
+        notes = json.loads((self.c.root / "notes.json").read_text())
+        self.assertIn("test.sh", notes["test_files"])
+        self.assertEqual(notes["solution_files"], ["src/distinct.go"])
+
+    def test_a_fix_round_that_deletes_the_runner_is_undone(self) -> None:
+        self.fix_round_that_deletes("test.sh")
+
+    def test_a_fix_round_that_deletes_the_solution_is_undone(self) -> None:
+        self.fix_round_that_deletes("src/distinct.go")
+
+    def test_a_fix_agent_that_raises_leaves_the_patches_as_they_were(self) -> None:
+        class Dies(FakeLLM):
+            def agent(self, label, tools, system, user, **kwargs):
+                if label == "fix":
+                    self.ws.write_file("src/distinct_test.go", "half a rewrite")
+                    raise RuntimeError("provider down")
+                return super().agent(label, tools, system, user, **kwargs)
+
+        llm = Dies(self.ws, [FAIL])
+        with self.assertRaises(RuntimeError):
+            self.run_creator(llm)
+        before = self.c.artifact("test.patch").read_text()
+        self.assertNotIn("half a rewrite", before)
+        # The resume applies the saved patches over the leftovers and passes.
+        result = self.run_creator(FakeLLM(self.ws, [PASS]))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(self.c.artifact("test.patch").read_text(), before)
+
+    def test_the_critic_is_shown_what_it_asked_for_last_round(self) -> None:
+        llm = FakeLLM(self.ws, [FAIL, PASS])
+        seen: list[str] = []
+        original = llm.structured
+
+        def structured(schema, system, user):
+            if schema is Critique:
+                seen.append(user)
+            return original(schema, system, user)
+
+        llm.structured = structured
+        self.assertTrue(self.run_creator(llm).ok)
+        self.assertNotIn("You raised these last round", seen[0])
+        self.assertIn("You raised these last round", seen[1])
+        self.assertIn("[tests] null values untested", seen[1])
+        self.assertIn("further hardening", seen[1])
+
+    def test_fix_findings_put_a_failing_suite_first(self) -> None:
+        gate_runs = iter([[self.failing_gate()], []])
+        llm = FakeLLM(self.ws, [FAIL, PASS])
+        users: list[str] = []
+        original = llm.agent
+
+        def agent(label, tools, system, user, **kwargs):
+            if label == "fix":
+                users.append(user)
+            return original(label, tools, system, user, **kwargs)
+
+        llm.agent = agent
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
+                             gates=lambda c, **kwargs: next(gate_runs), log=lambda m: None).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertLess(users[0].index("[tests in Docker]"), users[0].index("null values untested"))
+        self.assertIn("A failing ./test.sh comes first", users[0])
+
+    def test_a_scout_with_no_ideas_is_run_once_more(self) -> None:
+        class SlowStart(FakeLLM):
+            lists = [IdeaList(ideas=[]), IdeaList(ideas=[IDEA])]
+
+            def structured(self, schema, system, user):
+                if schema is IdeaList:
+                    return self.lists.pop(0)
+                return super().structured(schema, system, user)
+
+        llm = SlowStart(self.ws, [PASS])
+        result = self.run_creator(llm)
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(llm.labels.count("ideas"), 2)
+
+    def test_no_ideas_twice_is_an_early_drop_that_says_so(self) -> None:
+        class Empty(FakeLLM):
+            def structured(self, schema, system, user):
+                if schema is IdeaList:
+                    return IdeaList(ideas=[])
+                return super().structured(schema, system, user)
+
+        llm = Empty(self.ws, [])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: None, rescout_on_reject=True,
+                             gates=lambda c, **kwargs: [], log=lambda m: None).run()
+        self.assertFalse(result.ok)
+        self.assertTrue(result.early and result.retry_repo)
+        self.assertIn("found no idea", result.message)
+        self.assertNotIn("reached the bar", result.message)
+        self.assertEqual(llm.labels.count("ideas"), 2)
+        # Nothing empty is saved, so a resume scouts instead of picking from [].
+        notes_path = self.c.root / "notes.json"
+        notes = json.loads(notes_path.read_text()) if notes_path.is_file() else {}
+        self.assertNotIn("ideas", notes)
+        self.assertNotIn("rejected_ideas", notes)
+
+    def test_fix_agents_get_thirty_model_calls(self) -> None:
+        from contribute.agents import step_budget
+
+        self.assertEqual(step_budget("fix"), 30)
+        with patch.dict(os.environ, {"CONTRIB_FIX_MAX_STEPS": "12"}):
+            self.assertEqual(step_budget("fix"), 12)
 
 
 if __name__ == "__main__":
