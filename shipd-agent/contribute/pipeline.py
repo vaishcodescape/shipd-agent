@@ -1,4 +1,6 @@
-# Drive a contribution through Shipd with the Shipd CLI, one step at a time.
+# Drive a contribution through Shipd, one step at a time, with either backend:
+# the Shipd CLI (contribute/shipd_cli.py) or the challenge page in a headless
+# browser (contribute/shipd_browser.py); both return the CLI's JSON shapes.
 #
 # Every round re-reads Shipd's own state (`checks view --json`) and takes the
 # single next step, so a stopped or crashed run resumes by running it again:
@@ -293,6 +295,13 @@ class Pipeline:
 
     # --- helpers ------------------------------------------------------------
 
+    def _where(self, what: str = "checks") -> str:
+        """Where the person can look: a CLI command, or the challenge page."""
+        where = getattr(self.cli, "where", None)
+        if callable(where):
+            return where(self.c.challenge_id, what)
+        return f"shipd checks view {self.c.challenge_id}"
+
     def _wait(self) -> None:
         self.log(f"Waiting for Shipd (up to {self.wait_timeout_min} min)…")
         # In chunks, so a stop request is noticed within WAIT_CHUNK_MIN.
@@ -347,7 +356,7 @@ class Pipeline:
                     "result for it; not paying again."
                 ),
                 options=[
-                    f"Check it on Shipd: shipd checks view {self.c.challenge_id}",
+                    f"Check it on Shipd: {self._where()}",
                     "Change the content in artifacts/ to run it again.",
                 ],
             )
@@ -381,7 +390,7 @@ class Pipeline:
             criterion_id, feedback,
             f"{what} failed on Shipd", detail,
             [
-                f"Read the findings: shipd checks view {self.c.challenge_id}",
+                f"Read the findings: {self._where()}",
                 "Fix the content in artifacts/, then run again (it pushes the changes).",
             ],
         )
@@ -406,7 +415,7 @@ class Pipeline:
         return self._repair_or_stop(
             "image", feedback, "Shipd could not use the Docker image", reason,
             [
-                f"Read the build error: shipd image status {self.c.challenge_id}",
+                f"Read the build error: {self._where('image')}",
                 "Fix artifacts/Dockerfile, then run again (it pushes the change and rebuilds).",
             ],
         )
@@ -426,7 +435,7 @@ class Pipeline:
             return Outcome(
                 done=True,
                 message=f"Shipd did not save matching values for {', '.join(missing)} on draft {c.challenge_id}.",
-                options=[f"Compare: shipd problems pull {c.challenge_id} --json"],
+                options=[f"Compare: {self._where('content')}"],
             )
         c.verified_hash = c.pushed_hash
         c.save()
@@ -711,7 +720,7 @@ class Pipeline:
             return Outcome(
                 done=True,
                 message="Shipd rollout criteria failed: " + ", ".join(labels) + ".",
-                options=[f"Inspect the runs: shipd runs list {c.challenge_id}"],
+                options=[f"Inspect the runs: {self._where('runs')}"],
             )
 
         decision = plan_next_rollout(runs)
@@ -732,7 +741,7 @@ class Pipeline:
             if parsed.unreadable:
                 return Outcome(
                     done=True, message="Shipd returned unreadable finished rollouts. Resolve their verdicts before launching more.",
-                    options=[f"Inspect: shipd runs list {c.challenge_id} --json"],
+                    options=[f"Inspect: {self._where('runs')}"],
                 )
             if self.token_saver:
                 mix = {rule_for(decision.agent).name: 1}  # type: ignore[arg-type]
@@ -760,7 +769,7 @@ class Pipeline:
             return Outcome(
                 done=True,
                 message="Trial QA failed.",
-                options=[f"Read its findings: shipd checks view {c.challenge_id}"],
+                options=[f"Read its findings: {self._where()}"],
             )
         if trial == "active":
             self._wait()
@@ -858,7 +867,7 @@ class Pipeline:
                 c.verified_hash = ""
                 c.save()
                 return Outcome(done=True, message=f"{message}: {detail}" if detail else message + ".",
-                               options=[f"Inspect: shipd problems view {c.challenge_id}"])
+                               options=[f"Inspect: {self._where('problem')}"])
             if verification == "submitted" or (submitted_status and verification != "verifying"):
                 return self._submitted()
             progress = (view.get("submitVerification") or {}).get("progressStep")
@@ -956,7 +965,12 @@ class Pipeline:
             except StopRequested as exc:
                 outcome = Outcome(done=True, message=str(exc))
             except ShipdCliError as exc:
-                hint = ["Sign in again: shipd login"] if exc.exit_code == 2 else []
+                if exc.hint:
+                    hint = [exc.hint]
+                elif exc.exit_code == 2 and getattr(self.cli, "backend", "cli") == "cli":
+                    hint = ["Sign in again: shipd login"]
+                else:
+                    hint = []
                 outcome = Outcome(done=True, message=str(exc), options=hint, transient=exc.transient)
             if outcome.done:
                 break

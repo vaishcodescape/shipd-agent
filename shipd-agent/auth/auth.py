@@ -59,12 +59,28 @@ class AuthConfig:
     otp_sender: str = DEFAULT_OTP_SENDER
 
 
+# Where ./run.sh's sign-in setup keeps the mailbox app password (the OS
+# keychain, or the per-user credentials file; see review/credentials.py).
+IMAP_PASSWORD_KEY = "shipd-imap-app-password"
+
+
+def stored_imap_password() -> str:
+    try:
+        from review.credentials import CredentialStoreError, get_stored_key
+
+        found = get_stored_key(IMAP_PASSWORD_KEY)
+    except (ImportError, CredentialStoreError):
+        return ""
+    return found.value if found else ""
+
+
 def load_auth_config() -> AuthConfig:
-    """Read auth settings from .env into an AuthConfig (loads .env as a side effect)."""
+    """Read auth settings from .env into an AuthConfig (loads .env as a side effect).
+    AUTH_PASSWORD falls back to the app password the sign-in setup stored."""
     load_dotenv(REPO_ROOT / ".env")
     return AuthConfig(
         auth_email=os.getenv("AUTH_EMAIL", "").strip(),
-        auth_password=os.getenv("AUTH_PASSWORD", "").strip(),
+        auth_password=os.getenv("AUTH_PASSWORD", "").strip() or stored_imap_password(),
         imap_host=os.getenv("IMAP_HOST", DEFAULT_IMAP_HOST).strip() or DEFAULT_IMAP_HOST,
         imap_port=int(os.getenv("IMAP_PORT", str(DEFAULT_IMAP_PORT))),
         otp_sender=os.getenv("OTP_SENDER", DEFAULT_OTP_SENDER).strip() or DEFAULT_OTP_SENDER,

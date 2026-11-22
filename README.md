@@ -177,12 +177,19 @@ See the [integration validation report](docs/deep-agents-validation.md) for test
 
 ## Contributor mode
 
-Builds Olympus submissions and drives them through Shipd with the official [Shipd CLI](https://www.npmjs.com/package/@shipd-ai/cli). It never uses the browser. A bare `./run.sh` on a terminal asks whether you are reviewing or contributing. Any other flag keeps the reviewer default, so existing scripts and cron jobs are unchanged.
+Builds Olympus submissions and drives them through Shipd. A bare `./run.sh` on a terminal asks whether you are reviewing or contributing. Any other flag keeps the reviewer default, so existing scripts and cron jobs are unchanged.
+
+The first contributor run asks how to work on Shipd and saves the answer as `SHIPD_BACKEND` in `.env` (`--backend browser|cli` overrides it for one run):
+
+- **Browser** (default, every tier): a headless Chromium fills the challenge page itself. It types the fields, sets Language/Category, pastes the Dockerfile and patches into the editors, and clicks Run Checks, Build Image, the quality steps, Run Rollouts, Trial QA and Submit, confirming each dialog. It reads Shipd's answers from the page's own data, so a refused click (not enough tokens, a failed prerequisite) stops without being counted as spent. Sign-in is headless with `AUTH_EMAIL` and `AUTH_PASSWORD` (an IMAP app password, as for reviewer mode); without them, `login` opens a window once and the session is reused. Connecting GitHub for the Scope Gate is a one-time approval on GitHub: the run offers a window for it (or `connect-github <draft>`).
+- **Shipd CLI**: the official [Shipd CLI](https://www.npmjs.com/package/@shipd-ai/cli), for tiers with CLI access.
 
 ```bash
-npm install -g @shipd-ai/cli@0.4.0 && shipd login        # once (token lasts 7 days)
 ./run.sh --mode contributor                               # asks how many submissions, then runs everything unattended (submits too)
-./run.sh --mode contributor doctor                        # Shipd CLI, gh and Docker ready?
+./run.sh --mode contributor login                         # browser: sign in once (headless with AUTH_EMAIL/AUTH_PASSWORD)
+./run.sh --mode contributor check-page <draft>            # browser: find every field and button, open each dialog, confirm nothing
+./run.sh --mode contributor connect-github <draft>        # browser: approve GitHub for the Scope Gate (one time)
+./run.sh --mode contributor doctor                        # Shipd sign-in, gh and Docker ready?
 ./run.sh --mode contributor discover                      # rank repos deep enough for Olympus difficulty
 ./run.sh --mode contributor new owner/repo                # blocklist + eligibility, clone at HEAD
 ./run.sh --mode contributor create <id>                   # agents write the content, then self-check it

@@ -64,7 +64,7 @@ CHECK_STAGES: tuple[tuple[str, float | None], ...] = (
     ("prechecks", 0.5),
     ("scope gate", 4),
     ("image build", 0.5),
-    ("quality step 1: verify tests + solution + flakiness, task prompt quality", 4),
+    ("quality step 1: verify tests + solution + flakiness, task prompt quality", 5.5),
     ("quality step 2: solution quality + reward hacking", 14),
     ("quality step 3: test quality", 12),
 )

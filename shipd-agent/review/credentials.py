@@ -228,13 +228,22 @@ def get_stored_key(provider: str) -> ResolvedKey | None:
     return None
 
 
-def store_key(provider: str, value: str) -> str:
+# Provider API keys are 30+ characters; anything this short is a mistyped
+# answer to another question (a stored "macOS" once failed every model call).
+MIN_API_KEY_LENGTH = 20
+
+
+def store_key(provider: str, value: str, *, min_length: int = MIN_API_KEY_LENGTH) -> str:
     """Persist ``value`` for ``provider``; return where it was stored."""
     value = value.strip()
     if not value:
         raise CredentialStoreError("Refusing to store an empty API key.")
     if any(ch.isspace() for ch in value):
         raise CredentialStoreError("API keys cannot contain whitespace.")
+    if len(value) < min_length:
+        raise CredentialStoreError(
+            f"That is {len(value)} characters, too short for a key; paste the key itself."
+        )
     backend = _keyring_backend()
     if backend is not None:
         try:
