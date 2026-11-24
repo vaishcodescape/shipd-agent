@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -42,7 +43,7 @@ from contribute.cleanup import ensure_clone
 from contribute.discover import fetch_opportunities
 from contribute.gates import (
     GateResult, description_gate, docker_infrastructure_error, dockerfile_gate, format_gates, gates_passed,
-    make_test_sh_executable, run_local_gates, run_static_gates,
+    make_test_sh_executable, run_local_gates, run_static_gates, tidy_prose,
 )
 from contribute.scout import ALLOWED_LANGUAGES
 from contribute.state import Contribution, normalize_task
@@ -79,6 +80,7 @@ DEFAULT_OVERTIME_MINUTES = 20
 # gate's test runs always get at least this long.
 MIN_BUILD_SECONDS = 900
 MIN_GATE_SECONDS = 900
+DOCKER_GATE = "tests in Docker"  # GateResult name of gates.mechanical_gate
 # Runs of an agent that ended without the file its phase exists to produce.
 PHASE_ATTEMPTS = 2
 # What a fix round may change; a round that leaves the checks failing where
@@ -232,6 +234,9 @@ class Creator:
         self.deadline: float | None = None
         # The prompt is written while the environment agent works.
         self._files_lock = threading.RLock()
+        # The Docker gate's passing result and the content it ran on: a round
+        # that changed only the prompt reuses it instead of 12 emulated runs.
+        self._docker_pass: tuple[str, GateResult] | None = None
 
     # --- time budget ------------------------------------------------------------
 
@@ -383,7 +388,7 @@ class Creator:
                 "Keep the verified public behavior unless a finding explicitly asks you to change the scope."
             )
         result: TaskDescription = self.llm.structured(TaskDescription, DESCRIPTION_SYSTEM, user)
-        self.c.artifact("description.md").write_text(result.description.strip() + "\n", encoding="utf-8")
+        self.c.artifact("description.md").write_text(tidy_prose(result.description).strip() + "\n", encoding="utf-8")
         self.update_task(title=result.title.strip())
         kept = [b.strip() for b in result.behaviours if b.strip()]
         if not kept or len(kept) >= len(idea.behaviours):
@@ -726,6 +731,37 @@ class Creator:
 
         return self.self_check()
 
+    def _docker_key(self) -> str:
+        """Hash of everything the Docker runs read; the prompt is not part of it."""
+        digest = hashlib.sha256()
+        for name in ("Dockerfile", "test.patch", "solution.patch"):
+            path = self.c.artifact(name)
+            digest.update(path.read_bytes() if path.is_file() else b"-")
+            digest.update(b"\0")
+        try:
+            mode = json.loads(self.c.artifact("task.json").read_text(encoding="utf-8")).get("testOutputMode")
+        except (OSError, ValueError, AttributeError):
+            mode = None
+        digest.update(str(mode).encode())
+        return digest.hexdigest()
+
+    def _local_gates(self) -> list[GateResult]:
+        key = self._docker_key()
+        if self._docker_pass is not None and self._docker_pass[0] == key:
+            results = run_static_gates(self.c)
+            if not any(r.blocking for r in results):
+                self.log("Docker tests already passed on this exact content; reusing that run.")
+                results.append(self._docker_pass[1])
+            return results
+        results = self.gates(
+            self.c, deadline=self._keep_docker(MIN_GATE_SECONDS) if self.deadline is not None else None,
+            log=self.log,
+        )
+        docker = next((r for r in results if r.name == DOCKER_GATE and not r.skipped), None)
+        if docker is not None:
+            self._docker_pass = (key, docker) if gates_passed(results) else None
+        return results
+
     def _check_round(self, previous: list[str] | None = None) -> tuple[list[GateResult], Critique]:
         """One round's local gates and critique, side by side.
 
@@ -734,10 +770,7 @@ class Creator:
         """
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="critic") as pool:
             critique = pool.submit(lambda: self.critique(run_static_gates(self.c), previous))
-            results = self.gates(
-                self.c, deadline=self._keep_docker(MIN_GATE_SECONDS) if self.deadline is not None else None,
-                log=self.log,
-            )
+            results = self._local_gates()
             if not gates_passed(results) and any(r.infrastructure_error for r in results):
                 # The verdict is not used; a critic that failed too must not hide the Docker trouble.
                 critique.exception()

@@ -570,6 +570,12 @@ class ShellFirstRunTests(unittest.TestCase):
         self.expect("OPENAI_API_KEY: ")
         self.send(KEY)  # sent once the hidden prompt is up, so it is never echoed
         self.expect("starting the agent")
+        # Shipd sign-in setup: skipped once, recorded so it is not asked again.
+        self.expect("IMAP server for example.com [imap.example.com]:")
+        self.send("")
+        self.expect("hidden (Enter to skip):")
+        self.send("")
+        self.expect("Skipped.")
         self.expect("How many reviews would you like to do today?")
         self.send("1")
         # Preflight sees the new provider: .env was reloaded after setup.
@@ -580,6 +586,7 @@ class ShellFirstRunTests(unittest.TestCase):
         text = env_file.read_text(encoding="utf-8")
         self.assertIn("REVIEW_PROVIDER=openai\n", text)
         self.assertIn("AUTH_EMAIL=user@example.com", text)
+        self.assertIn("SHIPD_SIGN_IN=manual", text)
         self.assertNotIn("REVIEW_LLM_BASE_URL", text)
         # The removed gateway URL must not linger in the run's environment,
         # or the OpenAI key would be sent there.
@@ -593,7 +600,7 @@ class ShellFirstRunTests(unittest.TestCase):
             self.assertEqual(credentials.get_stored_key("openai").value, KEY)
 
     def test_configured_user_goes_straight_to_the_run(self) -> None:
-        self.spawn("--no-submit", ANTHROPIC_API_KEY=KEY)
+        self.spawn("--no-submit", ANTHROPIC_API_KEY=KEY, AUTH_EMAIL="user@example.com", AUTH_PASSWORD="app-password")
         self.expect("How many reviews would you like to do today?")
         self.assertNotIn("First run", self.transcript)
         self.send("1")

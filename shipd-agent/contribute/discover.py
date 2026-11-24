@@ -16,6 +16,7 @@ import math
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
@@ -95,6 +96,8 @@ query($owner: String!, $name: String!, $count: Int!) {
   }
 }
 """
+
+MEASURE_WORKERS = 4  # gh calls in flight while measuring repos
 
 
 def _default_gh_json(args: list[str]) -> Any:
@@ -383,24 +386,35 @@ def discover(
         except RuntimeError as exc:
             log(f"  search failed: {exc}")
     candidates = [c for c in candidates if c.repo not in skip]
-    for candidate in candidates:
+    # Each repo costs two gh calls (tree, issues) of a second or more; they are
+    # independent, so measure them side by side. Logs stay in ranking order.
+    def measure(candidate: RepoCandidate) -> str | None:
         if candidate.repo in exclude:
             candidate.rejected = "already used by one of your contributions"
-            continue
+            return None
         try:
             candidate.depth = fetch_depth(candidate, gh_json=gh_json)
         except RuntimeError as exc:
             candidate.rejected = f"tree unavailable: {exc}"
-            continue
+            return None
         thin = candidate.depth.too_thin()
         if thin:
             candidate.rejected = thin
-            continue
+            return None
+        note = ""
         try:
             candidate.opportunities = fetch_opportunities(candidate.repo, gh_json=gh_json)
         except RuntimeError as exc:
-            log(f"  {candidate.repo}: issues unavailable ({exc})")
-        log(f"  {candidate.repo}: depth {candidate.depth.score}, {len(candidate.opportunities)} open feature request(s) without PRs")
+            note = f"  {candidate.repo}: issues unavailable ({exc})\n"
+        return note + (
+            f"  {candidate.repo}: depth {candidate.depth.score}, "
+            f"{len(candidate.opportunities)} open feature request(s) without PRs"
+        )
+
+    with ThreadPoolExecutor(max_workers=MEASURE_WORKERS) as pool:
+        for line in pool.map(measure, candidates):
+            if line:
+                log(line)
     return sorted(candidates, key=lambda c: c.score, reverse=True)
 
 

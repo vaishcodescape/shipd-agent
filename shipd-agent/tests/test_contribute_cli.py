@@ -169,7 +169,7 @@ class OfflineCommandTests(unittest.TestCase):
             pipeline.return_value.run.return_value.options = []
             self.run_cli("run", c.id, "--auto")
         gate = pipeline.call_args.args[2]
-        self.assertEqual(gate.budget, 194.5 + 169)
+        self.assertEqual(gate.budget, 194.5 + 170.5)
 
     def test_batch_runs_one_agent_per_contribution(self) -> None:
         for i, language in enumerate(("Python", "TypeScript", "Rust")):
@@ -245,7 +245,7 @@ class OfflineCommandTests(unittest.TestCase):
             code, out = self.run_cli("batch", "--count", "2", "--auto", "--repo-retries", "1")
         self.assertEqual(code, 0, out)
         self.assertIn("2/2 submitted", out)
-        self.assertIn("of 338 shared tokens used", out)
+        self.assertIn("of 341 shared tokens used", out)
         self.assertEqual(discover.call_args.kwargs["used"], {"a/broken", "a/slow"})
         self.assertTrue(load_contribution("a-broken").batch_failure)
         self.assertEqual(len({id(call.args[2].shared) for call in pipeline.call_args_list}), 1)

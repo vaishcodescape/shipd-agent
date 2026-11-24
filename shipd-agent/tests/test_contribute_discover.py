@@ -172,6 +172,24 @@ class SearchTests(unittest.TestCase):
         self.assertIn("already used", rejected["mine/used"])
         self.assertEqual(ranked[0].opportunities[0].title, "Add distinct aggregations")
 
+    def test_repos_are_measured_side_by_side_and_logged_in_order(self) -> None:
+        import threading
+
+        names = [f"deep/r{i}" for i in range(3)]
+        trees = {n: py_tree(1500, 300, 10) for n in names}
+        inner = fake_gh([row(n) for n in names], trees, {})
+        barrier = threading.Barrier(3, timeout=5)  # only passes if 3 tree fetches overlap
+
+        def gh(args):
+            if args[0] == "api" and "/git/trees/" in args[1]:
+                barrier.wait()
+            return inner(args)
+
+        logs: list[str] = []
+        discover(["Python"], gh_json=gh, log=logs.append)
+        measured = [line.split(":")[0].strip() for line in logs if "depth" in line]
+        self.assertEqual(measured, names)
+
 
 def paged_gh(search_rows, trees):
     """Fake `gh` whose search honours --limit, like GitHub's ranked pages."""

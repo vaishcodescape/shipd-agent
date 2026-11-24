@@ -1,8 +1,10 @@
 # Contributor mode entry point: `./run.sh --mode contributor <command>`.
 #
-# Shipd is driven through the official Shipd CLI (contribute/shipd_cli.py);
-# nothing here touches the browser. Commands that spend Shipd tokens ask on
-# the terminal first, unless `run --auto` is given a token budget.
+# Shipd is driven through the backend chosen in setup (contribute/backend.py):
+# the challenge page in a headless browser (contribute/shipd_browser.py, the
+# default) or the official Shipd CLI (contribute/shipd_cli.py). Both expose the
+# same calls and JSON shapes. Commands that spend Shipd tokens ask on the
+# terminal first, unless `run --auto` is given a token budget.
 
 from __future__ import annotations
 
@@ -31,10 +33,10 @@ from contribute.run_rules import (
     rule_for,
     tokens_spent_on_runs,
 )
+from contribute.backend import BACKENDS, chosen_backend, make_shipd
 from contribute.scout import ALLOWED_LANGUAGES, check_repo_eligibility, is_blocked, normalize_repo
 from contribute import tui
 from contribute.shipd_cli import (
-    INSTALL_HINT,
     ShipdCli,
     ShipdCliError,
     can_submit,
@@ -63,6 +65,15 @@ DEFAULT_REPO_RETRIES = 2
 MAX_EARLY_DROPS = 4
 # Waits before resuming a contribution stopped by Docker, network or API trouble.
 TRANSIENT_RETRY_DELAYS_SEC = (60, 180)
+
+
+def llm_key_rejected(exc: BaseException) -> bool:
+    """A 401/403 from the model provider: a wrong or revoked key, not a hiccup."""
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in (401, 403) or type(exc).__name__ in {"AuthenticationError", "PermissionDeniedError"} \
+        or type(exc).__name__.endswith("AuthenticationError")
 
 
 def pause(seconds: float) -> bool:
@@ -146,21 +157,30 @@ def draft_ids(raw: str) -> list[str]:
 # --- commands ---------------------------------------------------------------
 
 
+def _driver_name(cli) -> str:
+    return "Shipd page (headless browser)" if getattr(cli, "backend", "cli") == "browser" else "Shipd CLI"
+
+
+def _sign_in_hint(cli) -> str:
+    if getattr(cli, "backend", "cli") == "browser":
+        return "Run `./run.sh --mode contributor login` to sign in with a visible browser once."
+    return "Run `shipd login` to sign in again."
+
+
 def cmd_doctor(args: argparse.Namespace, cli: ShipdCli) -> int:
     ok = True
+    name = _driver_name(cli)
     if not cli.available():
-        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        _print(f"✗ {name} not available. {cli.install_hint}")
         ok = False
     else:
         try:
             who = cli.whoami() or {}
-            _print(
-                f"✓ Shipd CLI signed in as @{who.get('username', '?')} "
-                f"({who.get('edition', '?')} edition, token expires in "
-                f"{who.get('daysLeft', '?')} days)"
-            )
+            days = who.get("daysLeft")
+            expiry = f", token expires in {days} days" if days is not None else ""
+            _print(f"✓ {name}: signed in as @{who.get('username', '?')} ({who.get('edition', '?')}{expiry})")
         except ShipdCliError as exc:
-            _print(f"✗ Shipd CLI: {exc}\n  Run `shipd login` to sign in again.")
+            _print(f"✗ {name}: {exc}\n  {exc.hint or _sign_in_hint(cli)}")
             ok = False
     for name, argv in (("GitHub CLI", ["gh", "auth", "status"]), ("Docker", ["docker", "info"])):
         try:
@@ -185,6 +205,24 @@ def _tool_ok(argv: list[str]) -> bool:
         return False
 
 
+def ensure_browser_session(cli, *, confirm=confirm) -> None:
+    """Browser backend on a terminal: when Shipd is not signed in, offer the
+    one-time sign-in window now rather than failing the preflight."""
+    if getattr(cli, "backend", "cli") != "browser" or not interactive_terminal():
+        return
+    try:
+        cli.whoami()
+        return
+    except ShipdCliError as exc:
+        if exc.exit_code != 2:
+            return  # the preflight reports it
+    if confirm("Shipd is not signed in for the browser. Sign in now in a browser window?"):
+        try:
+            cli.login()
+        except ShipdCliError as exc:
+            _print(f"✗ {exc}")
+
+
 def batch_preflight(cli: ShipdCli) -> list[str]:
     """What would stop every submission midway, checked before any clone or LLM spend."""
     problems = []
@@ -196,13 +234,109 @@ def batch_preflight(cli: ShipdCli) -> list[str]:
     try:
         who = cli.whoami() or {}
     except ShipdCliError as exc:
-        problems.append(f"Shipd CLI: {exc}. Run `shipd login` to sign in again.")
+        problems.append(f"{_driver_name(cli)}: {exc}. {exc.hint or _sign_in_hint(cli)}")
     else:
         days = who.get("daysLeft") if isinstance(who, dict) else None
         if isinstance(days, (int, float)) and days < 1:
             problems.append("The Shipd token expires within a day, likely midway through the batch: "
                             "run `shipd login` first.")
     return problems
+
+
+def _needs_browser(cli, command: str) -> bool:
+    if getattr(cli, "backend", "cli") == "browser":
+        return True
+    _print(f"✗ `{command}` is for the browser backend; with the Shipd CLI run `shipd login` instead.")
+    return False
+
+
+def cmd_login(args: argparse.Namespace, cli) -> int:
+    """Sign in to Shipd in a visible browser; headless runs reuse the session."""
+    if not _needs_browser(cli, "login"):
+        return 1
+    cli.login()
+    who = cli.whoami() or {}
+    _print(f"✓ Signed in to Shipd as @{who.get('username', '?')}; headless runs reuse this session.")
+    return 0
+
+
+def cmd_connect_github(args: argparse.Namespace, cli) -> int:
+    """Connect GitHub on Shipd (the Scope Gate needs it) in a visible browser."""
+    if not _needs_browser(cli, "connect-github"):
+        return 1
+    challenge_id = draft_ids(args.draft)[0] if draft_ids(args.draft) else ""
+    if not find_challenge_id(challenge_id):
+        _print("✗ Give a challenge id or its page URL.")
+        return 1
+    if cli.connect_github(challenge_id):
+        _print("✓ GitHub is connected; the Scope Gate can run now.")
+        return 0
+    _print("✗ GitHub was not connected (the window closed or the wait ran out).")
+    return 1
+
+
+def cmd_check_page(args: argparse.Namespace, cli) -> int:
+    """Check every field and button the pipeline uses on a challenge page, spending nothing."""
+    if not _needs_browser(cli, "check-page"):
+        return 1
+    ids = draft_ids(args.draft)
+    if not ids or not find_challenge_id(ids[0]):
+        _print("✗ Give a challenge id or its page URL.")
+        return 1
+    report = cli.probe(ids[0])
+    _print(f"Challenge {report['challenge']} ({report['status']}, v{report['version']})")
+    _print("  page data: " + (", ".join(report["loaded"]) or "none"))
+    missing = [k for k, v in report["fields"].items() if v == "missing"]
+    for key, found in report["fields"].items():
+        _print(f"  {'✓' if found != 'missing' else '✗'} field {key}: {'found' if found is True else found}")
+    for entry in report["actions"]:
+        mark = {"ok": "✓", "disabled": "·", "missing": "✗"}.get(entry["state"], "?")
+        detail = entry.get("warning") or entry.get("note") or entry.get("dialog", "")
+        buttons = f" [buttons: {', '.join(b for b in entry.get('buttons', []) if b)}]" if entry.get("buttons") else ""
+        _print(f"  {mark} {entry['action']}: {entry['state']}" + (f" — {detail}" if detail else "") + buttons)
+    warnings = [e for e in report["actions"] if e.get("warning")]
+    return 1 if missing or warnings else 0
+
+
+def interactive_terminal() -> bool:
+    if tui.event_stream() is not None:
+        return True
+    try:
+        with open("/dev/tty", encoding="utf-8"):
+            return True
+    except OSError:
+        return False
+
+
+def attach_github_prompt(cli, *, confirm, log=_print, open_window: bool = False, wait: bool = False) -> None:
+    """When the Scope Gate shows Connect GitHub, get the one-time approval
+    (browser backend): --wait-for-github logs the challenge link and waits
+    while the person connects it in their own browser; --open-github-window
+    opens a window for it; otherwise a terminal is asked, and without one
+    the contribution stops with the command to run."""
+    if getattr(cli, "backend", "cli") != "browser":
+        return
+
+    def needed(challenge_id: str) -> bool:
+        message = ("Shipd needs your GitHub account connected for the Scope Gate (one time): "
+                   f"{cli.challenge_url(challenge_id)}")
+        if wait:
+            log(message + "\nOpen that link in your browser, click Connect GitHub in the Scope Gate card and "
+                "approve Shipd on GitHub. Waiting up to 30 min; the run continues once it is connected.")
+            connected = cli.wait_for_github(challenge_id)
+            log("GitHub connected; running the Scope Gate." if connected else "GitHub was not connected in time.")
+            return connected
+        if not open_window:
+            if not interactive_terminal():
+                return False
+            if not confirm(message + "\nOpen a browser window to connect it now?"):
+                return False
+        log(message + "\nOpening a browser window: click Connect GitHub there and approve Shipd on GitHub.")
+        connected = cli.connect_github(challenge_id)
+        log("GitHub connected; running the Scope Gate." if connected else "GitHub was not connected.")
+        return connected
+
+    cli.on_github_needed = needed
 
 
 def cmd_check_repo(args: argparse.Namespace, cli: ShipdCli) -> int:
@@ -340,7 +474,7 @@ def llm_setup_error() -> str | None:
     return llm_config_error(contributor_config())
 
 
-def llm_hooks(args: argparse.Namespace, *, log=_print):
+def llm_hooks(args: argparse.Namespace, cli: ShipdCli, *, log=_print):
     """(run_reviewer, reviser) for the pipeline, or (None, None) without an LLM key."""
     from contribute.agents import LLM
 
@@ -353,7 +487,7 @@ def llm_hooks(args: argparse.Namespace, *, log=_print):
     def run_reviewer(c: Contribution, parsed):
         from contribute.run_review import review_runs
 
-        return review_runs(c, ShipdCli(quest=args.quest), parsed, LLM(log=log))
+        return review_runs(c, cli, parsed, LLM(log=log))
 
     def reviser(c: Contribution, feedback: str):
         return make_creator(
@@ -553,8 +687,10 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
     """Drive the contribution through Shipd until it is submitted or must stop."""
     c = load_contribution(args.id)
     if not cli.available():
-        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        _print(f"✗ {_driver_name(cli)} not available. {cli.install_hint}")
         return 1
+    attach_github_prompt(cli, confirm=confirm, log=_print, open_window=args.open_github_window,
+                         wait=args.wait_for_github)
     budget = args.token_budget
     if args.auto and budget is None:
         # Token saver default: one more clean attempt, never more. Lifetime
@@ -568,7 +704,7 @@ def cmd_run(args: argparse.Namespace, cli: ShipdCli) -> int:
 
     gate = SpendGate(c, auto=args.auto, budget=budget, confirm=confirm, log=_print,
                      flexible=args.token_budget is None)
-    run_reviewer, reviser = llm_hooks(args)
+    run_reviewer, reviser = llm_hooks(args, cli)
     drafts = DraftPool(cli, draft_ids(args.draft), discover=False)
     pipeline = Pipeline(
         c,
@@ -723,8 +859,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
                    "clears every contributor image and clone).")
             return 1
     if not cli.available():
-        _print(f"✗ Shipd CLI not found. {INSTALL_HINT}")
+        _print(f"✗ {_driver_name(cli)} not available. {cli.install_hint}")
         return 1
+    ensure_browser_session(cli)
     problems = batch_preflight(cli)
     if problems:
         for problem in problems:
@@ -796,6 +933,9 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         with confirm_lock, board.paused():
             return _interactive_pick(ideas)
 
+    attach_github_prompt(cli, confirm=locked_confirm, log=board.print, open_window=args.open_github_window,
+                         wait=args.wait_for_github)
+
     def next_repo() -> str | None:
         nonlocal discovery_exhausted, discovery_failures
         with repo_lock:
@@ -837,7 +977,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             board.step(c.id, step)
 
         try:
-            hooks = llm_hooks(args, log=log)
+            hooks = llm_hooks(args, cli, log=log)
 
             if needs_content(c):
                 # Content first (LLM agents), then the Shipd side.
@@ -868,7 +1008,7 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
             )
             pipeline = Pipeline(
                 c,
-                ShipdCli(quest=args.quest),
+                cli,
                 gate,
                 auto_submit=args.auto_submit,
                 token_saver=args.token_saver,
@@ -892,6 +1032,11 @@ def cmd_batch(args: argparse.Namespace, cli: ShipdCli) -> int:
         except StopRequested as exc:
             return Outcome(done=True, message=str(exc))
         except Exception as exc:  # one failed worker must not take the batch down
+            if llm_key_rejected(exc):
+                # Every resume and every other slot would fail the same way.
+                STOP_REQUESTED.set()
+                return Outcome(done=True, message=f"The LLM provider rejected the API key ({type(exc).__name__}). "
+                               "Store the right key with ./run.sh --configure-llm, then run again.")
             # Mostly an LLM API, network or Docker error after the SDK's own
             # retries; the work so far is saved, so the slot resumes it.
             return Outcome(done=True, message=f"{type(exc).__name__}: {exc}", transient=True)
@@ -1054,7 +1199,9 @@ def cmd_interactive(args: argparse.Namespace, cli: ShipdCli) -> int:
     Discovery, ideas, paid steps and submitting all run without further
     questions (`batch --auto` without --auto-submit still asks before each submit).
     """
-    batch = build_parser().parse_args(["--quest", args.quest, "batch", "--auto", "--auto-submit"])
+    batch = build_parser().parse_args(
+        ["--quest", args.quest, "--backend", chosen_backend(args.backend), "batch", "--auto", "--auto-submit"]
+    )
     batch.count = ask_submission_count()
     if not batch.count:
         _print("✗ No submission count (pass `./run.sh --mode contributor batch --count N` when there is no terminal).")
@@ -1092,9 +1239,21 @@ def build_parser() -> argparse.ArgumentParser:
         description="Build Olympus submissions from GitHub repos and drive them through Shipd.",
     )
     parser.add_argument("--quest", default="olympus")
+    parser.add_argument("--backend", choices=BACKENDS, default=None,
+                        help="Drive Shipd through the challenge page in a headless browser (default) or the "
+                        "Shipd CLI; the setup's choice is saved as SHIPD_BACKEND in .env")
+    parser.add_argument("--headed", action="store_true",
+                        help="Show the browser window instead of running it headless (browser backend)")
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("doctor", help="Check the Shipd CLI login, gh and Docker")
+    sub.add_parser("doctor", help="Check the Shipd sign-in (browser or CLI), gh and Docker")
+    sub.add_parser("login", help="Sign in to Shipd once in a visible browser (browser backend)")
+    p = sub.add_parser("check-page", help="Check every field and button on a challenge page without spending "
+                       "(dialogs are opened and closed, never confirmed; browser backend)")
+    p.add_argument("draft", help="Challenge id or page URL")
+    p = sub.add_parser("connect-github",
+                       help="Open a challenge in a visible browser to connect GitHub for the Scope Gate (one time)")
+    p.add_argument("draft", help="Challenge id or page URL (any of your drafts)")
 
     p = sub.add_parser(
         "discover",
@@ -1146,6 +1305,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Minutes to wait for Shipd jobs per step (default 180)")
     p.add_argument("--draft", default="",
                    help="Fill this existing empty Shipd draft (id or page URL) instead of creating one")
+    p.add_argument("--open-github-window", action="store_true",
+                   help="When the Scope Gate needs GitHub connected, open the browser window for it "
+                   "without asking first (browser backend)")
+    p.add_argument("--wait-for-github", action="store_true",
+                   help="When the Scope Gate needs GitHub connected, print the challenge link and wait (up to "
+                   "30 min) while you connect it in your own browser (browser backend)")
 
     p = sub.add_parser(
         "batch",
@@ -1174,6 +1339,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--drafts", default="",
                    help="Existing empty Shipd drafts (ids or page URLs, comma separated) to fill first. "
                    "Untitled empty drafts on the account are reused anyway; SHIPD_REUSE_DRAFTS=0 turns that off")
+    p.add_argument("--open-github-window", action="store_true",
+                   help="When the Scope Gate needs GitHub connected, open the browser window for it "
+                   "without asking first (browser backend)")
+    p.add_argument("--wait-for-github", action="store_true",
+                   help="When the Scope Gate needs GitHub connected, print the challenge link and wait (up to "
+                   "30 min) while you connect it in your own browser (browser backend)")
 
     p = sub.add_parser(
         "create",
@@ -1234,6 +1405,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 COMMANDS = {
     "doctor": cmd_doctor,
+    "login": lambda args, cli: cmd_login(args, cli),
+    "connect-github": lambda args, cli: cmd_connect_github(args, cli),
+    "check-page": lambda args, cli: cmd_check_page(args, cli),
     "check-repo": cmd_check_repo,
     "discover": cmd_discover,
     "new": cmd_new,
@@ -1254,11 +1428,14 @@ COMMANDS = {
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cli = ShipdCli(quest=args.quest)
+    cli = make_shipd(args.quest, args.backend, headed=args.headed)
     handler = COMMANDS.get(args.command or "", cmd_interactive)
     try:
         return handler(args, cli)
-    except (ShipdCliError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except ShipdCliError as exc:
+        _print(f"✗ {exc}" + (f"\n  {exc.hint}" if exc.hint else ""))
+        return 1
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
         _print(f"✗ {exc}")
         return 1
     except subprocess.CalledProcessError as exc:
@@ -1267,6 +1444,10 @@ def main(argv: list[str] | None = None) -> int:
     except subprocess.TimeoutExpired as exc:
         _print(f"✗ {' '.join(map(str, exc.cmd))} timed out after {exc.timeout:g}s")
         return 1
+    finally:
+        close = getattr(cli, "close", None)
+        if callable(close):
+            close()
 
 
 if __name__ == "__main__":

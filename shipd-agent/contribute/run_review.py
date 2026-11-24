@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from contribute.shipd_cli import ParsedRuns, ShipdCli
+from contribute.shipd_cli import ParsedRuns, ShipdCli, ShipdCliError
 from contribute.state import Contribution
 
 LOG_TAIL_CHARS = 3_000
@@ -72,7 +72,12 @@ def collect_run_evidence(c: Contribution, cli: ShipdCli, parsed: ParsedRuns) -> 
             continue
         run_dir = dest / run_id
         if not run_dir.is_dir():
-            cli.runs_download(c.challenge_id, run_id, dest)
+            try:
+                cli.runs_download(c.challenge_id, run_id, dest)
+            except ShipdCliError:
+                # The browser has no download, and a failed one must not stop
+                # the review: judge this run from what Shipd reported.
+                pass
         grade = "PASS" if run.passed else "FAIL"
         sections.append(
             f"### Run {run_id}: {run.agent}, graded {grade}, sequence {run.sequence_tokens or 'unknown'}\n"

@@ -167,6 +167,8 @@ class FileStoreTests(CredentialTestCase):
             credentials.store_key("openai", "   ")
         with self.assertRaises(credentials.CredentialStoreError):
             credentials.store_key("openai", "sk-abc def")
+        with self.assertRaises(credentials.CredentialStoreError):
+            credentials.store_key("openai", "macOS")  # an answer to another question
         self.assertFalse(self.cred_file.exists())
 
     def test_missing_keyring_package_warns_and_uses_file(self) -> None:

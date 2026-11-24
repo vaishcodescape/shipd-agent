@@ -22,8 +22,9 @@ DEFAULT_TIMEOUT_SEC = 300
 DEFAULT_WAIT_TIMEOUT_MIN = 180
 
 INSTALL_HINT = (
-    "Install the Shipd CLI with `npm install -g @shipd-ai/cli@0.4.0`, then run "
-    "`shipd login` (it opens the token page; the token is stored in ~/.shipd)."
+    "Install the Shipd CLI with `npm install -g @shipd-ai/cli@latest`, then run "
+    "`shipd login` (it opens the token page; the token is stored in ~/.shipd). "
+    "Without CLI access on your tier, use the browser: --backend browser."
 )
 
 EXIT_MEANINGS = {
@@ -93,6 +94,9 @@ RETRY_DELAYS_SEC = (5, 20)
 
 
 class ShipdCliError(RuntimeError):
+    # What the person should do next, when the error says it (shown as an option).
+    hint = ""
+
     def __init__(self, args: list[str], exit_code: int, output: str) -> None:
         meaning = EXIT_MEANINGS.get(exit_code, "unexpected error")
         super().__init__(
@@ -572,6 +576,9 @@ def format_mix(mix: Mapping[str, int]) -> str:
 
 
 class ShipdCli:
+    backend = "cli"
+    install_hint = INSTALL_HINT
+
     def __init__(
         self,
         *,
@@ -597,6 +604,19 @@ class ShipdCli:
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
+
+    def where(self, challenge_id: str, what: str = "checks") -> str:
+        """The command that shows ``what`` for a challenge."""
+        return {
+            "checks": f"shipd checks view {challenge_id}",
+            "image": f"shipd image status {challenge_id}",
+            "runs": f"shipd runs list {challenge_id}",
+            "problem": f"shipd problems view {challenge_id}",
+            "content": f"shipd problems pull {challenge_id} --json",
+        }.get(what, f"shipd checks view {challenge_id}")
+
+    def close(self) -> None:
+        """Nothing to release (the browser backend closes its Chromium here)."""
 
     def _run(
         self,

@@ -220,7 +220,7 @@ class StaticGateTests(GateFixture):
 
     def test_run_static_gates_reports_every_gate(self) -> None:
         names = [r.name for r in run_static_gates(self.c)]
-        self.assertEqual(names, ["task.json", "description", "Dockerfile", "patches", "repo"])
+        self.assertEqual(names, ["task.json", "description", "Dockerfile", "patches", "reviewer checks", "repo"])
 
 
 def junit(path: Path, cases: dict[str, str]) -> None:

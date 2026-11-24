@@ -68,13 +68,16 @@ Usage:
 Mode:
   --mode reviewer      Review queue automation (default for any other flag)
   --mode contributor [command] [options]
-                       Build Olympus submissions and drive them through Shipd
-                       with the Shipd CLI. Everything after it goes to the
-                       contributor CLI (try: --mode contributor --help).
-                       With no command it sets up the LLM if needed, asks how
-                       many submissions to make, then builds, drives and
-                       submits them unattended (auto mode). A bare ./run.sh on a terminal asks which
-                       mode to use.
+                       Build Olympus submissions and drive them through Shipd:
+                       the challenge page in a headless browser (default) or
+                       the Shipd CLI, asked once on the first run and saved as
+                       SHIPD_BACKEND in .env (--backend browser|cli overrides).
+                       Everything after it goes to the contributor CLI (try:
+                       --mode contributor --help). With no command it sets up
+                       the LLM if needed, asks how many submissions to make,
+                       then builds, drives and submits them unattended (auto
+                       mode). A bare ./run.sh on a terminal asks which mode to
+                       use.
 
 Setup & diagnostics:
   --setup              Create venv, install deps, install Playwright Chromium
@@ -1666,6 +1669,38 @@ choose_mode() {
     esac
 }
 
+# First contributor run on a terminal: ask whether to drive Shipd through the
+# challenge page in a headless browser (default) or the Shipd CLI, and save the
+# answer as SHIPD_BACKEND in .env. A --backend argument answers it for this run.
+setup_shipd_backend_on_first_run() {
+    [[ -t 0 ]] || return 0
+    [[ -z "${SHIPD_BACKEND:-}" ]] || return 0
+    local arg
+    for arg in ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"}; do
+        [[ "${arg}" == --backend* ]] && return 0
+    done
+    (
+        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.backend \
+            --env-file "${ENV_FILE}" --if-unset </dev/tty
+    ) || log "WARNING: could not save the Shipd backend choice; using the browser"
+    load_env_file "${ENV_FILE}"
+}
+
+# First run on a terminal: ask for the Shipd sign-in email and an app password
+# for that mailbox, so sign-in reads the emailed code itself and runs headless.
+# The email goes to .env, the password to the OS keychain (never .env). Asks
+# nothing once both are set; Enter skips (sign in by hand instead).
+setup_shipd_sign_in_on_first_run() {
+    [[ -t 0 ]] || return 0
+    [[ -n "${AUTH_EMAIL:-}" && -n "${AUTH_PASSWORD:-}" ]] && return 0
+    [[ "${SHIPD_SIGN_IN:-}" == "manual" ]] && return 0
+    (
+        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.backend \
+            --env-file "${ENV_FILE}" --sign-in-if-unset </dev/tty
+    ) || log "WARNING: Shipd sign-in setup did not finish; sign in by hand when asked"
+    load_env_file "${ENV_FILE}"
+}
+
 run_contributor() {
     resolve_python
     activate_venv
@@ -1674,6 +1709,11 @@ run_contributor() {
     ui_header "Shipd Agent — Contributor"
     # The content agents run on the review LLM: same first-run setup.
     setup_llm_on_first_run
+    setup_shipd_backend_on_first_run
+    # The browser signs in to Shipd; the Shipd CLI has its own `shipd login`.
+    if [[ "${SHIPD_BACKEND:-browser}" != "cli" ]] && [[ " ${CONTRIB_ARGS[*]-} " != *" --backend cli "* ]]; then
+        setup_shipd_sign_in_on_first_run
+    fi
     local rc=0
     # bash 3.2 (macOS) treats an empty "${arr[@]}" as unbound under set -u.
     local -a cmd=("${PYTHON}" -m contribute.cli ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"})
@@ -1755,6 +1795,7 @@ main() {
     log "Log file: ${LOG_FILE}"
 
     setup_llm_on_first_run
+    setup_shipd_sign_in_on_first_run
 
     if [[ "${FRESH}" -eq 0 ]] && [[ "${ONCE}" -eq 0 ]]; then
         apply_watch_resume || true

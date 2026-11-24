@@ -196,7 +196,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(launches[0], {"Orion": 1})
         self.assertEqual(launches[-1], {"Vega": 1})
         # 0.5 prechecks + 4 scope + 0.5 image + 30 quality + 104 rollouts + 30 Trial QA
-        self.assertEqual(self.c.tokens_spent(), 169)
+        self.assertEqual(self.c.tokens_spent(), 170.5)
         self.assertEqual(load_contribution(self.c.id).stage, "submitted")
         self.assertEqual(self.asked, [])  # auto: nothing asked
 
@@ -206,7 +206,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(outcome.ok, outcome.message)
         launches = [call[1] for call in shipd.calls if call[0] == "runs_start"]
         self.assertEqual(launches, [{"Orion": 4, "Vega": 4}])
-        self.assertEqual(self.c.tokens_spent(), 169)
+        self.assertEqual(self.c.tokens_spent(), 170.5)
 
     def test_image_builds_alongside_prechecks(self) -> None:
         shipd = FakeShipd(run_script=GOOD_SCRIPT)
@@ -420,7 +420,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_edit_after_rollouts_is_not_pushed_in_auto(self) -> None:
         shipd = FakeShipd(run_script={"Orion": [False]})
-        self.make(shipd, budget=0.5 + 4 + 0.5 + 30 + 16).run()  # stops after the first Orion run
+        self.make(shipd, budget=0.5 + 4 + 0.5 + 31.5 + 16).run()  # stops after the first Orion run
         self.assertEqual(len(shipd.runs), 1)
         self.c.artifact("description.md").write_text("tweaked\n", encoding="utf-8")
         outcome = self.make(shipd).run()
@@ -475,7 +475,7 @@ class PipelineTests(unittest.TestCase):
         for i in range(4):
             shipd.runs.append({"id": f"old{i}", "codename": "Orion", "status": "completed",
                                "verdict": "fail", "stale": True})
-        self.make(shipd, budget=0.5 + 4 + 0.5 + 30 + 16).run()
+        self.make(shipd, budget=0.5 + 4 + 0.5 + 31.5 + 16).run()
         launches = [c[1] for c in shipd.calls if c[0] == "runs_start"]
         self.assertEqual(launches, [{"Orion": 1}])  # starts over: stale runs ignored
 
@@ -866,7 +866,7 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(outcome.ok)
         self.assertIn("rebuild check", outcome.message)
         self.assertNotIn("runs_start", shipd.names())
-        self.assertEqual(self.c.tokens_spent(), 35)  # checks only
+        self.assertEqual(self.c.tokens_spent(), 36.5)  # checks only
 
     def test_shipds_rollout_verdicts_win_over_the_local_run_list(self) -> None:
         class OddVerdicts(FakeShipd):
@@ -907,15 +907,15 @@ class PipelineTests(unittest.TestCase):
             shipd.image = "none"
             return CreateResult(True, "revised")
 
-        shared = SharedBudget(169)
-        gate = SpendGate(self.c, auto=True, budget=169, confirm=lambda q: True, log=self.logs.append,
+        shared = SharedBudget(170.5)
+        gate = SpendGate(self.c, auto=True, budget=170.5, confirm=lambda q: True, log=self.logs.append,
                          shared=shared, flexible=True)
         outcome = Pipeline(self.c, shipd, gate, auto_submit=True, gates=lambda c: [], reviser=revise,
                            confirm=lambda q: True, log=self.logs.append).run()
         self.assertTrue(outcome.ok, outcome.message)
-        self.assertEqual(gate.budget, 169 + 35)  # prechecks, Scope Gate, image, quality once more
-        self.assertEqual(shared.total, 169 + 35)
-        self.assertEqual(self.c.tokens_spent(), 169 + 35)
+        self.assertEqual(gate.budget, 170.5 + 36.5)  # prechecks, Scope Gate, image, quality once more
+        self.assertEqual(shared.total, 170.5 + 36.5)
+        self.assertEqual(self.c.tokens_spent(), 170.5 + 36.5)
 
     def test_a_budget_the_user_named_is_never_raised(self) -> None:
         self.c.pushed_hash = "h"

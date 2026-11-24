@@ -34,12 +34,18 @@ def _env_int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
-# Tool-step budgets per agent (each step re-sends the conversation, so these
-# bound LLM spend and time). Sized for a TypeScript/Python submission built in
-# about 30 minutes. Override with the CONTRIB_*_MAX_STEPS env vars.
+# Model calls per agent. By default there is no count cap: an agent stopped
+# mid-change (a 5/5 solution at 45 calls, fix rounds at 30) left work that
+# the next round had to finish, which cost more than the calls it saved. Each
+# phase's time budget still ends it. CONTRIB_<PHASE>_MAX_STEPS caps one phase;
+# CONTRIB_CAP_MODEL_CALLS=1 brings back these per-phase caps.
+CAPPED_STEP_BUDGETS = {"ideation": 15, "environment": 15, "solution": 45, "tests": 30, "fix": 30}
+UNCAPPED_STEPS = 10_000
+
+
 def step_budget(phase: str) -> int:
-    defaults = {"ideation": 15, "environment": 15, "solution": 45, "tests": 30, "fix": 30}
-    return _env_int(f"CONTRIB_{phase.upper()}_MAX_STEPS", defaults[phase])
+    capped = os.getenv("CONTRIB_CAP_MODEL_CALLS", "").strip().lower() in {"1", "true", "yes"}
+    return _env_int(f"CONTRIB_{phase.upper()}_MAX_STEPS", CAPPED_STEP_BUDGETS[phase] if capped else UNCAPPED_STEPS)
 
 
 def contributor_config(base: ReviewConfig | None = None) -> ReviewConfig:
@@ -77,13 +83,15 @@ class LLM:
         budget = StepBudget(max_steps, deadline=deadline)
         agent = create_contribution_harness(make_chat_model(self.config, "explore"), tools, system, budget=budget)
         messages: list[BaseMessage] = []
-        limit = f", ≤{format_duration(max_seconds)}" if max_seconds is not None else ""
-        self.log(f"[{label}] agent started (≤{max_steps} model calls{limit})")
+        limits = [] if max_steps >= UNCAPPED_STEPS else [f"≤{max_steps} model calls"]
+        if max_seconds is not None:
+            limits.append(f"≤{format_duration(max_seconds)}")
+        self.log(f"[{label}] agent started" + (f" ({', '.join(limits)})" if limits else ""))
         try:
             for chunk in agent.stream(
                 {"messages": [HumanMessage(content=user)]},
                 config={
-                    "recursion_limit": max(50, 8 * max_steps),
+                    "recursion_limit": max(50, 8 * min(max_steps, 1_000)),
                     "callbacks": [budget.callback()],
                 },
                 stream_mode="values",
@@ -382,6 +390,9 @@ GitHub issue. Rules from the contributor guide:
   return the behaviours the prompt does state. The tests will cover only those.
 - Hard cap 1,000 words including the title; aim for 250–600.
 - Never mention Shipd, Olympus, challenge, quest, tests or hidden tests.
+- What reviewers flag in prose: plain ASCII only (no em/en dashes, curly quotes,
+  arrows or ellipsis characters); no paragraph of 120 words or more; no
+  hard-wrapped lines (one line per paragraph); no runs of blank lines.
 """
 
 SOLUTION_SYSTEM = """\
@@ -434,6 +445,11 @@ test.sh at the repo root (write it with write_repo):
 - exports NO_COLOR=1 and FORCE_COLOR=0 and passes the runner's no-colour flag
   (mocha --no-colors, pytest --color=no): ANSI escape codes in failure messages
   make the JUnit XML invalid.
+- What reviewers flag in tests: name new test files the predictable way
+  (test_*.py, *_test.py, *_test.go, *.test.ts/js/tsx/jsx, *Test.java); nothing
+  but tests and test.sh in the test patch (no source or fixtures under src/ that
+  are not test files); no package installs in test.sh; no `2>/dev/null` or
+  `--tb=no/line` hiding failures; assert behaviour, not a long literal snapshot.
 You may only write test files and test.sh; the solution files are off limits.
 - Iterate with the narrowest command that answers your question: a type check
   (`npx tsc --noEmit -p <project>`, `python -m compileall -q <pkg>`) for
@@ -494,6 +510,23 @@ Report blocking issues for:
 - a solution that misses a requirement, contains unrelated changes, AI filler, or
   test-fitted hardcoding; a test.sh that hides failures or uses fail-fast flags;
 - anything mentioning Shipd, Olympus, challenge or quest.
+
+Then read it the way the Shipd reviewer does (shipd-rubric.md), who scores
+Problem, Tests and Solution 0-3 and returns anything below 2:
+- Problem: concise natural prose, no AI slop or rigid sections, not prescriptive,
+  one focused behavioural ask, self-contained and objectively verifiable, fits the
+  repo's design, restates no behaviour the repo already makes discoverable.
+- Tests: base runs the area's existing tests (exclusions justified), new runs only
+  the added tests; deterministic; behaviour through public interfaces; covers each
+  stated requirement and its obvious edge cases; no weak tests that already pass at
+  base; clear arrange/act/assert; shared helpers instead of copy-paste.
+- Solution: meets every requirement from the prompt alone (not reverse-engineered
+  from the tests); follows repo patterns and idioms; no unrelated edits, dead or
+  debug code, filler comments, swallowed errors, hardcoded test-fit values,
+  unneeded public API changes or leaks/races.
+- Dockerfile/test.sh: minimal, no unnecessary packages, no AI-style comments.
+Anything that would score a band 1 or 0 (must be fixed before approval) is
+blocking; band-2 polish goes in with blocking=false.
 Non-blocking notes may be included with blocking=false. Be concrete: each issue's
 fix must say exactly what to change. Fill requirement_coverage for every
 requirement in the prompt.

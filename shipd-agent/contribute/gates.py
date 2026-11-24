@@ -23,14 +23,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from review.docker_tests import docker_cli_available, docker_env, parse_dockerfile_workdir
-from review.prompt_checks import count_words, extract_requirements
+from review.harness_checks import evaluate_test_harness
+from review.prompt_checks import count_words, extract_requirements, style_findings
 from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS, MAX_PROMPT_WORDS
 from review.schemas import Finding
 from contribute.scout import ALLOWED_LANGUAGES
 from contribute.state import Contribution, raise_if_stopped
 
+# The page's prechecks accept FROM only as the first instruction, only with
+# the :latest tag, and an optional stage name (2026-11-22, from its bundle).
 BASE_IMAGE_RE = re.compile(
-    r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp)(:\S+)?\s*$",
+    r"^\s*FROM\s+public\.ecr\.aws/d3j8x8q7/olympus-base-(python|typescript|go|rust|jvm|cpp):latest"
+    r"(\s+AS\s+\w+)?\s*$",
     re.I | re.M,
 )
 # The olympus-base-* images are published for amd64 only, which is also what
@@ -60,6 +64,37 @@ def _gate_parallel() -> int:
 
 # Shared by all contributions in this process, including agent commands and builds.
 DOCKER_WORK_SLOTS = threading.BoundedSemaphore(_gate_parallel())
+# Below this much Docker VM memory two test containers at once get OOM-killed
+# (exit 137): a 3.8 GB VM could not hold two TypeScript suites side by side.
+SERIAL_GATE_BELOW_GB = 6.0
+_docker_memory: list[float | None] = []
+
+
+def docker_memory_gb() -> float | None:
+    """The Docker VM's memory (cached; None when Docker does not say)."""
+    if not _docker_memory:
+        try:
+            out = subprocess.run(
+                ["docker", "info", "--format", "{{.MemTotal}}"],
+                capture_output=True, text=True, timeout=15, env=docker_env(),
+            ).stdout.strip()
+            _docker_memory.append(int(out) / 2**30 if out.isdigit() else None)
+        except (OSError, subprocess.SubprocessError):
+            _docker_memory.append(None)
+    return _docker_memory[0]
+
+
+def gate_parallel() -> int:
+    """Containers the Docker gate runs at once: SHIPD_GATE_PARALLEL, else one
+    on a small Docker VM, else two."""
+    if os.environ.get("SHIPD_GATE_PARALLEL", "").strip():
+        return _gate_parallel()
+    memory = docker_memory_gb()
+    return 1 if memory is not None and memory < SERIAL_GATE_BELOW_GB else _gate_parallel()
+
+
+def memory_killed(code: int | None) -> bool:
+    return code == 137
 
 
 def docker_seconds(deadline: float | None, limit: int) -> int:
@@ -253,6 +288,76 @@ def description_gate(c: Contribution) -> GateResult:
         gate.add("MAJOR", "URL left in the task prompt", "prechecks reject leftover URLs")
     if QUEST_WORD_RE.search(text) or QUEST_WORD_RE.search(title):
         gate.add("BLOCKER", "Quest leak in the task prompt", "mentions Shipd/Olympus")
+    # What the review agent flags in a prompt beyond the checks above.
+    for finding in style_findings(text, source="description.md"):
+        if not any(skip in finding.finding for skip in _REVIEWER_STYLE_COVERED):
+            gate.add(finding.severity, f"Reviewers flag this: {finding.finding}", finding.evidence,
+                     finding.suggested_fix)
+    return gate
+
+
+# Typography reviewers flag as generated prose, mapped to plain ASCII.
+_ASCII_PUNCTUATION = {
+    "\u2014": ", ", "\u2013": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+    "\u2026": "...", "\u2192": "->", "\u2190": "<-", "\u00a0": " ", "\u2022": "-", "\u00d7": "x",
+    "\u2265": ">=", "\u2264": "<=", "\u2260": "!=",
+}
+
+
+def tidy_prose(text: str) -> str:
+    """Fix what the review agent flags in a prompt that needs no rewording:
+    dashes and curly quotes, hard-wrapped lines, runs of blank lines. Code
+    spans and fenced blocks are left alone, so nothing a test pins changes."""
+    out: list[str] = []
+    in_fence = False
+    for block in re.split(r"(\n\s*\n)", text.replace("\r\n", "\n")):
+        if not block.strip():
+            out.append("\n\n")
+            continue
+        if block.lstrip().startswith(("```", "~~~")) or in_fence:
+            in_fence = block.count("```") % 2 == 1 if not in_fence else block.count("```") % 2 == 0
+            out.append(block)
+            continue
+        pieces = re.split(r"(`[^`\n]*`)", block)
+        for i in range(0, len(pieces), 2):
+            # A dash between words is a clause break; between digits, a range.
+            pieces[i] = re.sub(r"(?<=\d)[\u2013\u2014](?=\d)", "-", pieces[i])
+            pieces[i] = re.sub(r"[ \t]*(?:[\u2013\u2014]|(?<=\s)--(?=\s))[ \t]*", ", ", pieces[i])
+            for char, plain in _ASCII_PUNCTUATION.items():
+                pieces[i] = pieces[i].replace(char, plain)
+        joined = "".join(pieces)
+        lines = joined.split("\n")
+        # One paragraph per line, unless the lines are a list (left as written).
+        if len(lines) > 1 and not any(re.match(r"\s*(?:[-*+]|\d+[.)])\s", line) for line in lines):
+            joined = " ".join(line.strip() for line in lines)
+        out.append(joined)
+    return re.sub(r"\n{3,}", "\n\n", "".join(out))
+
+
+# Review-agent checks (review/prompt_checks.py, review/harness_checks.py) that
+# the gates above already make in Olympus terms. The reviewer's Dockerfile
+# rules are not applied at all: they ask for pinned ubuntu/python bases and a
+# model user, which contradicts Olympus's required olympus-base-*:latest.
+_REVIEWER_STYLE_COVERED = ("contains a URL", "bulleted requirement list", "uses headings", "code snippet")
+_REVIEWER_HARNESS_COVERED = ("has no base mode", "has no new mode", "is not executable", "fail-fast flag")
+
+
+def reviewer_gate(c: Contribution) -> GateResult:
+    """The review agent's test-harness checks on test.patch and test.sh: what a
+    reviewer would send back that Shipd's own checks let through."""
+    gate = GateResult("reviewer checks")
+    test_patch = _read(c.artifact("test.patch"))
+    solution_patch = _read(c.artifact("solution.patch"))
+    test_sh = TEST_SH_DIFF.search(test_patch)
+    findings = evaluate_test_harness(
+        added_lines(test_sh[0]) if test_sh else "",
+        executable=bool(test_sh) and not NON_EXECUTABLE_MODE.search(test_sh[0]),
+        test_patch=test_patch,
+        solution_patch=solution_patch,
+    )
+    for finding in findings:
+        if not any(skip in finding.finding for skip in _REVIEWER_HARNESS_COVERED):
+            gate.add(finding.severity, finding.finding, finding.evidence, finding.suggested_fix)
     return gate
 
 
@@ -263,10 +368,11 @@ def dockerfile_gate(c: Contribution, *, text: str | None = None) -> GateResult:
     instructions = [
         line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")
     ]
-    if not BASE_IMAGE_RE.search(text):
+    if not instructions or not BASE_IMAGE_RE.fullmatch(instructions[0]):
         gate.add("BLOCKER", "Not built FROM an Olympus base image",
                  instructions[0] if instructions else "empty Dockerfile",
-                 "FROM public.ecr.aws/d3j8x8q7/olympus-base-<language>:latest")
+                 "Start with FROM public.ecr.aws/d3j8x8q7/olympus-base-<language>:latest (the :latest tag, "
+                 "as the first instruction: the prechecks reject anything else).")
     if parse_dockerfile_workdir(text, default="") != "/app":
         gate.add("BLOCKER", "WORKDIR must be /app", f"WORKDIR {parse_dockerfile_workdir(text, default='(none)')}")
     if not instructions or not re.fullmatch(r'CMD\s*\[\s*"/bin/bash"\s*\]', instructions[-1]):
@@ -384,7 +490,7 @@ def repo_gate(c: Contribution) -> GateResult:
     return gate
 
 
-STATIC_GATES = (task_gate, description_gate, dockerfile_gate, patches_gate, repo_gate)
+STATIC_GATES = (task_gate, description_gate, dockerfile_gate, patches_gate, reviewer_gate, repo_gate)
 
 
 def run_static_gates(c: Contribution) -> list[GateResult]:
@@ -769,7 +875,6 @@ def mechanical_gate(
                 code, out = future.result()
                 out = strip_ansi(out)
                 label = f"{mode} {'with' if with_solution else 'without'} solution"
-                gate.infrastructure_error |= docker_infrastructure_error(code, out)
                 gate.log += f"\n--- {label} #{attempt + 1}: exit {code}\n{out[-3000:]}"
                 if log is not None:
                     log(f"Docker {label}, run {attempt + 1}/{max(1, repeats)} finished (exit {code}).")
@@ -777,15 +882,45 @@ def mechanical_gate(
                 finished[job] = (code, outcomes, out)
             return finished
 
+        workers = parallel or gate_parallel()
+
+        def settle(pool, jobs):
+            """Run ``jobs``; a container killed for memory (137) while others
+            ran beside it runs again alone before anything is judged. Killed
+            again, its tests need less memory: that is for the content to fix,
+            and resuming would only repeat it."""
+            finished = collect(pool, jobs)
+            killed = [job for job, (code, _, _) in finished.items() if memory_killed(code)]
+            if killed and workers > 1:
+                if log is not None:
+                    log(f"{len(killed)} test container(s) ran out of memory side by side; running them one at a time…")
+                with ThreadPoolExecutor(max_workers=1) as solo:
+                    finished.update(collect(solo, killed))
+            for code, _, out in finished.values():
+                gate.infrastructure_error |= not memory_killed(code) and docker_infrastructure_error(code, out)
+            return finished
+
+        def memory_finding(label: str, out: str) -> None:
+            memory = docker_memory_gb()
+            fix = (
+                "Limit the test runner's workers (e.g. --maxWorkers=2, -n 2, --test-concurrency=2) and run only "
+                "the suites base and new need, so the tests fit in a small container."
+            )
+            if memory:
+                fix = f"Docker has {memory:.1f} GB here. {fix}"
+            gate.add("BLOCKER", f"test.sh {label} was killed for memory (exit 137) running alone", out[-1200:], fix)
+
         if log is not None:
             log("Running the four base/new checks in fresh Docker containers…")
-        with ThreadPoolExecutor(max_workers=parallel or _gate_parallel()) as pool:
-            first = collect(pool, [(mode, sol, 0) for mode, sol, _, _ in expectations])
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            first = settle(pool, [(mode, sol, 0) for mode, sol, _, _ in expectations])
             for mode, sol, should_pass, rule in expectations:
                 code, outcomes, out = first[(mode, sol, 0)]
                 label = f"{mode} {'with' if sol else 'without'} solution"
                 xml = str(xml_path(mode, sol, 0))
-                if code in {124, 125, 126, 127, 137, 143}:
+                if memory_killed(code):
+                    memory_finding(label, out)
+                elif code in {124, 125, 126, 127, 143}:
                     gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
                 elif (code == 0) != should_pass:
                     gate.add("BLOCKER", f"test.sh {label} exited {code}", out[-1500:], rule + ".")
@@ -810,12 +945,14 @@ def mechanical_gate(
                     break
                 if log is not None:
                     log(f"Running Docker flake check {attempt + 1}/{repeats}…")
-                reruns = collect(pool, [(mode, sol, attempt) for mode, sol, _, _ in expectations])
+                reruns = settle(pool, [(mode, sol, attempt) for mode, sol, _, _ in expectations])
                 for mode, sol, _, _ in expectations:
                     code, outcomes, out = reruns[(mode, sol, attempt)]
                     first_code, expected, _ = first[(mode, sol, 0)]
                     label = f"{mode} {'with' if sol else 'without'} solution"
-                    if code in {124, 125, 126, 127, 137, 143}:
+                    if memory_killed(code):
+                        memory_finding(label, out)
+                    elif code in {124, 125, 126, 127, 143}:
                         gate.add("BLOCKER", f"test.sh {label} did not complete (exit {code})", out[-1500:])
                     elif (code, outcomes) != (first_code, expected):
                         flipped = sorted(

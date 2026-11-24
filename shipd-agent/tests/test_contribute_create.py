@@ -806,6 +806,48 @@ class CreatorTests(Fixture):
         self.assertEqual(self.ws.changed_files(), [])
         self.assertTrue(any("going back to the content that passed" in line for line in logs))
 
+    def test_a_prompt_only_round_reuses_the_passing_docker_run(self) -> None:
+        from contribute.gates import GateResult
+
+        PROMPT = Critique(
+            requirement_coverage=["count distinct → TestDistinct"],
+            issues=[Issue(area="prompt", problem="ask is vague", fix="state the ask", blocking=True)],
+            summary="vague",
+        )
+        calls: list[int] = []
+
+        def gates(c, **kwargs):
+            calls.append(1)
+            return [GateResult("tests in Docker")]
+
+        llm = FakeLLM(self.ws, [PROMPT, PASS])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.run_static_gates", return_value=[]), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
+                             gates=gates, log=lambda m: None).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertNotIn("fix", llm.labels)  # only the prompt changed
+        self.assertEqual(len(calls), 1)  # round 2 reused round 1's Docker run
+
+    def test_changed_code_reruns_the_docker_gate(self) -> None:
+        from contribute.gates import GateResult
+
+        calls: list[int] = []
+
+        def gates(c, **kwargs):
+            calls.append(1)
+            return [GateResult("tests in Docker")]
+
+        llm = FakeLLM(self.ws, [FAIL, PASS])
+        with patch("contribute.create.github_search", return_value=""), \
+                patch("contribute.create.fetch_opportunities", return_value=[]):
+            result = Creator(self.c, llm=llm, workspace=self.ws, pick=lambda ideas: 0,
+                             gates=gates, log=lambda m: None).run()
+        self.assertTrue(result.ok, result.message)
+        self.assertIn("fix", llm.labels)
+        self.assertEqual(len(calls), 2)
+
     def test_the_next_fix_starts_from_the_passing_content_and_is_told_why(self) -> None:
         gate_runs = iter([[], [self.failing_gate()], []])
         llm = FakeLLM(self.ws, [FAIL, FAIL, PASS])
@@ -958,10 +1000,14 @@ class CreatorTests(Fixture):
         self.assertNotIn("ideas", notes)
         self.assertNotIn("rejected_ideas", notes)
 
-    def test_fix_agents_get_thirty_model_calls(self) -> None:
-        from contribute.agents import step_budget
+    def test_agents_have_no_model_call_cap_unless_asked(self) -> None:
+        from contribute.agents import UNCAPPED_STEPS, step_budget
 
-        self.assertEqual(step_budget("fix"), 30)
+        with patch.dict(os.environ, {"CONTRIB_CAP_MODEL_CALLS": "", "CONTRIB_FIX_MAX_STEPS": ""}):
+            self.assertEqual(step_budget("fix"), UNCAPPED_STEPS)  # the time budget ends it
+        with patch.dict(os.environ, {"CONTRIB_CAP_MODEL_CALLS": "1"}):
+            self.assertEqual(step_budget("fix"), 30)
+            self.assertEqual(step_budget("solution"), 45)
         with patch.dict(os.environ, {"CONTRIB_FIX_MAX_STEPS": "12"}):
             self.assertEqual(step_budget("fix"), 12)
 
