@@ -23,7 +23,7 @@ def fake_gh(repo_info: dict, commit_date: str = "2026-11-01T00:00:00Z"):
 
     def gh_json(args: list[str]):
         calls.append(args)
-        if "/commits" in args[0]:
+        if any("/commits" in arg for arg in args):
             return [{"commit": {"committer": {"date": commit_date}}}] if commit_date else []
         return repo_info
 

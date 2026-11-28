@@ -40,12 +40,15 @@ PERMISSIVE_LICENSES: frozenset[str] = frozenset(
 DEFAULT_MAX_COMMIT_AGE_DAYS = 365
 
 # The Olympus guide allows TypeScript, JavaScript, Python, Go, Rust, C++ and
-# Java, as GitHub names the repo's primary language. We only submit TypeScript
-# and Python: their images build and their tests start in seconds under amd64
-# emulation, where a Rust/C++/Java workspace took hours per contribution.
+# Java, as GitHub names the repo's primary language.
 ALLOWED_LANGUAGES: dict[str, str] = {
     "TypeScript": "typescript",
+    "JavaScript": "typescript",
     "Python": "python",
+    "Go": "go",
+    "Rust": "rust",
+    "Java": "jvm",
+    "C++": "cpp",
 }
 
 _GITHUB_URL_RE = re.compile(
@@ -63,7 +66,12 @@ def normalize_repo(spec: str) -> str:
     match = _GITHUB_URL_RE.match(raw) or _SLUG_RE.match(raw.removesuffix(".git"))
     if not match:
         raise ValueError(f"Not a GitHub repo (expected owner/name or URL): {spec!r}")
-    return f"{match.group(1)}/{match.group(2)}".lower()
+    owner, name = match.groups()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]{1,100}", name
+    ) or name in {".", ".."}:
+        raise ValueError("Invalid GitHub owner or repository name.")
+    return f"{owner}/{name}".lower()
 
 
 def load_blocklist(path: Path = BLOCKLIST_PATH) -> frozenset[str]:
@@ -114,6 +122,7 @@ class RepoEligibility:
     default_branch: str | None = None
     last_commit_at: str | None = None
     clone_url: str | None = None
+    base_commit: str | None = None
 
     def format(self) -> str:
         verdict = "ELIGIBLE" if self.eligible else "NOT ELIGIBLE"
@@ -170,9 +179,11 @@ def check_repo_eligibility(
         )
 
     commits = gh_json(
-        [f"repos/{slug}/commits?per_page=1&sha={result.default_branch or 'HEAD'}"]
+        ["--method", "GET", f"repos/{slug}/commits", "-f", "per_page=1", "-f",
+         f"sha={result.default_branch or 'HEAD'}"]
     )
     if commits:
+        result.base_commit = commits[0].get("sha")
         stamp = commits[0]["commit"]["committer"]["date"]
         result.last_commit_at = stamp
         committed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
@@ -192,8 +203,22 @@ def check_repo_eligibility(
             + "."
         )
     result.notes.append(
-        "Also check by hand: no open, merged or closed PR implements the idea, and "
+        "Check upstream PRs, issues and Discussions. Confirm no open, merged or closed PR implements the idea, and "
         "maintainers have not declined it in issues or Discussions."
     )
     result.eligible = not result.problems
     return result
+
+
+def search_overlap(repo: str, terms: str) -> list[dict]:
+    """Find upstream issues and PRs using GitHub's public search."""
+    slug = normalize_repo(repo)
+    query = " ".join(terms.split())
+    if not query or len(query) > 300:
+        raise ValueError("Use one to 300 characters of upstream search terms.")
+    result = subprocess.run(
+        ["gh", "search", "issues", "--include-prs", "--repo", slug, "--limit", "20",
+         "--json", "title,state,url,number", "--", query],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    return json.loads(result.stdout)

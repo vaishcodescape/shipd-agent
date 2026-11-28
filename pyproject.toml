@@ -34,7 +34,12 @@ dependencies = [
     "keyring>=25.0",
     "langchain-core>=1.7.6,<2",
     "pydantic>=2.0.0",
+    "mcp>=1.26,<2",
+    "anyio>=4.5,<5",
 ]
+
+[project.scripts]
+shipd-contributor-mcp = "contribute.server:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
@@ -56,6 +61,7 @@ exclude = ["tests", "tests.*"]
 
 [tool.setuptools.package-data]
 review = ["*.md"]
+contribute = ["olympus_blocked_repos.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["shipd-agent/tests"]

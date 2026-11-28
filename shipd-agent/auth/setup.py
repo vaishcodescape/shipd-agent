@@ -1,8 +1,4 @@
-# Which way contributor mode drives Shipd: the challenge page in a headless
-# browser (default; every tier) or the official Shipd CLI (higher tiers).
-#
-# Chosen once in the contributor setup (`./run.sh --mode contributor` asks on
-# its first run and saves SHIPD_BACKEND to .env); --backend overrides it.
+"""Interactive configuration for reviewer sign-in."""
 
 from __future__ import annotations
 
@@ -15,46 +11,6 @@ from pathlib import Path
 
 from auth import DEFAULT_IMAP_HOST, DEFAULT_IMAP_PORT, IMAP_PASSWORD_KEY, REPO_ROOT, stored_imap_password
 
-BACKENDS = ("browser", "cli")
-DEFAULT_BACKEND = "browser"
-ENV_KEY = "SHIPD_BACKEND"
-
-QUESTION = """\
-How should the contributor agent work on Shipd?
-  1) Browser   — fills the challenge page in a headless Chromium (every tier)
-  2) Shipd CLI — the official `shipd` CLI (needs a tier with CLI access)
-Choose 1 or 2 [1]: """
-
-
-def normalize_backend(raw: str | None) -> str | None:
-    value = (raw or "").strip().lower()
-    if value in {"1", "browser", "web", "page", "playwright"}:
-        return "browser"
-    if value in {"2", "cli", "shipd", "shipd-cli"}:
-        return "cli"
-    return None
-
-
-def configured_backend() -> str | None:
-    return normalize_backend(os.getenv(ENV_KEY))
-
-
-def chosen_backend(override: str | None = None) -> str:
-    return normalize_backend(override) or configured_backend() or DEFAULT_BACKEND
-
-
-def make_shipd(quest: str, backend: str | None = None, *, headed: bool = False, log=None, on_github_needed=None):
-    """The Shipd driver for ``backend`` (default: the configured one)."""
-    if chosen_backend(backend) == "cli":
-        from contribute.shipd_cli import ShipdCli
-
-        return ShipdCli(quest=quest)
-    from contribute.shipd_browser import ShipdBrowser
-
-    return ShipdBrowser(quest=quest, headless=False if headed else None, log=log,
-                        on_github_needed=on_github_needed)
-
-
 def save_env(env_file: Path, key: str, value: str) -> None:
     from dotenv import set_key
 
@@ -64,15 +20,9 @@ def save_env(env_file: Path, key: str, value: str) -> None:
     os.environ[key] = value
 
 
-def save_backend(env_file: Path, backend: str) -> None:
-    save_env(env_file, ENV_KEY, backend)
-
-
-# --- Shipd sign-in (browser backend and reviewer mode) --------------------------
-
 SIGN_IN_INTRO = """Shipd signs you in with a code it emails you. With an app password for that
 mailbox (IMAP), the agent reads the code itself and signs in headlessly; without
-one you type the code in a browser window once (./run.sh --mode contributor login)."""
+one you type the code in a headed reviewer session."""
 
 
 # Set to "manual" when the person skips the question: asked once, not every run.
@@ -98,8 +48,8 @@ def sign_in_skipped(env_file: Path) -> bool:
 
 def _skip_sign_in(env_file: Path, message: str) -> None:
     save_env(env_file, SIGN_IN_CHOICE_KEY, "manual")
-    print(f"{message} Sign in once later: ./run.sh --mode contributor login "
-          f"(remove {SIGN_IN_CHOICE_KEY} from .env to be asked again).")
+    print(f"{message} Sign in in a headed reviewer session. "
+          f"Remove {SIGN_IN_CHOICE_KEY} from .env to be asked again.")
 
 
 def imap_login_error(email: str, password: str, host: str, port: int = DEFAULT_IMAP_PORT) -> str:
@@ -118,7 +68,7 @@ def ask_sign_in(env_file: Path, *, read=input, secret=getpass.getpass, check=ima
 
     The email (and a non-Gmail IMAP host) go to .env; the password goes to the
     OS keychain like the LLM key, never to .env. Returns True when anything was
-    saved. Enter skips: sign in by hand with `login` instead."""
+    saved. Enter skips so you can sign in by hand."""
     email, has_password = sign_in_settings(env_file)
     if (email and has_password) or sign_in_skipped(env_file):
         return False
@@ -166,44 +116,14 @@ def ask_sign_in(env_file: Path, *, read=input, secret=getpass.getpass, check=ima
     return True
 
 
-def ask_backend(env_file: Path, *, read=input) -> str:
-    """Ask once and save the answer; Enter keeps the browser."""
-    try:
-        answer = read(QUESTION)
-    except EOFError:
-        answer = ""
-    backend = normalize_backend(answer) or DEFAULT_BACKEND
-    save_backend(env_file, backend)
-    print(f"Saved {ENV_KEY}={backend} to {env_file}. Change it later with --backend or in .env.")
-    return backend
 
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Choose how contributor mode drives Shipd.")
-    parser.add_argument("--env-file", default=str(REPO_ROOT / ".env"))
-    parser.add_argument("--set", choices=BACKENDS, help="Save this choice without asking")
-    parser.add_argument("--if-unset", action="store_true", help="Ask only when SHIPD_BACKEND is not set")
-    parser.add_argument("--sign-in-if-unset", action="store_true",
-                        help="Ask for the Shipd sign-in email and mailbox app password when they are not set")
-    args = parser.parse_args(argv)
-    env_file = Path(args.env_file).expanduser()
-    if args.sign_in_if_unset:
-        if sys.stdin.isatty():
-            ask_sign_in(env_file)
-        return 0
-    if args.set:
-        save_backend(env_file, args.set)
-        return 0
-    if args.if_unset:
-        from dotenv import dotenv_values
-
-        if configured_backend() or normalize_backend((dotenv_values(env_file) if env_file.exists() else {}).get(ENV_KEY)):
-            return 0
-    if not sys.stdin.isatty():
-        return 0
-    ask_backend(env_file)
-    return 0
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Configure Shipd reviewer sign-in.")
+    parser.add_argument("--env-file", type=Path, default=REPO_ROOT / ".env")
+    args = parser.parse_args()
+    if sys.stdin.isatty():
+        ask_sign_in(args.env_file.expanduser())
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

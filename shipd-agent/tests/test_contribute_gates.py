@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,6 @@ from contribute.gates import (
     PatchedImageRunner,
     docker_build,
     dockerfile_digest,
-    image_tag,
     inspect_built_image,
     description_gate,
     dockerfile_gate,
@@ -32,7 +32,6 @@ from contribute.gates import (
     extract_test_sh,
 )
 from contribute.state import Contribution
-from contribute.workspace import Workspace
 
 SHA = "9e5cfe0171adff531d30a9df3e111686996f4a9f"
 
@@ -97,7 +96,8 @@ class GateFixture(unittest.TestCase):
                         "githubRepoUrl": "https://github.com/acme/db",
                         "githubCommitHash": SHA,
                         "testOutputMode": "junit_xml",
-                        "language": "Python",
+                        "language": "Go",
+                        "category": "Feature Request",
                     }
                 ),
                 "description.md": GOOD_DESCRIPTION,
@@ -211,9 +211,10 @@ class StaticGateTests(GateFixture):
         (repo / "a.txt").write_text("1\n")
         run("add", ".")
         run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base")
-        self.c.base_commit = subprocess.run(
+        commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
         ).stdout.strip()
+        self.c = replace(self.c, base_commit=commit)
         self.assertEqual(repo_gate(self.c).status, "PASS")
         (repo / "a.txt").write_text("2\n")
         self.assertIn("uncommitted", self.findings(repo_gate(self.c)))
@@ -244,9 +245,9 @@ class FakeRunner:
         return self.build_exit, "build log"
 
     def run(self, mode, *, with_solution, output):
-        # Runs are parallel, so the attempt comes from the output name (…-<n>.xml).
+        # Runs are parallel, so the attempt comes from the output directory (…-<n>).
         attempts = self.script[(mode, with_solution)]
-        attempt = int(output.stem.rsplit("-", 1)[1])
+        attempt = int(output.parent.name.rsplit("-", 1)[1])
         code, cases = attempts[min(attempt, len(attempts) - 1)]
         junit(output, cases)
         return code, f"{mode} output"
@@ -415,10 +416,6 @@ class FakeDocker:
 
 
 class ImageReuseTests(GateFixture):
-    def test_gate_shares_the_workspace_image(self) -> None:
-        self.assertEqual(PatchedImageRunner(self.c).tag, Workspace(self.c).dev_tag)
-        self.assertEqual(image_tag(self.c), Workspace(self.c).dev_tag)
-
     def test_build_is_labelled_amd64_and_serialized(self) -> None:
         docker = FakeDocker()
         PatchedImageRunner(self.c, run_cmd=docker).build()
@@ -451,12 +448,6 @@ class ImageReuseTests(GateFixture):
         self.assertIn("reused", out)
         self.assertEqual(docker.ran("docker", "build"), [])
 
-    def test_build_image_skips_a_build_it_already_has(self) -> None:
-        docker = FakeDocker(label=dockerfile_digest(self.c))
-        out = Workspace(self.c, run_cmd=docker).build_image()
-        self.assertTrue(out.startswith("docker build exit 0"))
-        self.assertEqual(docker.ran("docker", "build"), [])
-
     def test_build_uses_the_clean_commit_and_leaves_the_clone_alone(self) -> None:
         repo = self.c.repo_dir
         repo.mkdir(parents=True)
@@ -481,7 +472,7 @@ class ImageReuseTests(GateFixture):
                 seen["ignore"] = (context / ".dockerignore").read_text(encoding="utf-8")
             return 0, ""
 
-        docker_build(run_cmd, self.c, "contrib-dev-test", timeout=30)
+        docker_build(run_cmd, replace(self.c, base_commit=""), "contrib-dev-test", timeout=30)
         self.assertNotEqual(Path(seen["context"]).resolve(), repo.resolve())
         self.assertTrue(seen["kept"])
         self.assertFalse(seen["dirty"])
@@ -517,18 +508,6 @@ class ImageReuseTests(GateFixture):
         exists, label = inspect_built_image(run_cmd, "tag")
         self.assertTrue(exists)
         self.assertIsNone(label)
-
-    def test_ensure_image_reuses_same_dockerfile(self) -> None:
-        docker = FakeDocker(label=dockerfile_digest(self.c))
-        out = Workspace(self.c, run_cmd=docker).ensure_image()
-        self.assertTrue(out.startswith("docker build exit 0"))
-        self.assertEqual(docker.ran("docker", "build"), [])
-
-    def test_ensure_image_rebuilds_on_changed_or_missing_image(self) -> None:
-        for label in ("stale-digest", "", None):
-            docker = FakeDocker(label=label)
-            Workspace(self.c, run_cmd=docker).ensure_image()
-            self.assertEqual(len(docker.ran("docker", "build")), 1, label)
 
 
 class JunitTests(unittest.TestCase):
