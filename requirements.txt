@@ -10,3 +10,5 @@ langchain-google-genai>=4.4.3,<5
 keyring>=25.0
 langchain-core>=1.7.6,<2
 pydantic>=2.0.0
+mcp>=1.26,<2
+anyio>=4.5,<5

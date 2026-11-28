@@ -18,7 +18,3 @@ _TEST_CONFIG_DIR = tempfile.mkdtemp(prefix="shipd-test-config-")
 os.environ["SHIPD_CREDENTIAL_STORE"] = "file"
 os.environ["SHIPD_CONFIG_DIR"] = _TEST_CONFIG_DIR
 atexit.register(shutil.rmtree, _TEST_CONFIG_DIR, ignore_errors=True)
-
-# Existing contributor tests exercise the Shipd CLI backend; the browser
-# backend has its own tests and must never open shipd.ai from the suite.
-os.environ["SHIPD_BACKEND"] = "cli"

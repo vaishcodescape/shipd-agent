@@ -10,7 +10,6 @@ import json
 import math
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -28,7 +27,7 @@ from review.prompt_checks import count_words, extract_requirements, style_findin
 from review.rubric_defaults import MAX_PROMPT_REQUIREMENTS, MAX_PROMPT_WORDS
 from review.schemas import Finding
 from contribute.scout import ALLOWED_LANGUAGES
-from contribute.state import Contribution, raise_if_stopped
+from contribute.state import CATEGORIES, Contribution, read_file
 
 # The page's prechecks accept FROM only as the first instruction, only with
 # the :latest tag, and an optional stage name (2026-11-22, from its bundle).
@@ -217,14 +216,6 @@ def extract_test_sh(patch_text: str) -> str | None:
     return added_lines(match[0]) if match else None
 
 
-def make_test_sh_executable(patch_text: str) -> str:
-    """Repair the mode of an existing generated patch without changing its contents."""
-    return TEST_SH_DIFF.sub(
-        lambda match: re.sub(r"^new file mode 100644$", "new file mode 100755", match[0], count=1, flags=re.M),
-        patch_text, count=1,
-    )
-
-
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -242,9 +233,12 @@ def task_gate(c: Contribution) -> GateResult:
     except json.JSONDecodeError as exc:
         gate.add("BLOCKER", "task.json is not valid JSON", str(exc))
         return gate
-    if not str(task.get("title", "")).strip():
+    if not isinstance(task, dict):
+        gate.add("BLOCKER", "task.json must contain a JSON object", "task.json")
+        return gate
+    if not isinstance(task.get("title"), str) or not task["title"].strip():
         gate.add("MAJOR", "Title is empty", "task.json title", "Give the task a short, issue-style title.")
-    if task.get("githubRepoUrl", "").rstrip("/").lower() != f"https://github.com/{c.repo}":
+    if str(task.get("githubRepoUrl", "")).rstrip("/").lower() != f"https://github.com/{c.repo}":
         gate.add("BLOCKER", "Repo URL does not match the contribution", str(task.get("githubRepoUrl")))
     commit = str(task.get("githubCommitHash", ""))
     if not SHA_RE.match(commit) or (c.base_commit and commit != c.base_commit):
@@ -252,8 +246,10 @@ def task_gate(c: Contribution) -> GateResult:
     if task.get("testOutputMode") not in TEST_OUTPUT_MODES:
         gate.add("MAJOR", "testOutputMode must be junit_xml or exit_code", str(task.get("testOutputMode")))
     language = task.get("language")
-    if language and language not in ALLOWED_LANGUAGES:
+    if not isinstance(language, str) or language not in ALLOWED_LANGUAGES:
         gate.add("MAJOR", f"Language {language} is not allowed", "task.json language")
+    if task.get("category") not in CATEGORIES:
+        gate.add("MAJOR", "Category must match a Shipd editor label", str(task.get("category")))
     return gate
 
 
@@ -261,7 +257,8 @@ def description_gate(c: Contribution) -> GateResult:
     gate = GateResult("description")
     text = _read(c.artifact("description.md"))
     try:
-        title = str(json.loads(_read(c.artifact("task.json")) or "{}").get("title", ""))
+        task = json.loads(_read(c.artifact("task.json")) or "{}")
+        title = str(task.get("title", "")) if isinstance(task, dict) else ""
     except json.JSONDecodeError:
         title = ""
     words = count_words(text) + count_words(title)
@@ -296,48 +293,6 @@ def description_gate(c: Contribution) -> GateResult:
     return gate
 
 
-# Typography reviewers flag as generated prose, mapped to plain ASCII.
-_ASCII_PUNCTUATION = {
-    "\u2014": ", ", "\u2013": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
-    "\u2026": "...", "\u2192": "->", "\u2190": "<-", "\u00a0": " ", "\u2022": "-", "\u00d7": "x",
-    "\u2265": ">=", "\u2264": "<=", "\u2260": "!=",
-}
-
-
-def tidy_prose(text: str) -> str:
-    """Fix what the review agent flags in a prompt that needs no rewording:
-    dashes and curly quotes, hard-wrapped lines, runs of blank lines. Code
-    spans and fenced blocks are left alone, so nothing a test pins changes."""
-    out: list[str] = []
-    in_fence = False
-    for block in re.split(r"(\n\s*\n)", text.replace("\r\n", "\n")):
-        if not block.strip():
-            out.append("\n\n")
-            continue
-        if block.lstrip().startswith(("```", "~~~")) or in_fence:
-            in_fence = block.count("```") % 2 == 1 if not in_fence else block.count("```") % 2 == 0
-            out.append(block)
-            continue
-        pieces = re.split(r"(`[^`\n]*`)", block)
-        for i in range(0, len(pieces), 2):
-            # A dash between words is a clause break; between digits, a range.
-            pieces[i] = re.sub(r"(?<=\d)[\u2013\u2014](?=\d)", "-", pieces[i])
-            pieces[i] = re.sub(r"[ \t]*(?:[\u2013\u2014]|(?<=\s)--(?=\s))[ \t]*", ", ", pieces[i])
-            for char, plain in _ASCII_PUNCTUATION.items():
-                pieces[i] = pieces[i].replace(char, plain)
-        joined = "".join(pieces)
-        lines = joined.split("\n")
-        # One paragraph per line, unless the lines are a list (left as written).
-        if len(lines) > 1 and not any(re.match(r"\s*(?:[-*+]|\d+[.)])\s", line) for line in lines):
-            joined = " ".join(line.strip() for line in lines)
-        out.append(joined)
-    return re.sub(r"\n{3,}", "\n\n", "".join(out))
-
-
-# Review-agent checks (review/prompt_checks.py, review/harness_checks.py) that
-# the gates above already make in Olympus terms. The reviewer's Dockerfile
-# rules are not applied at all: they ask for pinned ubuntu/python bases and a
-# model user, which contradicts Olympus's required olympus-base-*:latest.
 _REVIEWER_STYLE_COVERED = ("contains a URL", "bulleted requirement list", "uses headings", "code snippet")
 _REVIEWER_HARNESS_COVERED = ("has no base mode", "has no new mode", "is not executable", "fail-fast flag")
 
@@ -373,6 +328,8 @@ def dockerfile_gate(c: Contribution, *, text: str | None = None) -> GateResult:
                  instructions[0] if instructions else "empty Dockerfile",
                  "Start with FROM public.ecr.aws/d3j8x8q7/olympus-base-<language>:latest (the :latest tag, "
                  "as the first instruction: the prechecks reject anything else).")
+    if re.search(r"(?im)^\s*#\s*syntax\s*=", text):
+        gate.add("BLOCKER", "Dockerfile sets an external build frontend", "Dockerfile syntax directive")
     if parse_dockerfile_workdir(text, default="") != "/app":
         gate.add("BLOCKER", "WORKDIR must be /app", f"WORKDIR {parse_dockerfile_workdir(text, default='(none)')}")
     if not instructions or not re.fullmatch(r'CMD\s*\[\s*"/bin/bash"\s*\]', instructions[-1]):
@@ -411,7 +368,7 @@ def dockerfile_gate(c: Contribution, *, text: str | None = None) -> GateResult:
     return gate
 
 
-def patches_gate(c: Contribution) -> GateResult:
+def patches_gate(c: Contribution, *, changes: dict[str, list[str]] | None = None) -> GateResult:
     gate = GateResult("patches")
     test_patch = _read(c.artifact("test.patch"))
     solution_patch = _read(c.artifact("solution.patch"))
@@ -419,7 +376,10 @@ def patches_gate(c: Contribution) -> GateResult:
     if size > MAX_PATCH_BYTES:
         gate.add("BLOCKER", "Patches exceed 6 MB together", f"{size:,} bytes")
 
-    test_files, solution_files = patch_files(test_patch), patch_files(solution_patch)
+    if changes is None:
+        test_files, solution_files = patch_files(test_patch), patch_files(solution_patch)
+    else:
+        test_files, solution_files = changes["test.patch"], changes["solution.patch"]
     if not test_files:
         gate.add("BLOCKER", "test.patch is not a git diff", "no 'diff --git' headers")
     if not solution_files:
@@ -493,8 +453,8 @@ def repo_gate(c: Contribution) -> GateResult:
 STATIC_GATES = (task_gate, description_gate, dockerfile_gate, patches_gate, reviewer_gate, repo_gate)
 
 
-def run_static_gates(c: Contribution) -> list[GateResult]:
-    return [gate(c) for gate in STATIC_GATES]
+def run_static_gates(c: Contribution, *, changes: dict[str, list[str]] | None = None) -> list[GateResult]:
+    return [patches_gate(c, changes=changes) if gate is patches_gate else gate(c) for gate in STATIC_GATES]
 
 
 # --- Verify Tests / Verify Solution / Verify Flakiness mirror (Docker) -------
@@ -512,13 +472,19 @@ def junit_outcomes(path: Path) -> dict[str, str] | None:
     import xml.etree.ElementTree as ET
 
     try:
-        root = ET.parse(path).getroot()
-    except (ET.ParseError, OSError):
+        root = ET.fromstring(read_file(path, limit=16 * 1024 * 1024))
+    except (ET.ParseError, OSError, ValueError):
+        return None
+    if root.tag not in ("testsuites", "testsuite"):
         return None
     outcomes: dict[str, str] = {}
     for case in root.iter("testcase"):
         key = f"{case.get('classname', '')}::{case.get('name', '')}"
-        if case.find("failure") is not None or case.find("error") is not None:
+        if key in outcomes or not case.get("name"):
+            return None
+        if case.find("error") is not None:
+            outcomes[key] = "error"
+        elif case.find("failure") is not None:
             outcomes[key] = "failed"
         elif case.find("skipped") is not None:
             outcomes[key] = "skipped"
@@ -541,8 +507,9 @@ def junit_problem(path: Path) -> tuple[str, str]:
 
     write_it = "Write JUnit XML to --output_path in every mode."
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        content = read_file(path, limit=16 * 1024 * 1024)
+        text = content.decode("utf-8", errors="replace")
+    except (OSError, ValueError):
         return "no file at --output_path", write_it
     if not text.strip():
         return "the file is empty", write_it
@@ -553,14 +520,14 @@ def junit_problem(path: Path) -> tuple[str, str]:
             "or strip control characters from the report before exiting.",
         )
     try:
-        ET.parse(path)
+        ET.fromstring(content)
     except ET.ParseError as exc:
         return f"it is not well-formed XML ({exc})", write_it
-    return "unreadable", write_it
+    return "the XML is not a valid JUnit suite or contains invalid or duplicate test identities", write_it
 
 
 def image_tag(c: Contribution) -> str:
-    """One image per contribution, shared by the agents' workspace and the gates."""
+    """A stable cache tag for this contribution's local gate."""
     slug = re.sub(r"[^a-z0-9-]", "-", c.id.lower())
     if len(slug) > 48:
         digest = hashlib.sha256(c.id.encode()).hexdigest()[:12]
@@ -569,10 +536,10 @@ def image_tag(c: Contribution) -> str:
 
 
 def dockerfile_digest(c: Contribution) -> str:
-    return hashlib.sha256(c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
+    return hashlib.sha256(c.base_commit.encode() + c.artifact("Dockerfile").read_bytes()).hexdigest()[:16]
 
 
-def _head_tree(repo: Path, *, deadline: float) -> tuple[Path | None, str]:
+def _head_tree(repo: Path, commit: str, *, deadline: float) -> tuple[Path | None, str]:
     """A temp checkout of HEAD, or (None, "") when ``repo`` is not a git clone.
 
     The build context has to be the clean commit. Building the working tree
@@ -587,7 +554,7 @@ def _head_tree(repo: Path, *, deadline: float) -> tuple[Path | None, str]:
     try:
         with tempfile.TemporaryFile() as errors:
             with subprocess.Popen(
-                ["git", "archive", "--format=tar", "HEAD"], cwd=repo, stdout=subprocess.PIPE, stderr=errors,
+                ["git", "archive", "--format=tar", commit], cwd=repo, stdout=subprocess.PIPE, stderr=errors,
             ) as archive:
                 try:
                     with archive.stdout:
@@ -604,6 +571,8 @@ def _head_tree(repo: Path, *, deadline: float) -> tuple[Path | None, str]:
                 detail = errors.read().decode(errors="replace").strip()
                 return None, detail or extracted.stderr.decode(errors="replace").strip() or "Could not archive HEAD."
         ignore = dest / ".dockerignore"
+        if ignore.is_symlink():
+            raise ValueError("The pinned .dockerignore must be a regular file.")
         text = ignore.read_text(encoding="utf-8") if ignore.is_file() else ""
         if not re.search(r"(?m)^\s*\.git\s*$", text):
             if text and not text.endswith("\n"):
@@ -673,10 +642,10 @@ def docker_build(run_cmd, c: Contribution, tag: str, *, timeout: int, log=None) 
         if time.monotonic() >= deadline:
             return 124, "Docker build budget expired before preparing the build context."
         try:
-            tree, err = _head_tree(c.repo_dir, deadline=deadline)
+            tree, err = _head_tree(c.repo_dir, c.base_commit or "HEAD", deadline=deadline)
         except subprocess.TimeoutExpired:
             return 124, "Docker build budget expired while preparing the build context."
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return 1, f"Could not prepare the Docker build context: {exc}"
         if err:
             return 1, f"docker build exit 1\n{err}"
@@ -717,18 +686,10 @@ def inspect_built_image(run_cmd, tag: str, *, timeout: int = 30) -> tuple[bool, 
     return True, label
 
 
-def built_dockerfile(run_cmd, tag: str, *, timeout: int = 30) -> str | None:
-    """Dockerfile digest the image was built from, or None when it cannot be reused."""
-    _exists, label = inspect_built_image(run_cmd, tag, timeout=timeout)
-    return label
-
-
 class PatchedImageRunner:
     """Build the clean image once; run test.sh with patches applied inside it.
 
-    It shares the workspace's image tag: building from the clean repo is then a
-    cache hit, and an image the workspace already had is left in place for the
-    next fix round instead of being removed and exported again.
+    The verified base and Dockerfile determine which cached image can be reused.
     """
 
     def __init__(
@@ -755,16 +716,14 @@ class PatchedImageRunner:
             return 124, "The creation budget expired before the Docker image check."
         exists, label = inspect_built_image(self.run_cmd, self.tag, timeout=timeout)
         self.had_image = exists
-        # The workspace already built this exact Dockerfile from the clean
-        # commit. Building again re-uploads the context and can recompile.
+        # The cache label covers the Dockerfile and the pinned base commit.
         if label == dockerfile_digest(self.c):
             return 0, "reused the existing image for this Dockerfile"
         code, out = docker_build(
             self.run_build, self.c, self.tag,
             timeout=docker_seconds(self.deadline, self.build_timeout), log=self.log,
         )
-        # A successful build is the workspace's image too. Removing it here
-        # makes the next fix round compile the repo again.
+        # Keep a successful build for the next verification attempt.
         if code == 0:
             self.had_image = True
         return code, out
@@ -773,18 +732,19 @@ class PatchedImageRunner:
         # Each run is a fresh container from the clean image, as on Shipd, so
         # runs are independent and the gate starts them in parallel.
         output.parent.mkdir(parents=True, exist_ok=True)
-        apply = 'git apply "$1" 2>/dev/null || patch -p1 --forward < "$1"'
+        apply = 'git apply "$1" || exit 126'
         steps = [f'apply_patch() {{ {apply}; }}', f"apply_patch {PATCH_MOUNT}/test.patch"]
         if with_solution:
             steps.append(f"apply_patch {PATCH_MOUNT}/solution.patch")
-        steps.append(f"./test.sh --output_path {shlex.quote(str(output))} {mode}")
+        steps.append(f"./test.sh --output_path /gate-output/{output.name} {mode}")
         script = "cd /app && " + " && ".join(steps)
         name = f"{self.tag}-gate-{uuid.uuid4().hex[:8]}"
         argv = [
             "docker", "run", "--rm", "--name", name, "--platform", PLATFORM, "--pull", "never", "--network", "none",
             "-v", f"{self.c.artifacts_dir.resolve()}:{PATCH_MOUNT}:ro",
-            "-v", f"{output.parent}:{output.parent}",
-            self.tag, "/bin/bash", "-c", script,
+            "-v", f"{output.parent}:/gate-output",
+            "--security-opt", "no-new-privileges", "--entrypoint", "/bin/bash",
+            self.tag, "-c", script,
         ]
         if not DOCKER_WORK_SLOTS.acquire(timeout=docker_seconds(self.deadline, self.run_timeout)):
             return 124, "Timed out waiting for a Docker test slot."
@@ -858,10 +818,9 @@ def mechanical_gate(
                      "Install every dependency at build time; the build must not need the patches.")
             return gate
         def xml_path(mode: str, with_solution: bool, attempt: int) -> Path:
-            return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}.xml"
+            return work / f"{mode}-{'sol' if with_solution else 'nosol'}-{attempt}" / "result.xml"
 
         def run_job(job):
-            raise_if_stopped()
             mode, with_solution, attempt = job
             xml = xml_path(*job)
             xml.unlink(missing_ok=True)
@@ -930,9 +889,9 @@ def mechanical_gate(
                 elif junit and not outcomes:
                     gate.add("BLOCKER", f"test.sh {label} reported no tests", xml)
                 elif outcomes:
-                    if should_pass and ("failed" in outcomes.values() or "passed" not in outcomes.values()):
+                    if should_pass and ({"failed", "error"} & set(outcomes.values()) or "passed" not in outcomes.values()):
                         gate.add("BLOCKER", f"test.sh {label} exited 0 without a passing test suite", xml)
-                    if not should_pass and "failed" not in outcomes.values():
+                    if not should_pass and ("failed" not in outcomes.values() or "error" in outcomes.values()):
                         gate.add("MAJOR", "new fails without the solution but no test is marked failed",
                                  xml, "Fail on missing behaviour, not a broken harness.")
                     skipped = [key for key, status in outcomes.items() if status == "skipped"]
@@ -968,21 +927,22 @@ def mechanical_gate(
 
 
 def run_local_gates(
-    c: Contribution, *, require_docker: bool = True, repeats: int = 3, deadline: float | None = None, log=None,
+    c: Contribution, *, work_dir: Path | None = None, changes: dict[str, list[str]] | None = None,
+    repeats: int = 3, deadline: float | None = None, log=None,
 ) -> list[GateResult]:
     """Static prechecks first; the Docker run only once those are clean."""
-    results = run_static_gates(c)
+    results = run_static_gates(c, changes=changes)
     if any(r.blocking for r in results):
         return results
     if deadline is None:
         deadline = time.monotonic() + DEFAULT_GATE_TIMEOUT
-    docker = mechanical_gate(c, repeats=repeats, deadline=deadline, log=log)
-    if docker.skipped and require_docker:
+    docker = mechanical_gate(c, work_dir=work_dir, repeats=repeats, deadline=deadline, log=log)
+    if docker.skipped:
         docker.add(
             "BLOCKER",
-            "Local test run is required before spending tokens",
+            "Local Docker test run is incomplete",
             docker.skipped,
-            "Start Docker, or pass --skip-docker-gate to rely on Shipd's Verify checks.",
+            "Start Docker and retry verification.",
         )
         docker.skipped = ""
     results.append(docker)
@@ -991,15 +951,3 @@ def run_local_gates(
 
 def gates_passed(results: list[GateResult]) -> bool:
     return not any(r.blocking for r in results)
-
-
-def format_gates(results: list[GateResult]) -> str:
-    lines = []
-    for result in results:
-        mark = {"PASS": "✓", "FAIL": "✗", "SKIP": "·"}[result.status]
-        lines.append(f"{mark} {result.name}" + (f" (skipped: {result.skipped})" if result.skipped else ""))
-        for f in result.findings:
-            lines.append(f"    [{f.severity}] {f.finding} — {f.evidence}")
-            if f.suggested_fix:
-                lines.append(f"        fix: {f.suggested_fix}")
-    return "\n".join(lines)

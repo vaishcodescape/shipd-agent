@@ -1,2 +1,1 @@
-# Contributor mode: build Shipd submissions from GitHub repos and gate them
-# locally before any Shipd tokens are spent.
+"""Shipd Contributor MCP and its local verification tools."""

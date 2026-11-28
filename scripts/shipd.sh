@@ -12,7 +12,6 @@ unset MallocStackLogging MallocStackLoggingNoCompact MallocStackLoggingDirectory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 AGENT_DIR="${ROOT_DIR}/shipd-agent"
-TUI_DIR="${ROOT_DIR}/tui"
 VENV_DIR="${ROOT_DIR}/.venv"
 ENV_FILE="${ROOT_DIR}/.env"
 LOG_DIR="${ROOT_DIR}/logs"
@@ -50,9 +49,6 @@ CLI_MODEL=""
 CLI_EXPLORE_MODEL=""
 CLI_AUTO_REVIEW_MODEL=""
 CLI_AUTO_REVIEW=""
-# reviewer | contributor (asked on a bare interactive ./run.sh).
-MODE=""
-CONTRIB_ARGS=()
 
 # Terminal UX state (colors/spinners when stdout is a TTY; plain otherwise).
 USE_TTY_UI=0
@@ -64,20 +60,6 @@ Shipd Agent — autonomous Olympus/Mars review automation for Shipd.ai
 
 Usage:
   ./run.sh [options]
-
-Mode:
-  --mode reviewer      Review queue automation (default for any other flag)
-  --mode contributor [command] [options]
-                       Build Olympus submissions and drive them through Shipd:
-                       the challenge page in a headless browser (default) or
-                       the Shipd CLI, asked once on the first run and saved as
-                       SHIPD_BACKEND in .env (--backend browser|cli overrides).
-                       Everything after it goes to the contributor CLI (try:
-                       --mode contributor --help). With no command it sets up
-                       the LLM if needed, asks how many submissions to make,
-                       then builds, drives and submits them unattended (auto
-                       mode). A bare ./run.sh on a terminal asks which mode to
-                       use.
 
 Setup & diagnostics:
   --setup              Create venv, install deps, install Playwright Chromium
@@ -136,8 +118,6 @@ Environment:
   and the provider's key env var, e.g. ANTHROPIC_API_KEY or OPENAI_API_KEY;
   env vars win over stored keys).
   SHIPD_NO_COLOR=1 or SHIPD_PLAIN=1 disables terminal colors.
-  Contributor mode draws its board with the TypeScript UI in tui/ (built on
-  first use when Node is installed); SHIPD_TUI=python keeps the Python board.
 
 Examples:
   ./run.sh --setup
@@ -672,17 +652,14 @@ cooldown_interruptible() {
     fi
 }
 
-ORIG_ARGC=$#
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --mode)
-            MODE="${2:?--mode requires a value (reviewer or contributor)}"
-            shift 2
-            if [[ "${MODE}" == "contributor" ]]; then
-                # The rest belongs to the contributor CLI (contribute/cli.py).
-                CONTRIB_ARGS=("$@")
-                break
-            fi
+            case "${2:-}" in
+                reviewer) shift 2 ;;
+                contributor) die "Contributor mode moved to shipd-contributor-mcp. See the Contributor MCP section of README.md." ;;
+                *) die "--mode requires reviewer" ;;
+            esac
             ;;
         --once)
             ONCE=1
@@ -915,50 +892,7 @@ run_setup() {
         die "Playwright install failed"
     fi
 
-    if command -v npm >/dev/null 2>&1; then
-        ui_spinner_start "Build contributor terminal UI"
-        if build_ts_tui; then
-            ui_spinner_stop 0
-            log "Terminal UI built (tui/dist)"
-        else
-            ui_spinner_stop 1
-            log "WARNING: terminal UI build failed; contributor mode uses the plain board"
-        fi
-    fi
-
     log "Setup complete"
-}
-
-# The contributor board's TypeScript UI (tui/). Any failure only means the
-# Python-drawn board is used instead.
-build_ts_tui() {
-    command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || return 1
-    (
-        cd "${TUI_DIR}" \
-            && npm ci --no-audit --no-fund --silent >/dev/null 2>&1 \
-            && npm run --silent build >/dev/null 2>&1
-    )
-}
-
-# Use it on a terminal with Node, building it first when missing or stale.
-# SHIPD_PLAIN=1 or SHIPD_TUI=python keep the Python board.
-use_ts_tui() {
-    [[ -t 0 && -t 1 ]] || return 1
-    [[ "${SHIPD_PLAIN:-0}" != "1" && "${SHIPD_TUI:-}" != "python" ]] || return 1
-    command -v node >/dev/null 2>&1 || return 1
-    local entry="${TUI_DIR}/dist/index.js"
-    if [[ -f "${entry}" && -d "${TUI_DIR}/node_modules" ]] \
-        && [[ -z "$(find "${TUI_DIR}/src" "${TUI_DIR}/package-lock.json" -newer "${entry}" 2>/dev/null | head -1)" ]]; then
-        return 0
-    fi
-    ui_spinner_start "Build terminal UI"
-    if build_ts_tui; then
-        ui_spinner_stop 0
-        return 0
-    fi
-    ui_spinner_stop 1
-    log "WARNING: terminal UI build failed (cd tui && npm ci && npm run build); using the plain board"
-    return 1
 }
 
 # Apply --provider / --model / --explore-model on top of .env (call after every
@@ -1022,9 +956,6 @@ setup_llm_on_first_run() {
         unset REVIEW_PROVIDER REVIEW_MODEL REVIEW_EXPLORE_MODEL REVIEW_LLM_BASE_URL REVIEW_AUTO_REVIEW_MODEL
         load_env_file "${ENV_FILE}"
     elif [[ "${rc}" -ne 0 ]]; then
-        if [[ "${MODE}" == "contributor" ]]; then
-            die "LLM is not set up (see above): rerun ./run.sh --mode contributor to try again, or set the provider's API key in .env (missing packages: ./run.sh --setup)"
-        fi
         die "Review LLM is not set up (see above): rerun ./run.sh to try again, set the provider's API key in .env, or use --no-review (missing packages: ./run.sh --setup)"
     fi
 }
@@ -1647,103 +1578,18 @@ run_once() {
     fi
 }
 
-# Bare interactive ./run.sh asks; any flag or no terminal keeps the reviewer
-# default so existing cron jobs and scripts behave exactly as before.
-choose_mode() {
-    if [[ -n "${MODE}" ]]; then
-        case "${MODE}" in
-            reviewer|contributor) return 0 ;;
-            *) die "--mode must be reviewer or contributor (got: ${MODE})" ;;
-        esac
-    fi
-    if [[ "${ORIG_ARGC}" -gt 0 ]] || [[ ! -t 0 ]]; then
-        MODE="reviewer"
-        return 0
-    fi
-    local choice=""
-    printf '%b' "${C_BOLD}What are you doing today?${C_RESET}\n  1) Reviewer    — review the Shipd queue\n  2) Contributor — create Olympus submissions\nChoose 1 or 2: " >/dev/tty
-    read -r choice </dev/tty
-    case "${choice}" in
-        2|c|C|contributor) MODE="contributor" ;;
-        *) MODE="reviewer" ;;
-    esac
-}
-
-# First contributor run on a terminal: ask whether to drive Shipd through the
-# challenge page in a headless browser (default) or the Shipd CLI, and save the
-# answer as SHIPD_BACKEND in .env. A --backend argument answers it for this run.
-setup_shipd_backend_on_first_run() {
-    [[ -t 0 ]] || return 0
-    [[ -z "${SHIPD_BACKEND:-}" ]] || return 0
-    local arg
-    for arg in ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"}; do
-        [[ "${arg}" == --backend* ]] && return 0
-    done
-    (
-        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.backend \
-            --env-file "${ENV_FILE}" --if-unset </dev/tty
-    ) || log "WARNING: could not save the Shipd backend choice; using the browser"
-    load_env_file "${ENV_FILE}"
-}
-
-# First run on a terminal: ask for the Shipd sign-in email and an app password
-# for that mailbox, so sign-in reads the emailed code itself and runs headless.
-# The email goes to .env, the password to the OS keychain (never .env). Asks
-# nothing once both are set; Enter skips (sign in by hand instead).
 setup_shipd_sign_in_on_first_run() {
     [[ -t 0 ]] || return 0
     [[ -n "${AUTH_EMAIL:-}" && -n "${AUTH_PASSWORD:-}" ]] && return 0
     [[ "${SHIPD_SIGN_IN:-}" == "manual" ]] && return 0
     (
-        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.backend \
-            --env-file "${ENV_FILE}" --sign-in-if-unset </dev/tty
+        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m auth.setup \
+            --env-file "${ENV_FILE}" </dev/tty
     ) || log "WARNING: Shipd sign-in setup did not finish; sign in by hand when asked"
     load_env_file "${ENV_FILE}"
 }
 
-run_contributor() {
-    resolve_python
-    activate_venv
-    load_env_file "${ENV_FILE}"
-    apply_llm_overrides
-    ui_header "Shipd Agent — Contributor"
-    # The content agents run on the review LLM: same first-run setup.
-    setup_llm_on_first_run
-    setup_shipd_backend_on_first_run
-    # The browser signs in to Shipd; the Shipd CLI has its own `shipd login`.
-    if [[ "${SHIPD_BACKEND:-browser}" != "cli" ]] && [[ " ${CONTRIB_ARGS[*]-} " != *" --backend cli "* ]]; then
-        setup_shipd_sign_in_on_first_run
-    fi
-    local rc=0
-    # bash 3.2 (macOS) treats an empty "${arr[@]}" as unbound under set -u.
-    local -a cmd=("${PYTHON}" -m contribute.cli ${CONTRIB_ARGS[@]+"${CONTRIB_ARGS[@]}"})
-    if use_ts_tui; then
-        cmd=(node "${TUI_DIR}/dist/index.js" -- "${cmd[@]}")
-    fi
-    # Outlive a Ctrl+C on the plain board so the cleanup below still runs.
-    trap ':' INT
-    (
-        cd "${AGENT_DIR}" && PYTHONUNBUFFERED=1 PYTHONPATH="${AGENT_DIR}" "${cmd[@]}"
-    ) || rc=$?
-    trap - INT
-    # A forced stop (the second Ctrl+C, on either board, exits 137) kills the
-    # agents mid-step, so clear what they left. The first Ctrl+C stops
-    # gracefully (exit 130) and keeps the storage for the resume.
-    if [[ "${rc}" -eq 137 ]]; then
-        log "Forced stop: clearing contributor containers, images, volumes, build cache and clones"
-        (
-            cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m contribute.cli clean --interrupted
-        ) || log "WARNING: cleanup failed; run ./run.sh --mode contributor clean --interrupted"
-    fi
-    exit "${rc}"
-}
-
 main() {
-    choose_mode
-    if [[ "${MODE}" == "contributor" ]]; then
-        run_contributor
-    fi
-
     if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
         case "${EXTRA_ARGS[0]}" in
             setup)
