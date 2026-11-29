@@ -177,7 +177,7 @@ See the [integration validation report](docs/deep-agents-validation.md) for test
 
 ## Contributor MCP
 
-The Contributor MCP server builds Olympus drafts with Codex, Claude Code or Cursor. It uses a pinned public GitHub commit and independent checkouts for tests and the solution. It captures Git patches, verifies the offline test matrix, and hands the reviewed bundle to Shipd's official author CLI. It can also drive the visible checks on an existing Shipd draft.
+The Contributor MCP server builds Olympus drafts with Codex, Claude Code or Cursor. It uses a pinned public GitHub commit and independent checkouts for tests and the solution. Each authoring stage runs in a fresh coding-agent session whose prompt carries Shipd's rules for that stage ([checklist](docs/olympus-submission-checklist.md)), and the coding stages can run their work in the grader's offline Docker image while they write. The server captures Git patches, verifies the offline test matrix, sends each failure back to the stage that owns it, and hands the reviewed bundle to Shipd's official author CLI. It can also drive the visible checks on an existing Shipd draft.
 
 ### Install and connect
 
@@ -197,7 +197,7 @@ Use absolute paths and the same workspace root in all clients to share drafts an
 [mcp_servers.shipd_contributor]
 command = "/absolute/path/to/shipd-agent/.venv/bin/shipd-contributor-mcp"
 args = ["--workspace-root", "/absolute/path/to/shipd-agent/contributions", "--enable-browser-checks"]
-tool_timeout_sec = 3700
+tool_timeout_sec = 14400
 ```
 
 **Claude Code** · Register a user-scoped server to use it from each checkout. [Claude Code MCP configuration](https://code.claude.com/docs/en/mcp)
@@ -223,15 +223,31 @@ claude mcp add --transport stdio --scope user shipd-contributor -- \
 
 Call `contributor_doctor` to verify which executables the client can find. GUI clients may need the directories containing your coding-agent binaries, Docker, GitHub CLI and Shipd CLI in the server's `PATH`.
 
+`author_submission` and the coding stages run for a long time: a stage may take up to 30 minutes, and a full run with repairs can take a few hours. Raise the client's tool timeout to match: `tool_timeout_sec` for Codex (above), `MCP_TOOL_TIMEOUT=14400000` in the environment that starts Claude Code, or call the stages one at a time with `run_authoring_stage`. Progress is reported throughout, and cancelling the tool call stops the coding-agent process.
+
 ### Build a submission
 
-1. Call `check_contribution_repo` and `prepare_submission`. The server checks repository metadata and creates a clean base checkout, a tests checkout, a solution checkout, and an `artifacts/` directory. Supply a full commit SHA to pin a specific revision.
-2. Use `run_authoring_stage` with any of `codex`, `claude-code`, or `cursor`. The `plan` stage writes the description from your brief. `tests` edits the test checkout and makes `test.sh` executable. `solution` edits the production checkout and writes the Dockerfile, environment notes and approach. An active MCP client can also author those files directly. Keep source edits uncommitted. Use `search_contribution_upstream` to investigate GitHub issues and PRs, and check Discussions for prior proposals.
-3. Call `capture_submission_patches`, then `verify_submission`. The server validates Git apply against the pinned commit and tests the build in Docker. It runs the four base/new combinations three times in fresh, network-disabled Linux/amd64 containers. Base passes before and after the solution. New fails before the solution and passes after it. Use `submission_status` for findings and the log and JUnit paths. Repair the affected stage and recapture after code edits.
-4. Use `run_authoring_stage` with `stage=review` in a fresh agent run, or use `record_submission_review` after an independent review. Include upstream overlap evidence and assess the problem, tests and solution. A local pass and approval apply to one artifact digest.
-5. Call `export_submission` for the Shipd content directory or authorize `publish_shipd_draft` with the exact digest. The server uses the official author CLI and returns the saved draft ID and version. Pass the existing draft ID when publishing a revision. Drafts from the former Contributor mode with a pinned checkout and existing artifacts can be located with `list_submissions` and verified directly.
+The stages run in this order. `contribution_workflow` returns each stage's rules and the whole order.
 
-For example, ask your MCP client to prepare an eligible repository at a given commit, write the description with Codex, implement the solution with Claude Code, write tests with Cursor, and run the local verification. Then use a fresh review run and include the evidence from an upstream overlap search in its brief.
+| Stage | Session | Writes | Sandbox tools |
+| --- | --- | --- | --- |
+| `ideate` | read-only | `ideas.json`: candidate tasks with difficulty, subsystems and upstream search terms | none |
+| `plan` | read-only | `description.md` and the title, in the style Task Prompt Quality accepts | none |
+| `environment` | read-only | `Dockerfile` and `environment.md`, built and checked in Docker | `build_image`, `run_in_environment` |
+| `tests` | tests checkout | hidden tests and the root `test.sh`; it cannot see the solution | `run_tests`, `run_in_environment` |
+| `solution` | solution checkout | the implementation and `approach.md`; it sees the hidden tests only on request | `run_tests`, `run_in_environment` |
+| `review` | read-only | a graded assessment for the captured digest | `run_tests`, `run_in_environment` |
+
+1. Call `find_contribution_repos`, then `prepare_submission` on one result. The finder starts at 500 stars and stops at the star ceiling (12,000 by default). Heavily starred repositories are left out, because their contributor slots fill and the duplicate check rejects them. `check_contribution_repo` checks a repository you already have in mind; the same ceiling applies. The server then creates a clean base checkout, a tests checkout, a solution checkout, and an `artifacts/` directory. Supply a full commit SHA to pin a specific revision. Leave the title empty to ideate first.
+2. Optionally run `ideate`. Check the idea you choose with `search_contribution_upstream` under several phrasings, including closed not-planned issues, and check Discussions. Shipd's Scope Gate rejects an idea that any PR implements or that a maintainer has declined.
+3. Call `author_submission` with the chosen idea in `brief`. It runs every missing stage, captures the patches, runs local verification, and sends each failed finding back to the stage that owns it, for up to `max_rounds` repair rounds. A verified bundle then gets a fresh review, whose findings are repaired the same way. Use `stage_providers`, `stage_models`, `review_provider` and `review_model` to mix models, for example Claude Code for the tests and Codex for the solution and the review. It returns `approved`, `needs_changes`, `rethink` (the review found the idea too easy or overlapping upstream: choose another idea) or `blocked` (Docker or tooling failed).
+
+   To run the stages yourself, call `run_authoring_stage` for each, then `capture_submission_patches` and `verify_submission`. With `include_feedback` (the default) a stage sees the last verification and review findings it owns. `submission_status` lists the open findings by stage. An active MCP client can also author the files directly; keep source edits uncommitted.
+4. Verification validates Git apply against the pinned commit and builds the image in Docker. It runs the four base/new combinations three times in fresh, network-disabled Linux/amd64 containers. Base passes before and after the solution. New fails before the solution and passes after it. The static gates mirror Shipd's prechecks, including predictable test file names and quest words.
+5. A review approves only when the problem, tests and solution score 3, the difficulty scores at least 2, and upstream overlap is clear. A difficulty of 2 adds a warning to run Shipd's Quick Check before the Full Evaluation. `record_submission_review` saves an independent review instead. A local pass and approval apply to one artifact digest.
+6. Call `export_submission` for the Shipd content directory, or authorize `publish_shipd_draft` with the exact digest. The server uses the official author CLI and returns the saved draft ID and version. Pass the existing draft ID when publishing a revision. Drafts from the former Contributor mode with a pinned checkout and existing artifacts can be located with `list_submissions` and verified directly.
+
+The sandbox tools reach Claude Code through `--mcp-config` and Codex through `-c mcp_servers.sandbox.*`, so they need Docker running. Cursor stages run without them. Every sandbox call starts a fresh container from the clean commit with networking disabled and applies only the changes that stage may see.
 
 ### Run Shipd's browser checks
 

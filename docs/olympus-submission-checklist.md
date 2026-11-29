@@ -6,7 +6,7 @@ Work through this list before writing code and before spending tokens. Each item
 
 ## 1. Repo (before cloning)
 
-- [ ] **Eligibility.** Not on the blocklist, permissive license, 500+ stars, a commit in the last 12 months, and an allowed language (`contribute/scout.py` checks these).
+- [ ] **Eligibility.** Not on the blocklist, permissive license, 500–12,000 stars (heavier repositories fill contributor slots and fail the duplicate check), a commit in the last 12 months, and an allowed language (`contribute/scout.py` checks these).
 - [ ] **Slots.** Type the repo URL into the draft; it's free and shows the slots. Avoid repos with only a few contributor slots left, because the limit is checked when you submit. *2026-11-28: Litestar showed 46 of 50 used and 4 left.*
 - [ ] **Depth.** The repo must be big enough for long Orion runs (contributor discovery depth: ≥120 source files and ≥12 packages). Tasks in small repos predict short runs.
 - [ ] **Offline environment.** Every dependency installs at build time, and the tests run with `--network none` within the Docker VM's memory (2 GB here). Prefer repos whose tests don't need services or browsers.

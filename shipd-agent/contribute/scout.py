@@ -39,6 +39,11 @@ PERMISSIVE_LICENSES: frozenset[str] = frozenset(
 # CONTRIB_MAX_COMMIT_AGE_DAYS.
 DEFAULT_MAX_COMMIT_AGE_DAYS = 365
 
+# Above this, a repository is heavily used: Shipd's per-repo contributor slots
+# fill, and the duplicate check rejects the idea, so it cannot become a
+# submission. Override with CONTRIB_MAX_REPO_STARS.
+MAX_SUBMITTABLE_STARS = 12_000
+
 # The Olympus guide allows TypeScript, JavaScript, Python, Go, Rust, C++ and
 # Java, as GitHub names the repo's primary language.
 ALLOWED_LANGUAGES: dict[str, str] = {
@@ -110,6 +115,12 @@ def _max_commit_age_days() -> int:
     return int(raw) if raw else DEFAULT_MAX_COMMIT_AGE_DAYS
 
 
+def max_submittable_stars() -> int:
+    raw = os.getenv("CONTRIB_MAX_REPO_STARS", "").strip()
+    ceiling = int(raw) if raw else MAX_SUBMITTABLE_STARS
+    return max(ceiling, OLYMPUS_MIN_REPO_STARS)
+
+
 @dataclass
 class RepoEligibility:
     repo: str
@@ -172,6 +183,12 @@ def check_repo_eligibility(
     if result.stars < OLYMPUS_MIN_REPO_STARS:
         result.problems.append(
             f"{result.stars} stars (needs ≥ {OLYMPUS_MIN_REPO_STARS})."
+        )
+    ceiling = max_submittable_stars()
+    if result.stars > ceiling:
+        result.problems.append(
+            f"{result.stars} stars (over {ceiling}; heavily used repositories "
+            "cannot become a submission)."
         )
     if result.license not in PERMISSIVE_LICENSES:
         result.problems.append(

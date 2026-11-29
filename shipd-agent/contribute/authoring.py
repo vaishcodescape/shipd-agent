@@ -31,6 +31,7 @@ TOOLS = ("git", "gh", "docker", "shipd")
 VERIFY_RECEIPT = ".mcp-verification.json"
 REVIEW_RECEIPT = ".mcp-review.json"
 WORKTREES = ("tests", "solution")
+PLACEHOLDER_TITLE = "Untitled task"
 
 
 def git(folder: Path, *args: str, index: Path | None = None, timeout: int = 60) -> bytes:
@@ -70,9 +71,8 @@ def require_base(folder: Path, commit: str) -> None:
 
 def initialize(root: Path, repo: str, title: str, category: str, base_commit: str | None) -> dict:
     repo = normalize_repo(repo)
-    title = title.strip()
-    if not title:
-        raise ValueError("Give the task an issue-style title.")
+    # Without a title the workspace can ideate first; the plan stage sets one.
+    title = title.strip() or PLACEHOLDER_TITLE
     eligibility = check_repo_eligibility(repo)
     if not eligibility.eligible:
         raise ValueError(eligibility.format())
@@ -163,20 +163,35 @@ def list_workspaces(root: Path) -> list[dict]:
     return workspaces
 
 
+def checkout_diff(c: Contribution, name: str) -> bytes:
+    """The checkout's uncommitted changes against the pinned base, as a Git patch.
+
+    A private index keeps the checkout's own index untouched. The root test.sh
+    is made executable first, so the patch records the mode the grader runs.
+    """
+    if name not in WORKTREES:
+        raise ValueError(f"Unknown checkout {name}.")
+    checkout = c.root / name
+    require_base(checkout, c.base_commit)
+    script = checkout / "test.sh"
+    if name == "tests" and script.is_file() and not script.is_symlink():
+        script.chmod(0o755)
+    with tempfile.TemporaryDirectory(prefix=".git-index-", dir=c.root) as temporary:
+        index = Path(temporary) / name
+        git(checkout, "read-tree", c.base_commit, index=index)
+        git(checkout, "add", "--all", index=index)
+        return git(
+            checkout, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff",
+            "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", c.base_commit, index=index,
+        )
+
+
 def capture(c: Contribution) -> dict:
     directory(c.artifacts_dir)
-    with workspace_lock(c), tempfile.TemporaryDirectory(prefix=".git-index-", dir=c.root) as temporary:
+    with workspace_lock(c):
         contributions = {}
         for name in WORKTREES:
-            checkout = c.root / name
-            require_base(checkout, c.base_commit)
-            index = Path(temporary) / name
-            git(checkout, "read-tree", c.base_commit, index=index)
-            git(checkout, "add", "--all", index=index)
-            patch = git(
-                checkout, "diff", "--cached", "--binary", "--no-renames", "--no-ext-diff",
-                "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", c.base_commit, index=index,
-            )
+            patch = checkout_diff(c, name)
             if not patch:
                 raise ValueError(f"The {name} checkout has no changes.")
             contributions["test.patch" if name == "tests" else "solution.patch"] = patch

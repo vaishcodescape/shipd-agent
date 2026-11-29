@@ -71,7 +71,7 @@ def make_patch(files: dict[str, str]) -> str:
 
 
 GOOD_TEST_PATCH = make_patch(
-    {"test.sh": GOOD_TEST_SH, "query/distinct_test.go": "package query\n\nfunc TestDistinct(t *testing.T) {}"}
+    {"test.sh": GOOD_TEST_SH, "query/distinct_4b9e2a_test.go": "package query\n\nfunc TestDistinct(t *testing.T) {}"}
 )
 GOOD_SOLUTION_PATCH = make_patch({"query/distinct.go": "package query\n\nfunc distinct() {}"})
 GOOD_DESCRIPTION = (

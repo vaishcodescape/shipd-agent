@@ -24,6 +24,7 @@ REVIEW = {
     "problem": {"score": 3, "evidence": "description.md:1 specifies the adjustment and compatibility."},
     "tests": {"score": 3, "evidence": "test_totals.py exercises adjustment and the default."},
     "solution": {"score": 3, "evidence": "totals.py applies the adjustment at the public API boundary."},
+    "difficulty": {"score": 2, "evidence": "Synthetic fixture; one module."},
     "upstream_overlap": "clear",
     "upstream_evidence": "Synthetic fixture with no upstream implementations.",
 }
@@ -119,15 +120,20 @@ def test_provider_call_uses_narrow_stage_and_encodes_context(tmp_path, monkeypat
     c = initialize_fixture(tmp_path, monkeypatch)
     seen = {}
 
-    def invoke(provider, model, prompt, cwd, logs, *, writable, timeout_seconds):
-        seen.update(provider=provider, model=model, cwd=cwd, writable=writable, prompt=prompt)
-        return json.dumps({"dockerfile": DOCKERFILE, "approach": "Apply an adjustment.", "environment": "Python."})
+    def invoke(provider, model, prompt, cwd, logs, *, writable, timeout_seconds, schema, sandbox, log, cancel,
+               read_dirs=()):
+        seen.update(provider=provider, model=model, cwd=cwd, writable=writable, prompt=prompt, schema=schema,
+                    sandbox=sandbox)
+        return {"approach": "Apply an adjustment."}
 
     monkeypatch.setattr(models, "invoke", invoke)
-    result = models.run_stage(c, provider, "solution", "some-model", ("Use real code.",), brief="", timeout_seconds=30)
+    result = models.run_stage(c, provider, "solution", "some-model", brief="", timeout_seconds=30, use_sandbox=False)
     assert result["provider"] == provider
     assert seen["writable"] and seen["cwd"] == c.root / "solution"
     assert DESCRIPTION.strip() in seen["prompt"]
+    assert "Do not edit or add tests or test.sh" in seen["prompt"]
+    assert (seen["schema"] is None) == (provider == "cursor")
+    assert seen["sandbox"] is None
     assert c.artifact("approach.md").read_text() == "Apply an adjustment.\n"
     command, stdin = models.command(provider, provider, "some-model", "task", tmp_path, tmp_path / "out",
                                     writable=False)
@@ -179,8 +185,11 @@ def test_stdio_mcp_discovers_tools_and_executes_authoring_workflow(tmp_path, mon
                 assert response.serverInfo.name == "shipd-contributor"
                 tools = await session.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"run_authoring_stage", "verify_submission", "run_shipd_browser_check",
-                        "publish_shipd_draft"} <= names
+                assert {"find_contribution_repos", "run_authoring_stage", "author_submission",
+                        "verify_submission", "run_shipd_browser_check", "publish_shipd_draft"} <= names
+                workflow = await session.call_tool("contribution_workflow", {"stage": "tests"})
+                assert any("random 6-hex suffix" in step for step in workflow.structuredContent["steps"])
+                assert any("find_contribution_repos" in step for step in workflow.structuredContent["workflow"])
                 result = await session.call_tool("capture_submission_patches", {"workspace_id": c.id})
                 assert not result.isError, result.content
                 assert result.structuredContent["patch_paths"]["test.patch"] == ["test.sh"]
@@ -191,6 +200,7 @@ def test_stdio_mcp_discovers_tools_and_executes_authoring_workflow(tmp_path, mon
                     "digest": review.structuredContent["digest"],
                 })
                 assert result.structuredContent["verdict"] == "approve"
+                assert result.structuredContent["warnings"]
                 refused = await session.call_tool("run_shipd_browser_check", {
                     "draft_id": DRAFT_ID, "check": "prechecks", "user_authorized": False,
                 })

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from contribute.scout import (
     BLOCKLIST_PATH,
@@ -133,6 +135,31 @@ class EligibilityTests(unittest.TestCase):
             "acme/widgets", gh_json=fake_gh(info), blocklist=frozenset(), now=NOW
         )
         self.assertIn("missing", " ".join(result.problems))
+
+    def test_heavily_starred_repo_cannot_be_submitted(self) -> None:
+        info = {**GOOD_REPO, "stargazers_count": 48_000}
+        result = check_repo_eligibility(
+            "acme/widgets", gh_json=fake_gh(info), blocklist=frozenset(), now=NOW
+        )
+        self.assertFalse(result.eligible)
+        self.assertIn("cannot become a submission", " ".join(result.problems))
+
+    def test_star_ceiling_is_inclusive_and_can_be_raised(self) -> None:
+        info = {**GOOD_REPO, "stargazers_count": 12_000}
+        result = check_repo_eligibility(
+            "acme/widgets", gh_json=fake_gh(info), blocklist=frozenset(), now=NOW
+        )
+        self.assertTrue(result.eligible, result.format())
+        info["stargazers_count"] = 15_000
+        over = check_repo_eligibility(
+            "acme/widgets", gh_json=fake_gh(info), blocklist=frozenset(), now=NOW
+        )
+        self.assertFalse(over.eligible)
+        with patch.dict(os.environ, {"CONTRIB_MAX_REPO_STARS": "20000"}):
+            raised = check_repo_eligibility(
+                "acme/widgets", gh_json=fake_gh(info), blocklist=frozenset(), now=NOW
+            )
+        self.assertTrue(raised.eligible, raised.format())
 
 
 if __name__ == "__main__":

@@ -141,8 +141,18 @@ PATCH_IN_BUILD_RE = re.compile(r"(test|solution)\.patch|git\s+apply|\bpatch\s+-p
 FAIL_FAST_RE = re.compile(
     r"(?<![\w-])(-x|--exitfirst|--bail|-failfast|--fail-fast|--maxfail(?:=|\s+)1)(?![\w-])"
 )
-QUEST_WORD_RE = re.compile(r"\b(shipd|olympus)\b", re.I)
-QUEST_PATH_RE = re.compile(r"(^|/)[^/]*(challenge|quest|olympus)[^/]*(/|$)", re.I)
+QUEST_WORD_RE = re.compile(r"\b(shipd|olympus|datacurve)\b", re.I)
+# Prechecks fail new test files named the way an implementer would name them
+# (2026-11-28: tests/.../test_nested_configs.py). A random hex token in the
+# file name, or in a parent directory when the toolchain fixes the name, passes.
+TEST_FILE_RE = re.compile(
+    r"(^|/)(test_[^/]+\.py|[^/]+_test\.(py|go)|[^/]+\.(test|spec)\.[cm]?[jt]sx?|[^/]*Tests?\.(java|kt)|"
+    r"[^/]+_test\.(cc|cpp)|test_[^/]+\.(cc|cpp)|[^/]+_tests?\.rs)$"
+)
+RANDOM_TOKEN_RE = re.compile(r"[0-9a-f]{6,}")
+NEW_FILE_RE = re.compile(r"^diff --git a/(\S+) b/\S+\nnew file mode", re.M)
+PLACEHOLDER_TITLE = "Untitled task"
+QUEST_PATH_RE = re.compile(r"(^|/)[^/]*\b(challenge|quest|olympus)\b[^/]*(/|$)", re.I)
 LOCKFILE_RE = re.compile(
     r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|uv\.lock|"
     r"Cargo\.lock|go\.sum|composer\.lock)$"
@@ -210,6 +220,18 @@ TEST_SH_DIFF = re.compile(r"^diff --git a/test\.sh b/test\.sh\n.*?(?=^diff --git
 NON_EXECUTABLE_MODE = re.compile(r"^(?:(?:new file|new) mode|index [^\n]+) 100644$", re.M)
 
 
+def predictable_test_files(patch_text: str) -> list[str]:
+    """New test files with no random-looking token in their name or folders."""
+    found = []
+    for path in NEW_FILE_RE.findall(patch_text):
+        if not TEST_FILE_RE.search(path):
+            continue
+        tokens = RANDOM_TOKEN_RE.findall(path.lower())
+        if not any(re.search(r"\d", token) for token in tokens):
+            found.append(path)
+    return found
+
+
 def extract_test_sh(patch_text: str) -> str | None:
     """The changed lines of the root test.sh in the test patch, if any."""
     match = TEST_SH_DIFF.search(patch_text)
@@ -238,6 +260,9 @@ def task_gate(c: Contribution) -> GateResult:
         return gate
     if not isinstance(task.get("title"), str) or not task["title"].strip():
         gate.add("MAJOR", "Title is empty", "task.json title", "Give the task a short, issue-style title.")
+    elif task["title"].strip() == PLACEHOLDER_TITLE:
+        gate.add("MAJOR", "Title is still the placeholder", "task.json title",
+                 "Run the plan stage, or give the task a short, issue-style title.")
     if str(task.get("githubRepoUrl", "")).rstrip("/").lower() != f"https://github.com/{c.repo}":
         gate.add("BLOCKER", "Repo URL does not match the contribution", str(task.get("githubRepoUrl")))
     commit = str(task.get("githubCommitHash", ""))
@@ -403,6 +428,12 @@ def patches_gate(c: Contribution, *, changes: dict[str, list[str]] | None = None
         if generated:
             gate.add("MAJOR", f"Generated files or lockfiles in {name}", ", ".join(generated),
                      "Keep lockfiles, build output and vendored deps out of the patches.")
+
+    predictable = predictable_test_files(test_patch)
+    if predictable:
+        gate.add("MAJOR", "New test files have predictable names", ", ".join(predictable[:5]),
+                 "Add a random hex suffix (openssl rand -hex 3), e.g. test_feature_f62394.py. If the toolchain "
+                 "fixes the file name, randomise its parent directory instead.")
 
     test_sh = TEST_SH_DIFF.search(test_patch)
     if test_sh is None:
