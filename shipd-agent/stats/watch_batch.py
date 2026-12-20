@@ -30,18 +30,24 @@ def _empty_options() -> dict[str, Any]:
     }
 
 
-def load_batch(path: Path = BATCH_PATH) -> dict[str, Any] | None:
+def load_batch(path: Path | None = None) -> dict[str, Any] | None:
     """Return saved batch state, or None if missing or invalid."""
+    path = path or BATCH_PATH
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if int(data.get("version", 0)) != VERSION:
+    if not isinstance(data, dict):
         return None
-    max_runs = int(data.get("max_runs", 0))
-    completed = int(data.get("completed_runs", 0))
+    try:
+        if int(data.get("version", 0)) != VERSION:
+            return None
+        max_runs = int(data.get("max_runs", 0))
+        completed = int(data.get("completed_runs", 0))
+    except (TypeError, ValueError):
+        return None
     if max_runs <= 0 or completed < 0 or completed > max_runs:
         return None
     saved_options = data.get("options")
@@ -55,19 +61,21 @@ def load_batch(path: Path = BATCH_PATH) -> dict[str, Any] | None:
     return data
 
 
-def save_batch(state: dict[str, Any], path: Path = BATCH_PATH) -> None:
+def save_batch(state: dict[str, Any], path: Path | None = None) -> None:
+    path = path or BATCH_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
-def clear_batch(path: Path = BATCH_PATH) -> None:
+def clear_batch(path: Path | None = None) -> None:
+    path = path or BATCH_PATH
     if path.is_file():
         path.unlink()
 
 
-def get_active_batch(path: Path = BATCH_PATH) -> dict[str, Any] | None:
+def get_active_batch(path: Path | None = None) -> dict[str, Any] | None:
     """Return in-progress batch state, clearing it when the batch is complete."""
     batch = load_batch(path)
     if batch is None:
@@ -84,7 +92,7 @@ def start_batch(
     quest: str,
     interval_sec: int,
     options: dict[str, Any] | None = None,
-    path: Path = BATCH_PATH,
+    path: Path | None = None,
 ) -> dict[str, Any]:
     """Begin a new batch, replacing any previous resume state."""
     if max_runs <= 0:
@@ -130,7 +138,7 @@ def record_run_complete(
     status: str,
     *,
     review_url: str = "",
-    path: Path = BATCH_PATH,
+    path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Increment completed runs after one review cycle finishes."""
     batch = load_batch(path)
@@ -158,7 +166,7 @@ def next_run_number(batch: dict[str, Any]) -> int:
 def record_cooldown(
     completed_reviews: int,
     *,
-    path: Path = BATCH_PATH,
+    path: Path | None = None,
 ) -> None:
     """Remember the completed-review count at which the last cooldown ran."""
     batch = load_batch(path)

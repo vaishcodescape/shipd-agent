@@ -251,7 +251,11 @@ def verify(c: Contribution, *, log: Callable[[str], None]) -> dict:
                 })
                 if result.log:
                     write_file(attempt / "docker.log", result.log.encode())
-        receipt["evidence_dir"] = str(attempt)
+        # Static findings stop before Docker and leave no logs or JUnit files.
+        if any(attempt.iterdir()):
+            receipt["evidence_dir"] = str(attempt)
+        else:
+            attempt.rmdir()
         write_json(receipt_path, receipt)
         return receipt
 

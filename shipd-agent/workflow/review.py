@@ -343,6 +343,18 @@ def resolve_clone_directory(setup_script: str) -> str | None:
     return None
 
 
+DEFAULT_QUICK_SETUP_TIMEOUT_SEC = 3600
+
+
+def quick_setup_timeout_sec() -> int:
+    raw = os.getenv("QUICK_SETUP_TIMEOUT_SEC", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_QUICK_SETUP_TIMEOUT_SEC
+    except ValueError:
+        value = DEFAULT_QUICK_SETUP_TIMEOUT_SEC
+    return value if value > 0 else DEFAULT_QUICK_SETUP_TIMEOUT_SEC
+
+
 def clone_submission_locally(setup_script: str, *, clone_dir: Path) -> Path:
     """Run the Quick Setup script and return the cloned project directory."""
     clone_dir.mkdir(parents=True, exist_ok=True)
@@ -358,11 +370,22 @@ def clone_submission_locally(setup_script: str, *, clone_dir: Path) -> Path:
             remove_clone_directory(target_path)
 
     print(f"Running Quick Setup in {clone_dir}...")
-    subprocess.run(
-        ["bash", "-c", setup_script],
-        cwd=clone_dir,
-        check=True,
-    )
+    timeout = quick_setup_timeout_sec()
+    try:
+        subprocess.run(
+            ["bash", "-c", setup_script],
+            cwd=clone_dir,
+            check=True,
+            # No terminal: a credential prompt fails at once instead of
+            # blocking an unattended batch with the Shipd clock running.
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Quick Setup did not finish in {timeout}s (QUICK_SETUP_TIMEOUT_SEC)."
+        ) from exc
 
     if target_name:
         cloned = clone_dir / target_name

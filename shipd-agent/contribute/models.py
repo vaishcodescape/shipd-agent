@@ -59,12 +59,67 @@ def command(provider: str, executable: str, model: str | None, prompt: str, cwd:
 
 
 def output_json(text: str) -> dict:
+    """The JSON object a stage asked for: the whole reply, or the last object in it.
+
+    Stages ask a model to end with the object, so a sentence before it or a
+    code fence around it is still a usable answer.
+    """
     cleaned = text.strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*\n(.*)\n```", cleaned, re.S)
-    value = json.loads(fenced.group(1) if fenced else cleaned)
+    try:
+        value = json.loads(cleaned)
+    except json.JSONDecodeError:
+        value, decoder, start = None, json.JSONDecoder(), cleaned.find("{")
+        while start != -1:
+            try:
+                value, end = decoder.raw_decode(cleaned, start)
+            except json.JSONDecodeError:
+                end = start + 1
+            start = cleaned.find("{", end)
     if not isinstance(value, dict):
         raise ValueError("The provider must return one JSON object.")
     return value
+
+
+# Typographic punctuation models add to prose. The description gate fails
+# non-ASCII text, so the plan stage writes the keyboard equivalents.
+ASCII_PUNCTUATION = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2026": "...",
+    "\u00a0": " ", "\u202f": " ", "\u2011": "-",
+})
+
+
+def failure_detail(stdout: Path, stderr: Path) -> str:
+    """The provider's own last error line, so a caller need not open the logs."""
+    reported: list[str] = []
+    printed: list[str] = []
+    for log in (stdout, stderr):
+        try:
+            tail = log.read_bytes()[-64_000:].decode(errors="replace")
+        except OSError:
+            continue
+        for line in tail.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                event = None
+            if isinstance(event, dict):
+                # Codex reports failures as JSON events; Claude Code and Cursor as a result object.
+                error = event.get("error")
+                if isinstance(error, dict):
+                    message = error.get("message")
+                elif event.get("type") == "error":
+                    message = event.get("message")
+                else:
+                    message = event.get("result") if event.get("is_error") else error
+                if isinstance(message, str) and message.strip():
+                    reported.append(message.strip())
+            elif log is stderr:
+                printed.append(line)
+    # A reported error names the cause; stderr often ends with an unrelated notice.
+    return next((lines[-1][:600] for lines in (reported, printed) if lines), "")
 
 
 def invoke(provider: str, model: str | None, prompt: str, cwd: Path, logs: Path, *,
@@ -103,17 +158,32 @@ def invoke(provider: str, model: str | None, prompt: str, cwd: Path, logs: Path,
             child.wait()
             raise
     if child.returncode:
-        raise ValueError(f"{provider} exited {child.returncode}. Check {stderr} and the CLI sign-in.")
+        detail = failure_detail(stdout, stderr) or "Check the CLI sign-in"
+        raise ValueError(f"{provider} exited {child.returncode}: {detail.rstrip('.')}. Logs: {logs}")
     if provider == "codex":
         message = read_file(final_message, limit=256_000).decode()
     else:
-        payload = output_json(read_file(stdout, limit=1_000_000).decode())
+        try:
+            payload = output_json(read_file(stdout, limit=1_000_000).decode())
+        except ValueError as exc:
+            raise ValueError(f"{provider} did not return a final response. See {stdout}.") from exc
         message = payload.get("result")
         if payload.get("is_error") or not isinstance(message, str):
-            raise ValueError(f"{provider} did not return a final response. See {stdout}.")
+            detail = failure_detail(stdout, stderr)
+            raise ValueError(f"{provider} did not return a final response{': ' + detail if detail else ''}. See {stdout}.")
     if not message.strip():
         raise ValueError(f"{provider} returned an empty response. See {logs}.")
     return message
+
+
+def stage_json(message: str, provider: str, logs: Path) -> dict:
+    try:
+        return output_json(message)
+    except ValueError as exc:
+        raise ValueError(
+            f"{provider} finished without the JSON object this stage ends with. Its edits are kept. "
+            f"Retry the stage, or see {logs}."
+        ) from exc
 
 
 def run_stage(c: Contribution, provider: str, stage: str, model: str | None, guidance: tuple[str, ...],
@@ -138,7 +208,10 @@ def run_stage(c: Contribution, provider: str, stage: str, model: str | None, gui
             original_digest = digest(files)
             context = f"Read the artifacts in {c.artifacts_dir} and local evidence in {c.root / 'verification'}.\n{brief}"
         instructions = {
-            "plan": "Return only the issue description as plain prose. Do not edit files.",
+            "plan": (
+                "Return only the issue description as plain prose, with no preamble. Do not edit files. "
+                "Write ordinary paragraphs in ASCII punctuation: no headings, lists, code blocks, URLs or em dashes."
+            ),
             "tests": "Write only tests and the root test.sh in the working directory. Return a short summary.",
             "solution": (
                 "Write the production code in the working directory. End with one JSON object with string keys "
@@ -170,16 +243,20 @@ def run_stage(c: Contribution, provider: str, stage: str, model: str | None, gui
         require_base(cwd, c.base_commit)
         result = {"provider": provider, "stage": stage, "logs": str(logs)}
         if stage == "plan":
-            write_file(c.artifact("description.md"), (message.strip() + "\n").encode())
+            description = message.strip().translate(ASCII_PUNCTUATION)
+            write_file(c.artifact("description.md"), (description + "\n").encode())
         elif stage == "tests":
             script = cwd / "test.sh"
-            read_file(script, limit=128_000)
+            try:
+                read_file(script, limit=128_000)
+            except FileNotFoundError as exc:
+                raise ValueError(f"{provider} did not write test.sh at the root of the tests checkout. See {logs}.") from exc
             script.chmod(0o755)
         elif stage == "solution":
-            docs = SolutionDocs.model_validate(output_json(message))
+            docs = SolutionDocs.model_validate(stage_json(message, provider, logs))
             for name, text in (("Dockerfile", docs.dockerfile), ("approach.md", docs.approach),
                                ("environment.md", docs.environment)):
                 write_file(c.artifact(name), (text.strip() + "\n").encode())
         else:
-            result.update(digest=original_digest, assessment=output_json(message))
+            result.update(digest=original_digest, assessment=stage_json(message, provider, logs))
         return result

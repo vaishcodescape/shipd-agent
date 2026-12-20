@@ -80,7 +80,16 @@ def launch_lightweight_browser(
     args = list(LIGHTWEIGHT_CHROMIUM_ARGS)
     if headless:
         args.append("--disable-gpu")
-    return playwright.chromium.launch(headless=headless, args=args)
+    # Ctrl+C reaches every process in the terminal's foreground group. The
+    # workflow decides when to stop and closes the browser itself; a browser
+    # that exits on its own leaves the running review with a dead page.
+    return playwright.chromium.launch(
+        headless=headless,
+        args=args,
+        handle_sigint=False,
+        handle_sigterm=False,
+        handle_sighup=False,
+    )
 
 
 def create_browser_context(

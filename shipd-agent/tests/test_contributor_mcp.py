@@ -254,3 +254,62 @@ def test_local_olympus_docker_contract(tmp_path, monkeypatch):
     assert len(list(evidence.glob("*/result.xml"))) == 12
     assert "new without solution #1: exit 1" in (evidence / "docker.log").read_text()
     assert read_json(c.root / authoring.VERIFY_RECEIPT)["digest"] == result["digest"]
+
+
+def test_stage_json_is_the_last_object_in_a_reply():
+    docs = {"dockerfile": DOCKERFILE, "approach": "Apply it.", "environment": "Python."}
+    assert models.output_json(json.dumps(docs)) == docs
+    assert models.output_json(f"Done.\n```json\n{json.dumps(docs, indent=2)}\n```") == docs
+    assert models.output_json('The helper takes {name}. {"draft": 1}\nFinal answer:\n' + json.dumps(docs)) == docs
+    for reply in ("All changes are in place.", "[1, 2]", '{"dockerfile": '):
+        with pytest.raises(ValueError, match="one JSON object"):
+            models.output_json(reply)
+
+
+def test_plan_stage_writes_a_description_the_local_gate_accepts(tmp_path, monkeypatch):
+    from contribute import gates
+
+    c = initialize_fixture(tmp_path, monkeypatch)
+    reply = "The total’s “adjustment” is ignored… Apply it to every entry. Keep the default."
+    monkeypatch.setattr(models, "invoke", lambda *_a, **_kw: reply)
+    models.run_stage(c, "codex", "plan", None, ("Write prose.",), brief="Adjust totals.", timeout_seconds=30)
+    assert c.artifact("description.md").read_text() == (
+        "The total's \"adjustment\" is ignored... Apply it to every entry. Keep the default.\n"
+    )
+    assert gates.description_gate(c).status == "PASS"
+
+
+def test_stage_failures_name_the_cause(tmp_path, monkeypatch):
+    c = initialize_fixture(tmp_path, monkeypatch)
+    (c.root / "tests" / "test.sh").unlink()
+    invoke = models.invoke
+    monkeypatch.setattr(models, "invoke", lambda *_a, **_kw: "Wrote the tests.")
+    with pytest.raises(ValueError, match="did not write test.sh"):
+        models.run_stage(c, "codex", "tests", None, (), brief="", timeout_seconds=30)
+    with pytest.raises(ValueError, match="without the JSON object"):
+        models.run_stage(c, "codex", "solution", None, (), brief="", timeout_seconds=30)
+
+    # A real child process: Codex reports its failure on stdout and ends stderr with a notice.
+    fake = tmp_path / "codex"
+    fake.write_text(
+        "#!/bin/sh\ncat >/dev/null\n"
+        "echo '{\"type\":\"turn.started\"}'\n"
+        "echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"You have hit your usage limit.\"}}'\n"
+        "echo 'WARNING: approvals are rejected.' >&2\necho '- pass --config to change this.' >&2\nexit 1\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setattr(models, "binary", lambda _provider: str(fake))
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    with pytest.raises(ValueError, match=r"codex exited 1: You have hit your usage limit\. Logs: "):
+        invoke("codex", None, "task", tmp_path, logs, writable=False, timeout_seconds=30)
+
+
+def test_upstream_search_reports_the_github_cli_error(monkeypatch):
+    from contribute import scout
+
+    monkeypatch.setattr(scout.subprocess, "run", lambda *_a, **_kw: subprocess.CompletedProcess(
+        [], 1, stdout="", stderr="HTTP 401: Bad credentials\n",
+    ))
+    with pytest.raises(RuntimeError, match="gh search failed: HTTP 401: Bad credentials"):
+        scout.search_overlap("acme/widgets", "adjust totals")

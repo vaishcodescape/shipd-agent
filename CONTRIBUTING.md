@@ -49,6 +49,17 @@ python -m twine check --strict dist/*
 | Providers | Test tool calling and structured output with an accessible model |
 | Review artifacts | Improve evidence readability and explain missing data |
 
+## Where the code lives
+
+| You want to… | Start here |
+| --- | --- |
+| Update assessment rules | [`rubric_defaults.py`](shipd-agent/review/rubric_defaults.py) and the [rubric](shipd-rubric.md) |
+| Improve prompt or run checks | [`prompt_checks.py`](shipd-agent/review/prompt_checks.py), [`agent_runs_checks.py`](shipd-agent/review/agent_runs_checks.py) |
+| Add a provider | [`llm_providers.py`](shipd-agent/review/llm_providers.py) |
+| Change reviewer behavior | [`deep.py`](shipd-agent/review/deep.py), [`evidence.py`](shipd-agent/review/evidence.py), [`graph.py`](shipd-agent/review/graph.py) |
+| Fix browser interactions | [`workflow/`](shipd-agent/workflow), [`scrape.py`](shipd-agent/review/scrape.py) |
+| Work on the Contributor MCP server | [`contribute/`](shipd-agent/contribute), starting at [`server.py`](shipd-agent/contribute/server.py) |
+
 See the [proposed roadmap](docs/roadmap.md) for larger ideas. Discuss large changes in an issue before investing in an implementation.
 
 ## Browser interaction rules

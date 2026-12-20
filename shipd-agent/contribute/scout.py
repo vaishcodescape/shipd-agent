@@ -100,6 +100,8 @@ def _default_gh_json(args: list[str]) -> Any:
         )
     except FileNotFoundError as exc:
         raise RuntimeError("GitHub CLI `gh` not found; install it and run `gh auth login`.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("GitHub did not answer in 60 seconds; retry it.") from exc
     if result.returncode != 0:
         raise RuntimeError(f"gh api {' '.join(args)} failed: {result.stderr.strip()}")
     return json.loads(result.stdout)
@@ -216,9 +218,16 @@ def search_overlap(repo: str, terms: str) -> list[dict]:
     query = " ".join(terms.split())
     if not query or len(query) > 300:
         raise ValueError("Use one to 300 characters of upstream search terms.")
-    result = subprocess.run(
-        ["gh", "search", "issues", "--include-prs", "--repo", slug, "--limit", "20",
-         "--json", "title,state,url,number", "--", query],
-        check=True, capture_output=True, text=True, timeout=60,
-    )
+    try:
+        result = subprocess.run(
+            ["gh", "search", "issues", "--include-prs", "--repo", slug, "--limit", "20",
+             "--json", "title,state,url,number", "--", query],
+            capture_output=True, text=True, timeout=60,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("GitHub CLI `gh` not found; install it and run `gh auth login`.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("GitHub search timed out; retry it.") from exc
+    if result.returncode != 0:
+        raise RuntimeError(f"gh search failed: {result.stderr.strip()[-600:]}")
     return json.loads(result.stdout)

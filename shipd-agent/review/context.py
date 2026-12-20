@@ -107,6 +107,8 @@ def get_git_commit(repo_path: Path) -> str | None:
             cwd=repo_path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )

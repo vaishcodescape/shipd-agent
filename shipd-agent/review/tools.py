@@ -118,7 +118,10 @@ def make_review_tools(
         return source + (numbered or "(empty file)") + more
 
     def list_directory(path: str = ".", max_depth: int = 2) -> str:
-        root = _safe_path(repo_path, path)
+        try:
+            root = _safe_path(repo_path, path)
+        except ValueError as exc:
+            return f"Error: {exc}"
         if not root.is_dir():
             return f"Error: not a directory: {path}"
         lines: list[str] = []
@@ -169,6 +172,8 @@ def make_review_tools(
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             if result.returncode in (0, 1):
@@ -267,6 +272,8 @@ def make_review_tools(
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=True,
             ).stdout.strip()
@@ -275,6 +282,8 @@ def make_review_tools(
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=True,
             ).stdout.strip()
@@ -283,6 +292,8 @@ def make_review_tools(
                 cwd=repo_path,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=True,
             ).stdout.strip()
