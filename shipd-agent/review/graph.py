@@ -1216,6 +1216,26 @@ def _cap_bands_to_deterministic(
     return review.band_ratings.model_copy(update=band_updates), reasons
 
 
+def _blocking_feedback_lines(findings: list[Finding], feedback: str, *, limit: int = 5) -> list[str]:
+    """Author-note lines for the findings that block approval.
+
+    Only the decision, the bands and the author note are posted. A verdict a
+    guard changed must therefore carry its reason in the note itself, or the
+    author gets Request Changes under feedback that still reads as approval.
+    """
+    lines: list[str] = []
+    known = feedback.lower()
+    for finding in findings:
+        title = finding.finding.strip().rstrip(".")
+        if finding.severity not in SEVERITY_BLOCK_APPROVE or not title or title.lower() in known:
+            continue
+        fix = finding.suggested_fix.strip()
+        line = f"{title}. {fix}" if fix else f"{title}."
+        if line not in lines:
+            lines.append(line)
+    return lines[:limit]
+
+
 def _apply_rubric_guards(review: ReviewResult, state: ReviewState) -> ReviewResult:
     updates: dict[str, Any] = {}
     reasons: list[str] = []
@@ -1273,6 +1293,12 @@ def _apply_rubric_guards(review: ReviewResult, state: ReviewState) -> ReviewResu
         updates["recommendation_summary"] = f"{guard_note}. {summary}"
         internal = review.internal_notes
         updates["internal_notes"] = (internal + "\n" + guard_note).strip()
+
+    if updates.get("decision") == "request_changes" and review.decision == "approve":
+        feedback = review.contributor_feedback.strip()
+        lines = _blocking_feedback_lines(review.findings, feedback)
+        if lines:
+            updates["contributor_feedback"] = "\n".join([feedback, "Changes requested:", *lines]).strip()
 
     if updates:
         return review.model_copy(update=updates)
@@ -1360,13 +1386,13 @@ def auto_review_node(state: ReviewState) -> dict:
             merged.append(finding)
     updates: dict[str, Any] = {"phase_results": phases, "findings": merged}
     if phase.status == "FAIL":
+        # The predictions themselves, not a pointer to a findings list the
+        # author never sees.
         feedback = review.contributor_feedback.strip()
-        line = (
-            "Predicted Auto Review issues are listed as \"Auto Review prediction\" "
-            "findings. They are a prediction, not Shipd's Auto Review verdict."
-        )
-        if line not in feedback:
-            updates["contributor_feedback"] = f"{feedback}\n{line}".strip()
+        lines = _blocking_feedback_lines(findings, feedback)
+        note = "These are predictions, not Shipd's Auto Review verdict."
+        if lines and note not in feedback:
+            updates["contributor_feedback"] = "\n".join([feedback, *lines, note]).strip()
     review = review.model_copy(update=updates)
     # This stage runs after scoring, so its findings have no earlier ledger
     # report. Keep them in authoritative state for validate's reconciliation.

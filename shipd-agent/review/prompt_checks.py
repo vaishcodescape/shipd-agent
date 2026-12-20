@@ -142,7 +142,8 @@ def platform_too_many_requirements_flag(holistic_text: str) -> str | None:
 
 _EM_DASH_RE = re.compile(r"—|–|(?:\s--\s)")
 _URL_RE = re.compile(r"https?://|www\.\w", re.I)
-_BLANK_RUN_RE = re.compile(r"(?:[ \t]*\n){4,}")
+# Four blank lines: the newline that ends a text line, then four empty ones.
+_BLANK_RUN_RE = re.compile(r"\n(?:[ \t]*\n){4,}")
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7F]")
 
 

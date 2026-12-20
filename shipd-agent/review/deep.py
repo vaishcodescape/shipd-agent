@@ -26,6 +26,9 @@ class ReviewBudget:
     Token usage is provider-reported and checked before the next model call;
     already running calls can exceed the threshold. Provider-internal retries
     remain governed by the model client's retry policy.
+
+    The token cap stops evidence gathering only. Final scoring keeps its two
+    reserved calls: refusing them would discard everything already paid for.
     """
 
     def __init__(self, explore_calls: int, recheck_calls: int, max_tokens: int):
@@ -41,7 +44,7 @@ class ReviewBudget:
 
     def callback(self, *, recheck: bool = False, finalize: bool = False) -> BudgetCallback:
         limit = self.total_limit if finalize else self.total_limit - 2 if recheck else self.explore_limit
-        return BudgetCallback(self, limit)
+        return BudgetCallback(self, limit, enforce_tokens=not finalize)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -55,9 +58,10 @@ class BudgetCallback(BaseCallbackHandler):
     raise_error = True
     run_inline = True
 
-    def __init__(self, budget: ReviewBudget, limit: int):
+    def __init__(self, budget: ReviewBudget, limit: int, *, enforce_tokens: bool = True):
         self.budget = budget
         self.limit = limit
+        self.enforce_tokens = enforce_tokens
 
     def on_chat_model_start(self, serialized: dict, messages: list, *, run_id: Any, **kwargs: Any) -> None:
         with self.budget._lock:
@@ -65,7 +69,7 @@ class BudgetCallback(BaseCallbackHandler):
                 return
             if len(self.budget._started) >= self.limit:
                 raise ReviewBudgetExceeded(f"Review model-call budget reached ({self.limit}).")
-            if self.budget.max_tokens > 0 and self.budget.tokens >= self.budget.max_tokens:
+            if self.enforce_tokens and 0 < self.budget.max_tokens <= self.budget.tokens:
                 raise ReviewBudgetExceeded("Review reported-token budget reached.")
             self.budget._started.add(run_id)
 

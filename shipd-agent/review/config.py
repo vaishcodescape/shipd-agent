@@ -206,6 +206,22 @@ def expected_agent_models_from_env(*, per_agent: bool = True) -> dict[str, str]:
     return models
 
 
+def _number_env(name: str, default: str) -> str:
+    """A numeric setting as text: the default when unset or left blank.
+
+    A value that is not a number fails here with the variable's name. Left to
+    int(), it would stop every review with a bare "invalid literal" error.
+    """
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        float(value)
+    except ValueError:
+        raise ValueError(f"{name}={value!r} is not a number. Fix it in .env or unset it.") from None
+    return value
+
+
 def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
     """Load review settings from .env and environment."""
     load_dotenv(REPO_ROOT / ".env")
@@ -227,65 +243,65 @@ def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
         llm_base_url=os.getenv("REVIEW_LLM_BASE_URL", "").strip(),
         llm_reasoning_effort=os.getenv("REVIEW_REASONING_EFFORT", "").strip().lower(),
         llm_structured_output_method=_structured_output_method_from_env(),
-        llm_timeout_s=float(os.getenv("REVIEW_LLM_TIMEOUT_S", str(DEFAULT_LLM_TIMEOUT_S))),
-        llm_max_retries=int(os.getenv("REVIEW_LLM_MAX_RETRIES", str(DEFAULT_LLM_MAX_RETRIES))),
+        llm_timeout_s=float(_number_env("REVIEW_LLM_TIMEOUT_S", str(DEFAULT_LLM_TIMEOUT_S))),
+        llm_max_retries=int(_number_env("REVIEW_LLM_MAX_RETRIES", str(DEFAULT_LLM_MAX_RETRIES))),
         review_phase0=os.getenv("REVIEW_PHASE0", "full").strip().lower(),
         review_phase0_test_timeout=int(
-            os.getenv("REVIEW_PHASE0_TEST_TIMEOUT", "600")
+            _number_env("REVIEW_PHASE0_TEST_TIMEOUT", "600")
         ),
         review_phase0_docker_build_timeout=int(
-            os.getenv("REVIEW_PHASE0_DOCKER_BUILD_TIMEOUT", "600")
+            _number_env("REVIEW_PHASE0_DOCKER_BUILD_TIMEOUT", "600")
         ),
         review_dry_run=dry_run,
-        review_max_total_tokens=int(os.getenv("REVIEW_MAX_TOTAL_TOKENS", "200000")),
+        review_max_total_tokens=int(_number_env("REVIEW_MAX_TOTAL_TOKENS", "200000")),
         review_max_tool_steps=int(
-            os.getenv("REVIEW_MAX_TOOL_STEPS", str(DEFAULT_REVIEW_MAX_TOOL_STEPS))
+            _number_env("REVIEW_MAX_TOOL_STEPS", str(DEFAULT_REVIEW_MAX_TOOL_STEPS))
         ),
-        review_rubric_max_chars=int(os.getenv("REVIEW_RUBRIC_MAX_CHARS", "16000")),
+        review_rubric_max_chars=int(_number_env("REVIEW_RUBRIC_MAX_CHARS", "16000")),
         review_tool_read_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_TOOL_READ_MAX_CHARS",
                 str(DEFAULT_REVIEW_TOOL_READ_MAX_CHARS),
             )
         ),
         review_phase0_log_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_PHASE0_LOG_MAX_CHARS",
                 str(DEFAULT_REVIEW_PHASE0_LOG_MAX_CHARS),
             )
         ),
         review_explore_transcript_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_EXPLORE_TRANSCRIPT_MAX_CHARS",
                 str(DEFAULT_REVIEW_EXPLORE_TRANSCRIPT_MAX_CHARS),
             )
         ),
         review_tool_output_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_TOOL_OUTPUT_MAX_CHARS",
                 str(DEFAULT_REVIEW_TOOL_OUTPUT_MAX_CHARS),
             )
         ),
         review_scrape_panel_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_SCRAPE_PANEL_MAX_CHARS",
                 str(DEFAULT_REVIEW_SCRAPE_PANEL_MAX_CHARS),
             )
         ),
         review_finalize_payload_max_chars=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_FINALIZE_PAYLOAD_MAX_CHARS",
                 str(DEFAULT_REVIEW_FINALIZE_PAYLOAD_MAX_CHARS),
             )
         ),
         review_explore_max_output_tokens=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_EXPLORE_MAX_OUTPUT_TOKENS",
                 str(DEFAULT_REVIEW_EXPLORE_MAX_OUTPUT_TOKENS),
             )
         ),
         review_finalize_max_output_tokens=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_FINALIZE_MAX_OUTPUT_TOKENS",
                 str(DEFAULT_REVIEW_FINALIZE_MAX_OUTPUT_TOKENS),
             )
@@ -297,7 +313,7 @@ def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
             )
         ),
         review_coverage_recheck_max_steps=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_COVERAGE_RECHECK_MAX_STEPS",
                 str(DEFAULT_REVIEW_COVERAGE_RECHECK_MAX_STEPS),
             )
@@ -309,52 +325,52 @@ def get_review_config(*, dry_run_override: bool | None = None) -> ReviewConfig:
         ),
         rubric_path=str(REPO_ROOT / "shipd-rubric.md"),
         olympus_min_loc=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_OLYMPUS_MIN_LOC",
                 os.getenv("REVIEW_OLYMPUS_MAX_LOC", str(OLYMPUS_MIN_EFFECTIVE_LOC)),
             )
         ),
         mars_min_loc=int(
-            os.getenv("REVIEW_MARS_MIN_LOC", str(MARS_MIN_EFFECTIVE_LOC))
+            _number_env("REVIEW_MARS_MIN_LOC", str(MARS_MIN_EFFECTIVE_LOC))
         ),
         mars_max_loc=int(
-            os.getenv("REVIEW_MARS_MAX_LOC", str(MARS_MAX_EFFECTIVE_LOC))
+            _number_env("REVIEW_MARS_MAX_LOC", str(MARS_MAX_EFFECTIVE_LOC))
         ),
         max_prompt_words=int(
-            os.getenv("REVIEW_MAX_PROMPT_WORDS", str(MAX_PROMPT_WORDS))
+            _number_env("REVIEW_MAX_PROMPT_WORDS", str(MAX_PROMPT_WORDS))
         ),
         max_prompt_requirements=int(
-            os.getenv("REVIEW_MAX_PROMPT_REQUIREMENTS", str(MAX_PROMPT_REQUIREMENTS))
+            _number_env("REVIEW_MAX_PROMPT_REQUIREMENTS", str(MAX_PROMPT_REQUIREMENTS))
         ),
         min_unhinted_runs=int(
-            os.getenv("REVIEW_MIN_UNHINTED_RUNS", str(MIN_UNHINTED_RUNS))
+            _number_env("REVIEW_MIN_UNHINTED_RUNS", str(MIN_UNHINTED_RUNS))
         ),
         max_solve_rate=float(
-            os.getenv("REVIEW_MAX_SOLVE_RATE", str(MAX_SOLVE_RATE))
+            _number_env("REVIEW_MAX_SOLVE_RATE", str(MAX_SOLVE_RATE))
         ),
         nova_min_sequence_tokens=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_NOVA_MIN_SEQUENCE_TOKENS",
                 str(NOVA_MIN_AVG_SEQUENCE_TOKENS),
             )
         ),
         nova_payout_sequence_cap=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_NOVA_PAYOUT_SEQUENCE_CAP",
                 str(NOVA_PAYOUT_SEQUENCE_CAP),
             )
         ),
         max_cheat_rate=float(
-            os.getenv("REVIEW_MAX_CHEAT_RATE", str(MAX_CHEAT_RATE))
+            _number_env("REVIEW_MAX_CHEAT_RATE", str(MAX_CHEAT_RATE))
         ),
         flakiness_repeats=int(
-            os.getenv("REVIEW_FLAKINESS_REPEATS", str(FLAKINESS_REPEATS))
+            _number_env("REVIEW_FLAKINESS_REPEATS", str(FLAKINESS_REPEATS))
         ),
         expected_agent_models=expected_agent_models_from_env(),
         review_auto_review=_truthy(os.getenv("REVIEW_AUTO_REVIEW", "1")),
         review_auto_review_model=resolve_auto_review_model(provider, review_model),
         review_auto_review_max_output_tokens=int(
-            os.getenv(
+            _number_env(
                 "REVIEW_AUTO_REVIEW_MAX_OUTPUT_TOKENS",
                 str(DEFAULT_REVIEW_AUTO_REVIEW_MAX_OUTPUT_TOKENS),
             )

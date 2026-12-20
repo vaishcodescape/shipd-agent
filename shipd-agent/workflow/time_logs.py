@@ -12,7 +12,6 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 from stats import session_stats
 from auth import (
     AUTH_STATE_PATH,
-    REVIEWS_URL,
     AuthConfig,
     ensure_signed_in,
     goto_page,
@@ -195,12 +194,18 @@ def clock_out(page: Page, message: str = "", *, quest: str = "olympus") -> bool:
     return True
 
 
-def return_to_reviews(page: Page) -> None:
+def reviews_url(quest: str) -> str:
+    return f"https://shipd.ai/quests/{parse_quest(quest)}/reviews"
+
+
+def return_to_reviews(page: Page, quest: str = "olympus") -> None:
     back_link = page.get_by_role("link", name="Back to Reviews")
     if back_link.count() and back_link.first.is_visible():
         back_link.first.click()
     else:
-        goto_page(page, REVIEWS_URL)
+        # The fallback must stay on the quest being reviewed: the Olympus
+        # deck would hand a Mars run an Olympus submission.
+        goto_page(page, reviews_url(quest))
 
     try:
         page.wait_for_url("**/reviews**", timeout=10_000, wait_until="commit")
@@ -236,7 +241,7 @@ def run_clock_in(
 
         wait_for_time_logs(page)
         clock_in(page, quest)
-        return_to_reviews(page)
+        return_to_reviews(page, quest)
         context.storage_state(path=str(auth_state_path))
 
 

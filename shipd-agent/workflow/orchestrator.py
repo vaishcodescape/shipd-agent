@@ -42,6 +42,7 @@ from workflow.review import (
     clone_submission_locally,
     extract_setup_script,
     reserve_and_open_review,
+    resolve_clone_directory,
 )
 from workflow.cleanup import (
     cleanup_after_review_enabled,
@@ -125,6 +126,34 @@ class PhaseTracker:
             raise
 
 
+def _cleanup_failed_clone(
+    setup_script: str,
+    clone_root: Path,
+    *,
+    docker_state_before,
+    log_file: Path | None,
+) -> None:
+    """Remove what a Quick Setup that failed part-way left behind."""
+    try:
+        name = resolve_clone_directory(setup_script)
+        leftover = clone_root / name if name else None
+        # Same containment rule as the clone step: only a real directory
+        # directly inside the clone root is ours to remove.
+        if leftover is not None and (
+            leftover.is_symlink()
+            or not leftover.is_dir()
+            or leftover.resolve().parent != clone_root.resolve()
+        ):
+            leftover = None
+        cleanup_submission_artifacts(
+            leftover,
+            docker_state_before=docker_state_before,
+            log=lambda message: log_message(message, log_file=log_file),
+        )
+    except Exception as exc:
+        log_message(f"WARNING: Cleanup after failed Quick Setup failed: {exc}", log_file=log_file)
+
+
 def _clock_out_in_session(
     page,
     *,
@@ -134,13 +163,16 @@ def _clock_out_in_session(
     context,
     auth_state_path: Path,
 ) -> None:
-    """Clock out on Shipd using the active browser session."""
-    message = session_stats.format_clock_out_message()
-    if not message.strip():
-        phases.skip("clock_out", "no-reviews")
-        return
+    """Clock out on Shipd using the active browser session.
 
-    log_message(f"Clock-out message:\n{message}", log_file=log_file)
+    The clock is stopped even when no review finished: a failed run has
+    already clocked in, and skipping this would leave the clock running.
+    """
+    message = session_stats.format_clock_out_message()
+    if message.strip():
+        log_message(f"Clock-out message:\n{message}", log_file=log_file)
+    else:
+        log_message("No completed reviews; stopping the clock without a note.", log_file=log_file)
     with phases.step("clock_out"):
         logs_url = time_logs_url(quest)
         if f"/quests/{quest}/time-logs" not in page.url:
@@ -229,7 +261,7 @@ def run_workflow(
                 with phases.step("clock_in"):
                     wait_for_time_logs(page)
                     clock_in(page, quest)
-                    return_to_reviews(page)
+                    return_to_reviews(page, quest)
 
                 with phases.step("reserve"):
                     reserve_and_open_review(page)
@@ -240,10 +272,21 @@ def run_workflow(
                         docker_state_before = snapshot_docker_state()
                     with phases.step("clone"):
                         setup_script = extract_setup_script(page)
-                        cloned_path = clone_submission_locally(
-                            setup_script,
-                            clone_dir=clone_dir or (REPO_ROOT / "submissions"),
-                        )
+                        clone_root = clone_dir or (REPO_ROOT / "submissions")
+                        try:
+                            cloned_path = clone_submission_locally(
+                                setup_script,
+                                clone_dir=clone_root,
+                            )
+                        except Exception:
+                            if do_cleanup:
+                                _cleanup_failed_clone(
+                                    setup_script,
+                                    clone_root,
+                                    docker_state_before=docker_state_before,
+                                    log_file=log_file,
+                                )
+                            raise
                         log_message(
                             f"Cloned submission to {cloned_path}.",
                             log_file=log_file,
@@ -315,12 +358,6 @@ def run_workflow(
                                         f"{review_result.get('recommendation_summary', '')}",
                                         log_file=log_file,
                                     )
-                                    session_stats.record_decision(
-                                        review_result["decision"],
-                                        repo_path=cloned_path,
-                                        review_url=review_url,
-                                        quest=quest,
-                                    )
                                     bundle_path = save_review_bundle(
                                         review_result,
                                         review_url=review_url,
@@ -354,15 +391,24 @@ def run_workflow(
                                         review_url=review_url,
                                     )
                                     if not confirmed:
-                                        log_message(
-                                            "WARNING: Submission not confirmed — "
-                                            "verify manually on Shipd.",
-                                            log_file=log_file,
+                                        raise RuntimeError(
+                                            "Submission not confirmed. Check the review on "
+                                            "Shipd before retrying."
                                         )
                             elif submit:
                                 phases.skip("submit", "review-failed")
                             else:
                                 phases.skip("submit", "not-requested")
+
+                            # Counted only now: a failed or unconfirmed submit
+                            # raises above and is recorded as a failure instead.
+                            if review_result and not review_error:
+                                session_stats.record_decision(
+                                    review_result["decision"],
+                                    repo_path=cloned_path,
+                                    review_url=review_url,
+                                    quest=quest,
+                                )
 
                             if review_error and review_attempted:
                                 raise ReviewAgentError(review_error)
@@ -499,6 +545,12 @@ def _prepare_watch_batch(
             raise RuntimeError(
                 "Incompatible resume state — use --fresh to start a new batch."
             )
+        if int(active["max_runs"]) != int(max_runs):
+            log_message(
+                f"NOTE: resuming the saved batch of {active['max_runs']} runs; "
+                f"--max-runs {max_runs} applies only to a new batch (--fresh).",
+                log_file=log_file,
+            )
         log_message(watch_batch.format_resume_message(active), log_file=log_file)
         return int(active["max_runs"]), active
 
@@ -520,13 +572,11 @@ def run_clock_out(
 ) -> None:
     """Open a browser session, stop the Shipd clock, and post session notes."""
     message = session_stats.format_clock_out_message()
-    if not message.strip():
-        log_message("No completed reviews; skipping clock out.", log_file=log_file)
-        log_phase("clock_out", "skip:no-reviews", log_file=log_file)
-        return
-
     log_phase("clock_out", "start", log_file=log_file)
-    log_message(f"Clock-out message:\n{message}", log_file=log_file)
+    if message.strip():
+        log_message(f"Clock-out message:\n{message}", log_file=log_file)
+    else:
+        log_message("No completed reviews; stopping the clock without a note.", log_file=log_file)
 
     try:
         with managed_browser(
@@ -723,15 +773,15 @@ def run_watch_loop(
         watcher.restore()
         log_message("Watch mode stopped.", log_file=log_file)
         log_message(session_stats.format_summary_log(), log_file=log_file)
-        if batch_complete or max_runs is None:
-            run_clock_out(
-                quest=quest,
-                config=config,
-                headless=headless,
-                auth_state_path=auth_state_path,
-                log_file=log_file,
-            )
-        else:
+        # A paused batch stops the clock too; the next run clocks in again.
+        run_clock_out(
+            quest=quest,
+            config=config,
+            headless=headless,
+            auth_state_path=auth_state_path,
+            log_file=log_file,
+        )
+        if not batch_complete and max_runs is not None:
             active = watch_batch.get_active_batch()
             if active is not None:
                 log_message(
@@ -873,14 +923,21 @@ def parse_args() -> argparse.Namespace:
 
 
 def _should_reset_session(*, watch: bool, fresh: bool) -> bool:
+    """Whether to start the session counters from zero.
+
+    A paused batch keeps its counters, also across a single run in between:
+    its clock-out note and cooldown milestones count from them.
+    """
+    del watch  # A paused batch decides, whichever mode this run uses.
     if fresh:
         return True
-    if watch and watch_batch.get_active_batch() is not None:
-        return False
-    return True
+    return watch_batch.get_active_batch() is None
 
 
 def main() -> int:
+    # Loads .env first: the argument defaults (WATCH_*), SHIPD_FRESH and
+    # LOG_FILE below are all read from the environment.
+    config = load_auth_config()
     args = parse_args()
     fresh = args.fresh or os.getenv("SHIPD_FRESH", "").strip() == "1"
     if fresh:
@@ -888,18 +945,20 @@ def main() -> int:
     if _should_reset_session(watch=args.watch, fresh=fresh):
         session_stats.reset_session()
 
-    config = load_auth_config()
-
     submissions_dir = os.getenv("SUBMISSIONS_DIR", "").strip()
     default_clone_dir = (
         Path(submissions_dir) if submissions_dir else REPO_ROOT / "submissions"
     )
 
     log_file = args.log_file
-    if log_file is None:
+    # ./run.sh tees every line into the run log itself; writing LOG_FILE here
+    # as well would start a second log relative to this process's directory.
+    if log_file is None and os.getenv("SHIPD_LAUNCHER", "") != "1":
         log_path = os.getenv("LOG_FILE", "").strip()
         if log_path:
             log_file = Path(log_path)
+            if not log_file.is_absolute():
+                log_file = REPO_ROOT / log_file
 
     if not args.foreground_priority and not args.headed:
         background_priority()

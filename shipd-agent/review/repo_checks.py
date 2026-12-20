@@ -48,6 +48,8 @@ def _origin(repo_path: Path) -> str:
             cwd=repo_path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if top.returncode != 0 or Path(top.stdout.strip()).resolve() != repo_path:
@@ -57,6 +59,8 @@ def _origin(repo_path: Path) -> str:
             cwd=repo_path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -95,6 +99,8 @@ def fetch_repo_metadata(slug: str) -> RepoMetadata:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

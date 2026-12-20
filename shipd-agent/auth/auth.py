@@ -67,9 +67,11 @@ IMAP_PASSWORD_KEY = "shipd-imap-app-password"
 def stored_imap_password() -> str:
     try:
         from review.credentials import CredentialStoreError, get_stored_key
-
+    except ImportError:
+        return ""
+    try:
         found = get_stored_key(IMAP_PASSWORD_KEY)
-    except (ImportError, CredentialStoreError):
+    except CredentialStoreError:
         return ""
     return found.value if found else ""
 
@@ -232,12 +234,28 @@ def extract_otp_from_message(msg: Message, *, otp_sender: str) -> str | None:
     sender = _decode_header_value(msg.get("From", ""))
     body = _message_body(msg)
     haystack = f"{subject}\n{sender}\n{body}"
+    *labelled, any_six_digits = OTP_PATTERNS
 
-    for pattern in OTP_PATTERNS:
+    for pattern in labelled:
         match = pattern.search(haystack)
         if match:
             return match.group(1)
+    # The bare six-digit fallback only reads text a person would see, body
+    # first: raw HTML holds colours such as #111827, and a subject can carry
+    # a request number.
+    for text in (_visible_text(body), subject):
+        match = any_six_digits.search(text)
+        if match:
+            return match.group(1)
     return None
+
+
+_HIDDEN_HTML_RE = re.compile(r"<(style|script|head)\b.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_HTML_NOISE_RE = re.compile(r"<[^>]*>|&#x?[0-9a-fA-F]+;|#[0-9a-fA-F]{6}\b")
+
+
+def _visible_text(body: str) -> str:
+    return _HTML_NOISE_RE.sub(" ", _HIDDEN_HTML_RE.sub(" ", body))
 
 
 def _imap_since_date(since_epoch: float) -> str:
@@ -249,8 +267,16 @@ def _message_received_epoch(msg: Message) -> float | None:
     if not date_header:
         return None
     try:
-        return parsedate_to_datetime(date_header).timestamp()
+        received = parsedate_to_datetime(date_header)
     except (TypeError, ValueError, OverflowError):
+        return None
+    # "-0000" parses as a naive datetime, which timestamp() would read as local
+    # time and place hours in the past east of UTC. RFC 5322 means UTC.
+    if received.tzinfo is None:
+        received = received.replace(tzinfo=timezone.utc)
+    try:
+        return received.timestamp()
+    except (ValueError, OverflowError):
         return None
 
 

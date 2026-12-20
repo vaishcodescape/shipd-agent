@@ -19,6 +19,16 @@ from review.docker_tests import (
 )
 from review.rubric_defaults import FLAKINESS_REPEATS
 from review.schemas import Finding, PhaseResult
+from review.token_budget import truncate_text
+
+# Exit codes that mean the command never ran to a verdict: timed out, docker
+# run itself failed, not executable, not found.
+DID_NOT_RUN_CODES = frozenset({124, 125, 126, 127})
+
+
+def _output_evidence(output: str) -> str:
+    """Head and tail of a run's output: test runners print the failure last."""
+    return truncate_text(output, 2000, label="output")
 
 DEFAULT_TEST_TIMEOUT_SEC = 600
 
@@ -41,6 +51,8 @@ def _run_git(args: list[str], repo_path: Path) -> tuple[int, str]:
             cwd=repo_path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
@@ -151,6 +163,8 @@ def _run_test_sh(
             cwd=repo_path,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -362,7 +376,7 @@ def run_phase0_tests(
                         phase="0",
                         severity="BLOCKER",
                         finding="Docker build failed for Phase 0 verification",
-                        evidence=build_log[:2000],
+                        evidence=_output_evidence(build_log),
                         suggested_fix=(
                             "Fix Dockerfile so the image builds cleanly; "
                             "dependencies must install at build time."
@@ -392,7 +406,7 @@ def run_phase0_tests(
                         phase="0",
                         severity="BLOCKER",
                         finding="test.sh base FAIL without solution (expected PASS)",
-                        evidence=base_out[:2000],
+                        evidence=_output_evidence(base_out),
                         suggested_fix="Fix base test harness or repo regression.",
                     )
                 )
@@ -415,14 +429,29 @@ def run_phase0_tests(
             new_xml_ok, new_xml_msg = _validate_junit_xml(new_xml)
             log_lines.append(f"  {new_xml_msg}")
 
-            if new_code == 0:
+            if new_code in DID_NOT_RUN_CODES:
+                # Not the expected failure: nothing shows the new tests ran.
+                critical_fail = True
+                findings.append(
+                    Finding(
+                        phase="0",
+                        severity="BLOCKER",
+                        finding=f"test.sh new did not run to completion without solution (exit {new_code})",
+                        evidence=_output_evidence(new_out),
+                        suggested_fix=(
+                            "The new tests must run and fail on the missing behaviour. "
+                            "A timeout or a missing command is not that failure."
+                        ),
+                    )
+                )
+            elif new_code == 0:
                 critical_fail = True
                 findings.append(
                     Finding(
                         phase="0",
                         severity="BLOCKER",
                         finding="test.sh new PASS without solution (expected FAIL)",
-                        evidence=new_out[:2000],
+                        evidence=_output_evidence(new_out),
                         suggested_fix=(
                             "New tests must fail before the solution is applied "
                             "(missing behaviour, not harness breakage)."
@@ -474,7 +503,7 @@ def run_phase0_tests(
                                     phase="0",
                                     severity="BLOCKER",
                                     finding=f"test.sh {mode} FAIL with solution (expected PASS)",
-                                    evidence=out[:2000],
+                                    evidence=_output_evidence(out),
                                     suggested_fix="Fix solution or test harness so all tests pass.",
                                 )
                             )

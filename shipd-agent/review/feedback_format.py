@@ -37,17 +37,33 @@ def _compact_line(line: str, *, max_len: int = _MAX_LINE_LEN) -> str:
     return line
 
 
+_BAND_LINE_RE = re.compile(r"^(problem|tests|solution)\s*\(\d/3\):\s*", re.IGNORECASE)
+
+
+def _split_band(line: str) -> tuple[str, str]:
+    """(band label or "", the text after a "Label (n/3):" prefix)."""
+    match = _BAND_LINE_RE.match(line.strip())
+    return (match.group(1).lower(), line.strip()[match.end():]) if match else ("", line)
+
+
 def _is_duplicate(candidate: str, existing: list[str]) -> bool:
-    norm_c = _normalize_text(candidate)
+    band_c, text_c = _split_band(candidate)
+    norm_c = _normalize_text(text_c)
     if not norm_c:
         return True
 
-    words_c = _word_set(candidate)
+    words_c = _word_set(text_c)
     for line in existing:
-        norm_e = _normalize_text(line)
+        band_e, text_e = _split_band(line)
+        # Notes on different bands are separate points, however alike they read.
+        if band_c and band_e and band_c != band_e:
+            continue
+        norm_e = _normalize_text(text_e)
+        if not norm_e:
+            continue
         if norm_c in norm_e or norm_e in norm_c:
             return True
-        words_e = _word_set(line)
+        words_e = _word_set(text_e)
         if not words_e or not words_c:
             continue
         overlap = len(words_c & words_e) / min(len(words_c), len(words_e))

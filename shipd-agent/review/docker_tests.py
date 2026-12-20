@@ -164,6 +164,8 @@ def _default_run_cmd(
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=docker_env() if args and args[0] == "docker" else None,
         )
@@ -297,12 +299,27 @@ def plan_docker_build(
     return [
         "docker",
         "build",
+        *_platform_args(dockerfile),
         "-t",
         tag,
         "-f",
         str(dockerfile),
         str(context),
     ]
+
+
+# The Olympus base images are published for linux/amd64 only, which is also
+# what Shipd runs. Without the flag an arm64 host (Apple Silicon) finds no
+# matching manifest and every such build fails.
+_AMD64_ONLY_BASE_RE = re.compile(r"^\s*FROM\s+\S*olympus-base-", re.I | re.M)
+
+
+def _platform_args(dockerfile: Path) -> list[str]:
+    try:
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return ["--platform", "linux/amd64"] if _AMD64_ONLY_BASE_RE.search(text) else []
 
 
 def plan_docker_run_test_sh(
@@ -442,9 +459,17 @@ def run_test_sh_in_docker(
         f"timeout {run_timeout}s)",
         category="phase0",
     )
+    # Named so a timed-out run can be removed: the timeout kills only the
+    # docker client, and the container would keep writing into the mounted repo.
+    container = f"{tag}-{mode}-{uuid.uuid4().hex[:8]}" if layout.kind != "compose" else ""
+    if container:
+        position = run_argv.index("--rm") + 1
+        run_argv[position:position] = ["--name", container]
     started = time.monotonic()
     code, output = run_cmd(run_argv, cwd=repo_path, timeout=run_timeout)
     elapsed = time.monotonic() - started
+    if code == 124 and container:
+        run_cmd(["docker", "rm", "-f", container], timeout=30)
     log_activity(
         f"./test.sh {mode} finished in {elapsed:.1f}s → exit {code}",
         category="phase0",

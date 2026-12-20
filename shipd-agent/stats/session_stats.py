@@ -62,9 +62,11 @@ def _load() -> dict[str, Any]:
             return _empty_stats()
         if not isinstance(data, dict):
             return _empty_stats()
-        data.setdefault("counts", _empty_stats()["counts"])
-        data.setdefault("reviews", [])
-        per_quest = data.setdefault("per_quest", {})
+        empty = _empty_stats()
+        for key in ("counts", "reviews", "per_quest"):
+            if not isinstance(data.get(key), type(empty[key])):
+                data[key] = empty[key]
+        per_quest = data["per_quest"]
         for quest in VALID_QUESTS:
             per_quest.setdefault(quest, _empty_quest_counts())
         return data

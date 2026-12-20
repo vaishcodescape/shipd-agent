@@ -83,7 +83,7 @@ See [`.env.example`](../.env.example) for all settings. Start with one review an
 | --- | --- |
 | `REVIEW_MAX_TOOL_STEPS` | Shared model calls across the reviewer and workers (legacy variable name; default 15) |
 | `REVIEW_COVERAGE_RECHECK_MAX_STEPS` | Additional shared model calls for missing phase reports (default 6); two more calls are reserved for final scoring and retry |
-| `REVIEW_MAX_TOTAL_TOKENS` | Stop new calls once provider-reported review usage reaches the limit (default 200,000); in-flight calls can overshoot |
+| `REVIEW_MAX_TOTAL_TOKENS` | Stop evidence gathering once provider-reported review usage reaches the limit (default 200,000). In-flight calls can overshoot, and the final scoring calls still run so the review is not lost |
 | `REVIEW_EXPLORE_MAX_OUTPUT_TOKENS` | Cap exploration output per call |
 | `REVIEW_FINALIZE_MAX_OUTPUT_TOKENS` | Cap finalization output per call |
 | `REVIEW_AUTO_REVIEW` | Run the Auto Review prediction stage (default 1; 0 turns it off). It gets two calls of its own on top of the shared budget, under the same token limit |
@@ -91,12 +91,13 @@ See [`.env.example`](../.env.example) for all settings. Start with one review an
 | `REVIEW_PHASE0_TEST_TIMEOUT` | Bound each test invocation |
 | `REVIEW_PHASE0_DOCKER_BUILD_TIMEOUT` | Bound the Docker build |
 | `CLEANUP_AFTER_REVIEW=0` | Keep cloned repositories and Docker artifacts |
+| `QUICK_SETUP_TIMEOUT_SEC` | Seconds a submission's Quick Setup script may run before the review fails (default 3600) |
 
 These limits bound individual operations; they are not a monetary spending cap. LLM API usage is billed by your provider. The reviewer reads existing Nova/Vega/Orion results; it has no supported command for launching those evaluations.
 
 Olympus difficulty is at least four unhinted runs per model, one model solving at most 25% of the time, and a Nova average sequence length above 400,000 tokens. `REVIEW_FLAKINESS_REPEATS` (default 6) repeats the clean-repo run and the test-patch run after the one-shot Docker contract passes. Set it to 0 to skip those repeats. `REVIEW_AGENT_MODELS` is a JSON object of expected model names, and `REVIEW_VEGA_MODEL`, `REVIEW_ORION_MODEL`, and `REVIEW_NOVA_MODEL` override one agent each (they win over the JSON). Shipd does not publish these models; the defaults (Opus 5.5 xhigh, Sol 6.1 xhigh, Gemini 4 Argon) are guesses. The names are recorded with the review and shown to the Auto Review prediction, and are never a pass or fail.
 
-Review bundles include `review_evidence` with verified citation excerpts and `review_usage` with shared call counts, reported tokens, and missing usage. Provider-internal HTTP retries follow the client SDK policy. See the [review harness](../README.md#deep-agents-review-harness) and [validation report](deep-agents-validation.md) for details.
+Review bundles include `review_evidence` with verified citation excerpts and `review_usage` with shared call counts, reported tokens, and missing usage. Provider-internal HTTP retries follow the client SDK policy. See the [review harness](review-pipeline.md#deep-agents-harness) and [validation report](deep-agents-validation.md) for details.
 
 ## Troubleshooting
 

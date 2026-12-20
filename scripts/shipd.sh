@@ -119,6 +119,10 @@ Environment:
   env vars win over stored keys).
   SHIPD_NO_COLOR=1 or SHIPD_PLAIN=1 disables terminal colors.
 
+Contributor MCP server (author Olympus drafts from Codex, Claude Code or Cursor):
+  --setup also installs .venv/bin/shipd-contributor-mcp; register it with your
+  MCP client as described in docs/contributor-mcp.md.
+
 Examples:
   ./run.sh --setup
   ./run.sh --configure-llm             # Pick provider/models, store API key
@@ -657,7 +661,7 @@ while [[ $# -gt 0 ]]; do
         --mode)
             case "${2:-}" in
                 reviewer) shift 2 ;;
-                contributor) die "Contributor mode moved to shipd-contributor-mcp. See the Contributor MCP section of README.md." ;;
+                contributor) die "Contributor mode moved to the shipd-contributor-mcp server. See docs/contributor-mcp.md." ;;
                 *) die "--mode requires reviewer" ;;
             esac
             ;;
@@ -806,10 +810,6 @@ done
 
 init_ui
 
-if [[ "${SHIPD_FRESH:-0}" == "1" ]]; then
-    FRESH=1
-fi
-
 if [[ -z "${LOG_FILE}" ]]; then
     load_env_file "${ROOT_DIR}/.env"
     if [[ -n "${LOG_FILE:-}" ]]; then
@@ -817,13 +817,27 @@ if [[ -z "${LOG_FILE}" ]]; then
     else
         LOG_FILE="${DEFAULT_LOG_FILE}"
     fi
-elif [[ "${LOG_FILE}" != /* ]]; then
-    LOG_FILE="${ROOT_DIR}/${LOG_FILE#./}"
+else
+    # --log-file wins over LOG_FILE in .env; the rest of .env still applies.
+    CLI_LOG_FILE="${LOG_FILE}"
+    load_env_file "${ROOT_DIR}/.env"
+    LOG_FILE="${CLI_LOG_FILE}"
+    if [[ "${LOG_FILE}" != /* ]]; then
+        LOG_FILE="${ROOT_DIR}/${LOG_FILE#./}"
+    fi
+fi
+
+# Read after .env is loaded: the Python child sees SHIPD_FRESH=1 from .env
+# either way, and would clear a batch this script had just announced it resumes.
+if [[ "${SHIPD_FRESH:-0}" == "1" ]]; then
+    FRESH=1
 fi
 
 # shipd.sh owns the run log (it tees every streamed line); keep LOG_FILE out
 # of the Python child environment so orchestrator/activity don't double-write.
+# The child reloads .env, so SHIPD_LAUNCHER tells it to ignore LOG_FILE there.
 export -n LOG_FILE 2>/dev/null || true
+export SHIPD_LAUNCHER=1
 
 if [[ -z "${INTERVAL}" ]]; then
     INTERVAL="${WATCH_INTERVAL_SEC:-${DEFAULT_INTERVAL}}"
@@ -857,6 +871,16 @@ resolve_python() {
     fi
 }
 
+# The entry points import these first. Without them every command would end in
+# a Python traceback instead of saying what to run.
+python_deps_installed() {
+    "${PYTHON}" -c "import dotenv, playwright" >/dev/null 2>&1
+}
+
+require_python_deps() {
+    python_deps_installed || die "Python dependencies are not installed. Run: ./run.sh --setup"
+}
+
 run_setup() {
     ui_header "Shipd setup"
     log "Starting setup"
@@ -875,7 +899,8 @@ run_setup() {
     source "${VENV_DIR}/bin/activate"
 
     ui_spinner_start "Install Python dependencies"
-    if pip install -q -r "${ROOT_DIR}/requirements.txt"; then
+    # Installs the package too, which provides the shipd-contributor-mcp command.
+    if pip install -q -e "${ROOT_DIR}"; then
         ui_spinner_stop 0
         log "Dependencies installed"
     else
@@ -1068,8 +1093,13 @@ run_check() {
 
     # Provider, models and key source; the key itself is only shown masked.
     local llm_output llm_rc=0
-    llm_output="$(llm_tool status 2>&1)" || llm_rc=$?
-    log_lines "${llm_output}"
+    if ! python_deps_installed; then
+        log "WARNING: Python dependencies are not installed — run ./run.sh --setup"
+        ok=0
+    else
+        llm_output="$(llm_tool status 2>&1)" || llm_rc=$?
+        log_lines "${llm_output}"
+    fi
     if [[ "${llm_rc}" -ne 0 ]]; then
         log "WARNING: Review LLM not ready (required for --review; run ./run.sh --configure-llm)"
         ok=0
@@ -1122,6 +1152,7 @@ run_check() {
 run_status() {
     resolve_python
     activate_venv
+    require_python_deps
 
     ui_header "Shipd session status"
     log_msg "$(print_version)"
@@ -1197,13 +1228,14 @@ run_python() {
 run_python_or_log() {
     local script="$1"
     shift
-    local code=0
+    local code=0 name="${script}"
+    [[ "${script}" == "-m" ]] && name="${1:-}"
     run_python_stream "${script}" "$@" || code=$?
     if (( code == 0 )); then
-        log "Finished: ${script}"
+        log "Finished: ${name}"
         return 0
     fi
-    log "WARNING: ${script} exited with status ${code}"
+    log "WARNING: ${name} exited with status ${code}"
     return "${code}"
 }
 
@@ -1409,23 +1441,25 @@ run_separate_phase() {
 
 separate_steps_clock_out() {
     # The orchestrator clocks out on its own; separate steps must do it explicitly.
-    run_python_or_log workflow/time_logs.py --quest "${QUEST}" --clock-out \
+    run_python_or_log -m workflow.time_logs --quest "${QUEST}" --clock-out \
         || log "WARNING: Clock out failed; stop the clock manually on Shipd"
 }
 
+# Each phase runs as a module (-m). Run as a file path, workflow/ would head
+# sys.path and workflow/review.py would shadow the review package.
 run_separate_steps_cycle() {
     log "Cycle mode: separate steps"
     local cycle_ok=0 review_failed=0
 
     run_separate_phase auth "Sign in (auth/auth.py)" auth/auth.py || return 1
-    run_separate_phase clock_in "Clock in for quest ${QUEST} (workflow/time_logs.py)" workflow/time_logs.py --quest "${QUEST}" || return 1
+    run_separate_phase clock_in "Clock in for quest ${QUEST} (workflow/time_logs.py)" -m workflow.time_logs --quest "${QUEST}" || return 1
 
     local review_args=()
     [[ "${HEADED}" -eq 1 ]] && review_args+=(--headed)
     [[ "${NO_CLONE}" -eq 1 ]] && review_args+=(--no-clone)
     [[ -n "${CLONE_DIR}" ]] && review_args+=(--clone-dir "${CLONE_DIR}")
     review_args+=(--quest "${QUEST}")
-    run_separate_phase reserve "Reserve submission and clone (workflow/review.py)" workflow/review.py "${review_args[@]}" || return 1
+    run_separate_phase reserve "Reserve submission and clone (workflow/review.py)" -m workflow.review "${review_args[@]}" || return 1
 
     if [[ "${REVIEW}" -eq 1 ]]; then
         local repo_path review_url
@@ -1433,7 +1467,7 @@ run_separate_steps_cycle() {
         review_url="$(load_session_review_url)" || return 1
         log "Review target: ${repo_path}"
         log "Review URL: ${review_url}"
-        if run_separate_phase review "Autonomous review (review/agent.py)" review/agent.py "${repo_path}" --quest "${QUEST}" --review-url "${review_url}"; then
+        if run_separate_phase review "Autonomous review (review/agent.py)" -m review.agent "${repo_path}" --quest "${QUEST}" --review-url "${review_url}"; then
             :
         else
             # The caller records the failure once for the whole cycle.
@@ -1451,7 +1485,7 @@ run_separate_steps_cycle() {
         local submit_args=()
         [[ "${HEADED}" -eq 1 ]] && submit_args+=(--headed)
         submit_args+=(--quest "${QUEST}")
-        if run_separate_phase submit "Submit on Shipd (workflow/submit_from_json.py)" workflow/submit_from_json.py "${submit_args[@]}"; then
+        if run_separate_phase submit "Submit on Shipd (workflow/submit_from_json.py)" -m workflow.submit_from_json "${submit_args[@]}"; then
             # Never resubmit a stale review on a later cycle.
             rm -f "${ROOT_DIR}/reviews/pending-submit.json"
         else
@@ -1462,7 +1496,7 @@ run_separate_steps_cycle() {
     fi
 
     if [[ "${REVIEW}" -eq 1 ]] && [[ "${NO_CLEANUP}" -eq 0 ]]; then
-        if run_separate_phase cleanup "Cleanup cloned repo and Docker (workflow/cleanup.py)" workflow/cleanup.py --from-session-meta; then
+        if run_separate_phase cleanup "Cleanup cloned repo and Docker (workflow/cleanup.py)" -m workflow.cleanup --from-session-meta; then
             :
         else
             log "WARNING: Post-review cleanup failed; artifacts may remain"
@@ -1618,6 +1652,7 @@ main() {
             configure_llm|configure_auto_review|forget_llm_key)
                 resolve_python
                 activate_venv
+                require_python_deps
                 load_env_file "${ENV_FILE}"
                 apply_llm_overrides
                 if [[ "${EXTRA_ARGS[0]}" == "configure_llm" ]]; then
@@ -1635,6 +1670,7 @@ main() {
 
     resolve_python
     activate_venv
+    require_python_deps
 
     ui_header "Shipd Agent"
     log_msg "$(print_version)"
