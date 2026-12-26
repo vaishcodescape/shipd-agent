@@ -1,5 +1,10 @@
 # Deep Agents integration validation
 
+[← Back to README](../README.md) · [Review pipeline](review-pipeline.md)
+
+> [!NOTE]
+> This is a record of one validation on 2026-11-07, not the current state. Test and module counts have changed since. For current results, see [CI](https://github.com/vaishcodescape/shipd-agent/actions/workflows/ci.yml).
+
 Validated on 2026-11-07 using Python 3.14.2 and Deep Agents 0.7.34.
 
 ## Results
