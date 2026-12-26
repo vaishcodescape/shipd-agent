@@ -19,6 +19,9 @@ Configure `REVIEW_MAX_PROMPT_WORDS` and `REVIEW_MAX_PROMPT_REQUIREMENTS` in `.en
 
 ## Agent run matrix
 
+> [!NOTE]
+> **Known difference from Shipd's guide.** The rules below are what the reviewer enforces today. The Olympus guide recorded in the [author field notes](olympus-author-checks.md#docs-facts-olympus-guide-in-the-pages-learn-more-panel) on 2026-11-28 is different: Orion or Vega must solve the task, Orion in at most 25% of its runs, and every Orion solve must reach a 256K sequence. It lists no bar for Nova. Until the code changes, check phase 5 results for Olympus by hand. [Pull request 11](https://github.com/vaishcodescape/shipd-agent/pull/11) proposes an update.
+
 Each of Nova, Vega, and Orion needs at least four finished unhinted runs. More than four is allowed. Hinted runs never count. Exactly one model solves the task, at a rate above 0% and at most 25%. The other two stay at 0%.
 
 Olympus long horizon is Nova's average sequence length above 400,000 tokens. The page must label that figure as sequence length. A generic token count does not count. Averages above 400,000 raise the scope share of the reward through 500,000; that cap is reported, not a second failure. Olympus has no solution-LOC floor and no file or message median. Mars still requires a median of at least 100 LOC when that figure is shown.

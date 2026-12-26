@@ -20,7 +20,20 @@ flowchart LR
     F --> H[Submit when enabled]
 ```
 
-Deterministic checks run first and feed the LLM review. The review gathers repository evidence and produces a structured verdict. Approval guards then account for failed phases, blocking findings and low band scores, so a positive LLM summary cannot wave away a known failure.
+Deterministic checks run first and feed the LLM review. The review gathers repository evidence and produces a structured verdict. [Decision guards](#decision-guards) then account for failed phases, blocking findings and low band scores, so a positive LLM summary cannot wave away a known failure.
+
+### Checks that don't use an LLM
+
+| Phase | Check | Code |
+| --- | --- | --- |
+| 0 | Base commit, patch application, Docker build, base and new tests with and without the solution, repeats for flakiness | [`review_phases.py`](../shipd-agent/review/review_phases.py), [`docker_tests.py`](../shipd-agent/review/docker_tests.py) |
+| 1 | Prompt length and estimated number of requirements | [`prompt_checks.py`](../shipd-agent/review/prompt_checks.py) |
+| 2, 3 | Dockerfile, `test.sh` and test patch rules | [`harness_checks.py`](../shipd-agent/review/harness_checks.py) |
+| 4 | Lines of code in the solution (a limit for Mars only) | [`loc.py`](../shipd-agent/review/loc.py), [`downgrade.py`](../shipd-agent/review/downgrade.py) |
+| 5 | Agent-run counts, solve rates and sequence length, and false passes when a run's patch is on the page | [`agent_runs_checks.py`](../shipd-agent/review/agent_runs_checks.py), [`fp_check.py`](../shipd-agent/review/fp_check.py) |
+| 6 | Repository eligibility, skipped when GitHub can't be reached | [`repo_checks.py`](../shipd-agent/review/repo_checks.py) |
+
+A FAIL from one of these checks stays a FAIL. The LLM can add findings to it but can't overturn it.
 
 ## The rubric is the specification
 
@@ -40,6 +53,21 @@ The [review rubric](../shipd-rubric.md) defines what to inspect, how to rate it,
 The finalization model turns the collected evidence into **Problem / Tests / Solution scores (0–3)**, confidence levels, severity-tagged findings and concrete feedback. Every finding is expected to point to a file and line, test output, or log evidence. The rubric treats uncertainty as a reason to gather more evidence or request changes, and reserves rejection for extreme cases such as confirmed duplication or no credible fix path.
 
 **Illustrative example (not a captured result).** A new test expects sorted output, but neither the prompt nor existing repository behavior requires sorting. A reviewer should identify a possible hidden requirement, cite the assertion and the relevant prompt text, and explain the fix. Under the rubric a confirmed, fixable fairness defect calls for `request_changes`, so the contributor gets a chance to repair it.
+
+## Decision guards
+
+After scoring, [`graph.py`](../shipd-agent/review/graph.py) applies fixed rules. They can only lower a verdict, never raise it.
+
+**Scores.** A failed phase, or an open MAJOR or BLOCKER finding, caps the matching score at 1: phase 1 for Problem, phases 2 and 3 for Tests, phase 4 for Solution.
+
+**Decision.** An `approve` becomes `request_changes` when any of these is true:
+
+- a phase failed, including the Auto Review prediction
+- any score is below 2
+- a MAJOR or BLOCKER finding is still open
+- for Olympus, the repository isn't eligible or the solvability check failed
+
+The reasons are added to the summary and internal notes. The blocking findings are added to the feedback for the author, so the note always explains the decision.
 
 ## Deep Agents harness
 

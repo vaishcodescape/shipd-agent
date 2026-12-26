@@ -25,10 +25,11 @@ shellcheck --severity=warning run.sh scripts/shipd.sh
 ./run.sh --help
 ```
 
-Browser tests may skip when Chromium is unavailable. To require them:
+The suite never signs in to Shipd or calls a paid model. Two groups of tests depend on your machine:
 
 ```bash
-SHIPD_REQUIRE_BROWSER=1 python -m pytest -ra
+SHIPD_REQUIRE_BROWSER=1 python -m pytest -ra          # fail, not skip, when Chromium is missing (as in CI)
+SHIPD_TEST_CONTRIBUTOR_DOCKER=1 python -m pytest -ra shipd-agent/tests/test_contributor_mcp.py   # live Docker check, off by default
 ```
 
 CI also builds and imports the wheel. For packaging changes, run:
@@ -57,8 +58,14 @@ python -m twine check --strict dist/*
 | Improve prompt or run checks | [`prompt_checks.py`](shipd-agent/review/prompt_checks.py), [`agent_runs_checks.py`](shipd-agent/review/agent_runs_checks.py) |
 | Add a provider | [`llm_providers.py`](shipd-agent/review/llm_providers.py) |
 | Change reviewer behavior | [`deep.py`](shipd-agent/review/deep.py), [`evidence.py`](shipd-agent/review/evidence.py), [`graph.py`](shipd-agent/review/graph.py) |
-| Fix browser interactions | [`workflow/`](shipd-agent/workflow), [`scrape.py`](shipd-agent/review/scrape.py) |
+| Change the Docker, harness or repository checks | [`docker_tests.py`](shipd-agent/review/docker_tests.py), [`harness_checks.py`](shipd-agent/review/harness_checks.py), [`repo_checks.py`](shipd-agent/review/repo_checks.py) |
+| Fix sign-in or key storage | [`auth/`](shipd-agent/auth), [`credentials.py`](shipd-agent/review/credentials.py) |
+| Fix reserving, cloning or clocking in and out | [`orchestrator.py`](shipd-agent/workflow/orchestrator.py), [`workflow/review.py`](shipd-agent/workflow/review.py), [`time_logs.py`](shipd-agent/workflow/time_logs.py) |
+| Fix reading or filling a Shipd page | [`scrape.py`](shipd-agent/review/scrape.py), [`submit.py`](shipd-agent/workflow/submit.py) |
+| Change command-line options or batch behavior | [`shipd.sh`](scripts/shipd.sh), [`watch_batch.py`](shipd-agent/stats/watch_batch.py) |
 | Work on the Contributor MCP server | [`contribute/`](shipd-agent/contribute), starting at [`server.py`](shipd-agent/contribute/server.py) |
+
+Tests live in [`shipd-agent/tests/`](shipd-agent/tests). `shipd-rubric.md` is part of the reviewer's prompt, so an edit there changes review behavior and token use, not just documentation.
 
 See the [proposed roadmap](docs/roadmap.md) for larger ideas. Discuss large changes in an issue before investing in an implementation.
 
@@ -72,7 +79,7 @@ Use synthetic pages for regressions. A test for an unwanted paid action should a
 
 Explain the user-visible problem, the new behavior, and how you tested it. Link the related issue and include a reproduction or fixture for bug fixes. Keep `.env`, session cookies, private submissions, and debug captures with personal information out of commits.
 
-Update the README or guides when commands, defaults, or assessment rules change. Provider/model IDs in this repository are defaults, not claims about account availability.
+Update the README, the guides and `.env.example` when commands, defaults, or assessment rules change. Provider/model IDs in this repository are defaults, not claims about account availability.
 
 ## Regenerate terminal previews
 
@@ -82,3 +89,15 @@ python scripts/render_terminal_previews.py
 ```
 
 The preview script uses the actual CLI renderer with clearly labeled example statuses and captures the real help text. It never signs in, reserves a submission, starts a platform evaluation, or calls an LLM.
+
+## Release a version (maintainers)
+
+1. Set `version` in `pyproject.toml` and merge it to `main`. The package reads its version from there.
+2. Tag that commit with the same version and push the tag:
+
+   ```bash
+   git tag -a v2.1.0 -m "Release v2.1.0"
+   git push origin v2.1.0
+   ```
+
+The [release workflow](.github/workflows/release.yml) runs CI, stops if the tag and `pyproject.toml` disagree, then creates the GitHub release with generated notes and attaches the built packages.
