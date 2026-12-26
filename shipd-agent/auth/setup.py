@@ -9,7 +9,14 @@ import os
 import sys
 from pathlib import Path
 
-from auth import DEFAULT_IMAP_HOST, DEFAULT_IMAP_PORT, IMAP_PASSWORD_KEY, REPO_ROOT, stored_imap_password
+from auth import (
+    DEFAULT_IMAP_HOST,
+    DEFAULT_IMAP_PORT,
+    IMAP_PASSWORD_KEY,
+    REPO_ROOT,
+    sign_in_value,
+    stored_imap_password,
+)
 
 def save_env(env_file: Path, key: str, value: str) -> None:
     from dotenv import set_key
@@ -34,9 +41,22 @@ def sign_in_settings(env_file: Path) -> tuple[str, bool]:
     from dotenv import dotenv_values
 
     saved = dotenv_values(env_file) if env_file.exists() else {}
-    email = (os.getenv("AUTH_EMAIL") or saved.get("AUTH_EMAIL") or "").strip()
-    password = bool((os.getenv("AUTH_PASSWORD") or saved.get("AUTH_PASSWORD") or "").strip() or stored_imap_password())
-    return email, password
+
+    def setting(key: str) -> str:
+        return sign_in_value(key, os.getenv(key)) or sign_in_value(key, saved.get(key))
+
+    return setting("AUTH_EMAIL"), bool(setting("AUTH_PASSWORD") or stored_imap_password())
+
+
+def check_sign_in(env_file: Path) -> int:
+    """Print whether sign-in is configured (names only, no values); 1 when it is not."""
+    email, has_password = sign_in_settings(env_file)
+    missing = [key for key, found in (("AUTH_EMAIL", email), ("AUTH_PASSWORD", has_password)) if not found]
+    if missing:
+        print(f"WARNING: Missing credentials: {' '.join(missing)}")
+        return 1
+    print("Auth credentials: configured")
+    return 0
 
 
 def sign_in_skipped(env_file: Path) -> bool:
@@ -116,14 +136,18 @@ def ask_sign_in(env_file: Path, *, read=input, secret=getpass.getpass, check=ima
     return True
 
 
-
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Configure Shipd reviewer sign-in.")
     parser.add_argument("--env-file", type=Path, default=REPO_ROOT / ".env")
+    parser.add_argument("--check", action="store_true", help="Report what is missing; ask nothing.")
     args = parser.parse_args()
+    env_file = args.env_file.expanduser()
+    if args.check:
+        return check_sign_in(env_file)
     if sys.stdin.isatty():
-        ask_sign_in(args.env_file.expanduser())
+        ask_sign_in(env_file)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

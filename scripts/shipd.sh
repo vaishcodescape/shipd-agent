@@ -950,6 +950,12 @@ llm_tool() {
     (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m review.llm_setup "$@")
 }
 
+# Shipd sign-in helper (auth/setup.py). It decides what counts as configured
+# (.env, the key store, unedited .env.example values) and never prints a value.
+sign_in_tool() {
+    (cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m auth.setup --env-file "${ENV_FILE}" "$@")
+}
+
 log_lines() {
     local line
     while IFS= read -r line || [[ -n "${line}" ]]; do
@@ -1081,22 +1087,15 @@ run_check() {
     fi
     apply_llm_overrides
 
-    local missing=()
-    [[ -z "${AUTH_EMAIL:-}" ]] && missing+=("AUTH_EMAIL")
-    [[ -z "${AUTH_PASSWORD:-}" ]] && missing+=("AUTH_PASSWORD")
-    if [[ "${#missing[@]}" -gt 0 ]]; then
-        log "WARNING: Missing credentials: ${missing[*]}"
-        ok=0
-    else
-        log "Auth credentials: configured"
-    fi
-
-    # Provider, models and key source; the key itself is only shown masked.
-    local llm_output llm_rc=0
+    # Sign-in settings by name only; then provider, models and key source, with
+    # the key itself only shown masked.
+    local sign_in_output llm_output llm_rc=0
     if ! python_deps_installed; then
         log "WARNING: Python dependencies are not installed — run ./run.sh --setup"
         ok=0
     else
+        sign_in_output="$(sign_in_tool --check 2>&1)" || ok=0
+        log_lines "${sign_in_output}"
         llm_output="$(llm_tool status 2>&1)" || llm_rc=$?
         log_lines "${llm_output}"
     fi
@@ -1614,12 +1613,9 @@ run_once() {
 
 setup_shipd_sign_in_on_first_run() {
     [[ -t 0 ]] || return 0
-    [[ -n "${AUTH_EMAIL:-}" && -n "${AUTH_PASSWORD:-}" ]] && return 0
     [[ "${SHIPD_SIGN_IN:-}" == "manual" ]] && return 0
-    (
-        cd "${AGENT_DIR}" && PYTHONPATH="${AGENT_DIR}" "${PYTHON}" -m auth.setup \
-            --env-file "${ENV_FILE}" </dev/tty
-    ) || log "WARNING: Shipd sign-in setup did not finish; sign in by hand when asked"
+    # Asks nothing when sign-in is already configured.
+    sign_in_tool </dev/tty || log "WARNING: Shipd sign-in setup did not finish; sign in by hand when asked"
     load_env_file "${ENV_FILE}"
 }
 

@@ -64,6 +64,19 @@ class AuthConfig:
 IMAP_PASSWORD_KEY = "shipd-imap-app-password"
 
 
+# What .env.example ships with. Copied unedited, they mean "not set".
+ENV_EXAMPLE_PLACEHOLDERS = {
+    "AUTH_EMAIL": "user@example.com",
+    "AUTH_PASSWORD": "your-imap-app-password",
+}
+
+
+def sign_in_value(key: str, value: str | None) -> str:
+    """The value of a sign-in setting, or "" when unset or still the placeholder."""
+    value = (value or "").strip()
+    return "" if value == ENV_EXAMPLE_PLACEHOLDERS[key] else value
+
+
 def stored_imap_password() -> str:
     try:
         from review.credentials import CredentialStoreError, get_stored_key
@@ -81,8 +94,8 @@ def load_auth_config() -> AuthConfig:
     AUTH_PASSWORD falls back to the app password the sign-in setup stored."""
     load_dotenv(REPO_ROOT / ".env")
     return AuthConfig(
-        auth_email=os.getenv("AUTH_EMAIL", "").strip(),
-        auth_password=os.getenv("AUTH_PASSWORD", "").strip() or stored_imap_password(),
+        auth_email=sign_in_value("AUTH_EMAIL", os.getenv("AUTH_EMAIL")),
+        auth_password=sign_in_value("AUTH_PASSWORD", os.getenv("AUTH_PASSWORD")) or stored_imap_password(),
         imap_host=os.getenv("IMAP_HOST", DEFAULT_IMAP_HOST).strip() or DEFAULT_IMAP_HOST,
         imap_port=int(os.getenv("IMAP_PORT", str(DEFAULT_IMAP_PORT))),
         otp_sender=os.getenv("OTP_SENDER", DEFAULT_OTP_SENDER).strip() or DEFAULT_OTP_SENDER,

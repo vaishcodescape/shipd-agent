@@ -20,6 +20,7 @@ from review import config as config_module
 from review import credentials, llm_setup
 
 KEY = "sk-test-0123456789abcdefCLISECRET"
+APP_PASSWORD = "fake-app-password-0123"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -554,7 +555,7 @@ class ShellFirstRunTests(unittest.TestCase):
     def test_new_user_sets_up_llm_first_then_the_run_continues(self) -> None:
         env_file = self.repo / ".env"
         env_file.write_text(
-            "AUTH_EMAIL=user@example.com\n"
+            "AUTH_EMAIL=reviewer@example.com\n"
             "REVIEW_PROVIDER=openai-compatible\n"
             "REVIEW_LLM_BASE_URL=https://old-gateway.example/v1\n",
             encoding="utf-8",
@@ -585,7 +586,7 @@ class ShellFirstRunTests(unittest.TestCase):
 
         text = env_file.read_text(encoding="utf-8")
         self.assertIn("REVIEW_PROVIDER=openai\n", text)
-        self.assertIn("AUTH_EMAIL=user@example.com", text)
+        self.assertIn("AUTH_EMAIL=reviewer@example.com", text)
         self.assertIn("SHIPD_SIGN_IN=manual", text)
         self.assertNotIn("REVIEW_LLM_BASE_URL", text)
         # The removed gateway URL must not linger in the run's environment,
@@ -600,7 +601,7 @@ class ShellFirstRunTests(unittest.TestCase):
             self.assertEqual(credentials.get_stored_key("openai").value, KEY)
 
     def test_configured_user_goes_straight_to_the_run(self) -> None:
-        self.spawn("--no-submit", ANTHROPIC_API_KEY=KEY, AUTH_EMAIL="user@example.com", AUTH_PASSWORD="app-password")
+        self.spawn("--no-submit", ANTHROPIC_API_KEY=KEY, AUTH_EMAIL="reviewer@example.com", AUTH_PASSWORD="app-password")
         self.expect("How many reviews would you like to do today?")
         self.assertNotIn("First run", self.transcript)
         self.send("1")
@@ -609,6 +610,65 @@ class ShellFirstRunTests(unittest.TestCase):
         self.assertEqual(self.finish(), 1)
         self.assertNotIn(KEY, self.transcript)
         self.assertFalse((self.repo / ".env").exists())
+
+    def test_unedited_env_example_still_gets_the_guided_sign_in(self) -> None:
+        env_file = self.repo / ".env"
+        shutil.copy2(REPO_ROOT / ".env.example", env_file)
+        self.spawn("--no-submit", ANTHROPIC_API_KEY=KEY)
+        self.expect("Shipd sign-in email (Enter to skip):")
+        self.send("reviewer@example.org")
+        self.expect("IMAP server for example.org [imap.example.org]:")
+        self.send("")
+        self.expect("hidden (Enter to skip):")
+        self.send("")  # skipped, so no mailbox is contacted
+        self.expect("How many reviews would you like to do today?")
+        self.send("1")
+        self.expect("Docker daemon is not running")
+        self.assertEqual(self.finish(), 1)
+        self.assertIn("AUTH_EMAIL=reviewer@example.org\n", env_file.read_text(encoding="utf-8"))
+        self.assertIn("AUTH_EMAIL=reviewer@example.org\n", self.run_env_file.read_text(encoding="utf-8"))
+
+    def check(self) -> tuple[int, str]:
+        """./run.sh --check with everything but the Shipd sign-in ready."""
+        (self.repo / ".venv").mkdir()
+        (self.tmp / "bin" / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", str(self.repo / "run.sh"), "--check"],
+            env={**self.env, "ANTHROPIC_API_KEY": KEY},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        log = (self.repo / "logs" / "run.log").read_text(encoding="utf-8")
+        for secret in (KEY, APP_PASSWORD):
+            self.assertNotIn(secret, proc.stdout + proc.stderr + log)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def store_app_password(self) -> None:
+        with patch.dict(os.environ, self.env, clear=True):
+            credentials.store_key("shipd-imap-app-password", APP_PASSWORD)
+
+    def test_check_accepts_a_stored_app_password(self) -> None:
+        env_file = self.repo / ".env"
+        env_file.write_text("AUTH_EMAIL=reviewer@example.org\n", encoding="utf-8")
+        self.store_app_password()
+        code, output = self.check()
+        self.assertEqual(code, 0, output)
+        self.assertIn("Auth credentials: configured", output)
+        self.assertEqual(env_file.read_text(encoding="utf-8"), "AUTH_EMAIL=reviewer@example.org\n")
+
+    def test_check_reports_a_password_that_is_nowhere(self) -> None:
+        (self.repo / ".env").write_text("AUTH_EMAIL=reviewer@example.org\n", encoding="utf-8")
+        code, output = self.check()
+        self.assertEqual(code, 1, output)
+        self.assertIn("Missing credentials: AUTH_PASSWORD\n", output)
+
+    def test_check_reports_unedited_env_example_as_missing(self) -> None:
+        shutil.copy2(REPO_ROOT / ".env.example", self.repo / ".env")
+        code, output = self.check()
+        self.assertEqual(code, 1, output)
+        self.assertIn("Missing credentials: AUTH_EMAIL AUTH_PASSWORD\n", output)
 
 
 if __name__ == "__main__":
